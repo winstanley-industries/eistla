@@ -1,0 +1,29 @@
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_rust_prost//:defs.bzl", "rust_prost_library")
+
+proto_library(
+    name = "echo_proto",
+    srcs = ["echo.proto"],
+    deps = ["@protobuf//:duration_proto"],
+)
+
+rust_prost_library(
+    name = "echo_rs_proto",
+    proto = ":echo_proto",
+)
+
+rust_test(
+    name = "echo_test",
+    size = "small",
+    srcs = ["echo_test.rs"],
+    edition = "2024",
+    deps = [
+        ":echo_rs_proto",
+        "@eistla_crates//:prost",
+        "@eistla_crates//:prost-types",
+        "@eistla_crates//:tokio",
+        "@eistla_crates//:tokio-stream",
+        "@eistla_crates//:tonic",
+    ],
+)

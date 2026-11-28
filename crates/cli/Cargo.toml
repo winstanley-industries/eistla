@@ -1,0 +1,27 @@
+[package]
+name = "eistla-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "EisTLA CLI driver and standalone TLA+ model checker with cached AOT compilation"
+
+[features]
+default = ["cli-bin"]
+cli-bin = ["dep:eistla-codegen"]
+
+[[bin]]
+name = "eistla"
+path = "src/main.rs"
+required-features = ["cli-bin"]
+
+[dependencies]
+eistla-cluster.workspace = true
+eistla-codegen = { workspace = true, optional = true }
+eistla-ir.workspace = true
+eistla-runtime.workspace = true
+eistla-sema.workspace = true
+eistla-syntax.workspace = true
+
+[lints]
+workspace = true

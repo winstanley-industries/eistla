@@ -1,0 +1,15 @@
+# Keeps the commit-hash pins in .github/workflows up to date, with the version
+# comment next to each. The tools in tools/ci/multitool.lock.json and the
+# Bazel modules in MODULE.bazel are bumped by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Wait a week after a release before proposing it.
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]

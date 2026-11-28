@@ -1,0 +1,45 @@
+# Do not leak the invoking shell's PATH/LD_LIBRARY_PATH into actions and tests.
+build --incompatible_strict_action_env
+
+# Java targets and tools run on the JDK that rules_java downloads, never on one
+# that happens to be installed on the host. (tlc_test pins that JDK itself and
+# does not rely on these flags.)
+build --java_runtime_version=remotejdk_21
+build --tool_java_runtime_version=remotejdk_21
+
+# protoc is downloaded prebuilt, not compiled from source: compiling it builds
+# most of protobuf's C++ library, which nothing here otherwise needs.
+common --@protobuf//bazel/toolchains:prefer_prebuilt_protoc
+
+# macOS only: the deployment target handed to the linker. 11.0 is the oldest
+# macOS that runs on Apple silicon. Without this Bazel assumes 10.11, and rustc
+# warns on every link that it cannot target anything that old.
+build --macos_minimum_os=11.0
+build --host_macos_minimum_os=11.0
+
+test --test_output=errors
+
+# For long model-checking runs, which are `manual` targets that have to be named:
+#
+#   bazel test --config=deep //path/to:target
+#
+# shows TLC's progress while it runs and raises every test timeout to 24 hours.
+test:deep --test_output=streamed
+test:deep --test_timeout=86400
+
+# Lint every Rust target: clippy, with the pedantic lints on and every warning
+# an error, and rustfmt.
+#
+#   bazel build --config=lint //...
+build:lint --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:lint --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
+build:lint --output_groups=+clippy_checks,+rustfmt_checks
+build:lint --@rules_rust//rust/settings:clippy_flags=-Wclippy::pedantic,-Dwarnings
+
+# What `bazel ci` (tools/bazel) runs the build and the tests with, in CI and on
+# a laptop alike: the lint above, every problem reported rather than the first,
+# MODULE.bazel.lock already up to date, and no network for actions and tests.
+build:ci --config=lint
+build:ci --keep_going
+build:ci --sandbox_default_allow_network=false
+common:ci --lockfile_mode=error

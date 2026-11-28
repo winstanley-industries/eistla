@@ -1,0 +1,10 @@
+[package]
+name = "eistla-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared IR, canonical TLA+ values, 128-bit fingerprints, and evaluation traits for EisTLA"
+
+[lints]
+workspace = true

@@ -1,0 +1,60 @@
+"""CLI driver library (`cli_driver` / `eistla_cli`) and `eistla` binary."""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+rust_library(
+    name = "cli_driver",
+    srcs = ["src/lib.rs"],
+    crate_name = "eistla_cli",
+    edition = "2024",
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/cluster",
+        "//crates/ir",
+        "//crates/runtime",
+        "//crates/sema",
+        "//crates/syntax",
+    ],
+)
+
+rust_binary(
+    name = "eistla",
+    srcs = [
+        "src/aot.rs",
+        "src/main.rs",
+    ],
+    edition = "2024",
+    rustc_flags = [
+        "--cfg=eistla_bazel",
+        "-C",
+        "opt-level=3",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":cli_driver",
+        "//crates/codegen",
+        "//crates/ir",
+        "//crates/runtime",
+        "//crates/sema",
+        "//crates/syntax",
+    ],
+)
+
+rust_test(
+    name = "cli_test",
+    size = "small",
+    crate = ":cli_driver",
+    edition = "2024",
+)
+
+rust_test(
+    name = "aot_test",
+    size = "small",
+    crate = ":eistla",
+    edition = "2024",
+    rustc_flags = ["--cfg=eistla_bazel"],
+)

@@ -1,0 +1,39 @@
+"""Verifies checked-in Cargo cluster proto bindings stay in sync with cluster.proto."""
+
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
+load("@rules_rust_prost//:defs.bzl", "rust_prost_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+genrule(
+    name = "copy_cluster_proto",
+    srcs = ["//crates/cluster:cluster.proto"],
+    outs = ["cluster.proto"],
+    cmd = "cp $< $@",
+)
+
+proto_library(
+    name = "cluster_proto",
+    srcs = [":cluster.proto"],
+)
+
+rust_prost_library(
+    name = "cluster_rs_proto",
+    proto = ":cluster_proto",
+)
+
+filegroup(
+    name = "cluster_proto_generated_srcs",
+    srcs = [":cluster_rs_proto"],
+    output_group = "rust_generated_srcs",
+)
+
+sh_test(
+    name = "proto_sync_test",
+    size = "small",
+    srcs = ["proto_sync_test.sh"],
+    data = [
+        ":cluster_proto_generated_srcs",
+        "//crates/cluster:src/generated/eistla_cluster.rs",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)

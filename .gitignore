@@ -1,0 +1,15 @@
+# Bazel convenience symlinks (bazel-bin, bazel-out, bazel-testlogs, bazel-<workspace>).
+/bazel-*
+
+# Cargo build outputs.
+/target/
+
+# Local scratch and review notes (never committed).
+/.claude/
+/local/
+
+# TLC droppings. `tlc_test` runs TLC under $TEST_TMPDIR and never writes here;
+# these only appear when TLC is run by hand next to a spec.
+/**/states/
+*_TTrace_*.tla
+*_TTrace_*.bin

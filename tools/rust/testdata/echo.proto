@@ -1,0 +1,32 @@
+// A throwaway service for testing the gRPC toolchain.
+
+syntax = "proto3";
+
+package eistla.testdata.echo;
+
+import "google/protobuf/duration.proto";
+
+service Echo {
+  // Returns the message unchanged.
+  rpc Say(EchoRequest) returns (EchoReply);
+
+  // Returns the message `repeat` times, one reply per message.
+  rpc Repeat(RepeatRequest) returns (stream EchoReply);
+}
+
+message EchoRequest {
+  string message = 1;
+}
+
+message RepeatRequest {
+  string message = 1;
+  uint32 repeat = 2;
+  // Pause between replies. A well-known type, so that the test covers
+  // imports from protobuf's own .proto files.
+  google.protobuf.Duration interval = 3;
+}
+
+message EchoReply {
+  string message = 1;
+  uint32 sequence = 2;
+}

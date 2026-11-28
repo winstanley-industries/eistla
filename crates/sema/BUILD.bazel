@@ -1,0 +1,29 @@
+"""TLA+ module graph loader, semantic analyzer, level checker, and HIR lowerer."""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+SRCS = glob(["src/**/*.rs"])
+
+rust_library(
+    name = "sema",
+    srcs = SRCS,
+    crate_name = "eistla_sema",
+    edition = "2024",
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/ir",
+        "//crates/syntax",
+    ],
+)
+
+rust_test(
+    name = "sema_test",
+    size = "small",
+    crate = ":sema",
+    data = ["//examples:example_specs"],
+    edition = "2024",
+)

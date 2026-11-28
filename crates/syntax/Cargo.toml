@@ -1,0 +1,13 @@
+[package]
+name = "eistla-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust TLA+ and .cfg lexer, AST, and layout-sensitive parser"
+
+[dependencies]
+eistla-ir.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,2088 @@
+# Self-tests for `tlc_test` (//tla:defs.bzl), run on throwaway specs.
+#
+# Three groups:
+#
+# 1. `tlc_test`s that must pass.
+# 2. `failing_tlc_test`s: a `manual` `tlc_test` that must FAIL when run, paired
+#    with `<name>_fails`, which runs it and checks the verdict.
+# 3. `rejected_tlc_test`s: a `manual` `tlc_test` that Bazel must refuse to
+#    analyze, paired with `<name>_is_rejected`, which checks the error.
+
+load("//tla:defs.bzl", "tla_spec_binary", "tlc_test")
+load(":harness_tests.bzl", "failing_tlc_test", "rejected_tlc_test")
+
+tla_spec_binary(
+    name = "counter_checker",
+    testonly = True,
+    spec = "Counter.tla",
+)
+
+tla_spec_binary(
+    name = "mcsplit_checker",
+    testonly = True,
+    modules = [
+        "Counter.tla",
+        "//tla/testdata/lib:Limits.tla",
+    ],
+    spec = "MCSplit.tla",
+)
+
+tla_spec_binary(
+    name = "inst_parity_checker",
+    testonly = True,
+    modules = ["InstParitySub.tla"],
+    spec = "InstParity.tla",
+)
+
+tla_spec_binary(
+    name = "inst_parity_chain_checker",
+    testonly = True,
+    modules = [
+        "InstParityHO.tla",
+        "InstParityLeaf.tla",
+        "InstParityMid.tla",
+    ],
+    spec = "InstParityChain.tla",
+)
+
+tla_spec_binary(
+    name = "fast_parity_checker",
+    testonly = True,
+    spec = "FastParity.tla",
+)
+
+tla_spec_binary(
+    name = "fast_parity_r5_checker",
+    testonly = True,
+    spec = "FastParityR5.tla",
+)
+
+tla_spec_binary(
+    name = "fast_parity_r10_checker",
+    testonly = True,
+    spec = "FastParityR10.tla",
+)
+
+tla_spec_binary(
+    name = "fast_parity_r11_checker",
+    testonly = True,
+    spec = "FastParityR11.tla",
+)
+
+tla_spec_binary(
+    name = "sym65_active1_checker",
+    testonly = True,
+    spec = "Sym65Active1.tla",
+)
+
+tla_spec_binary(
+    name = "inst_user_infix_checker",
+    testonly = True,
+    modules = ["InstUserInfixSub.tla"],
+    spec = "InstUserInfix.tla",
+)
+
+tla_spec_binary(
+    name = "inst_with_ops_checker",
+    testonly = True,
+    modules = [
+        "InstWithOpsMid.tla",
+        "InstWithOpsSub.tla",
+    ],
+    spec = "InstWithOps.tla",
+)
+
+tla_spec_binary(
+    name = "inst_neg_with_checker",
+    testonly = True,
+    modules = ["InstNegMid.tla"],
+    spec = "InstNegWith.tla",
+)
+
+tla_spec_binary(
+    name = "extends_conflict_checker",
+    testonly = True,
+    modules = [
+        "ExtConflictA.tla",
+        "ExtConflictB.tla",
+        "ExtConflictTop.tla",
+    ],
+    spec = "ExtendsConflict.tla",
+)
+
+tla_spec_binary(
+    name = "user_infix_def_checker",
+    testonly = True,
+    spec = "UserInfixDef.tla",
+)
+
+tla_spec_binary(
+    name = "fast_parity_r13_checker",
+    testonly = True,
+    spec = "FastParityR13.tla",
+)
+
+tla_spec_binary(
+    name = "lvl_let_dead_const_ok_checker",
+    testonly = True,
+    spec = "LvlLetDeadConstOk.tla",
+)
+
+tla_spec_binary(
+    name = "fast_parity_r14_checker",
+    testonly = True,
+    spec = "FastParityR14.tla",
+)
+
+tla_spec_binary(
+    name = "fast_parity_r15_checker",
+    testonly = True,
+    spec = "FastParityR15.tla",
+)
+
+tla_spec_binary(
+    name = "r15_implicit_plus_checker",
+    testonly = True,
+    modules = ["R15ImplicitPlusSub.tla"],
+    spec = "R15ImplicitPlus.tla",
+)
+
+tla_spec_binary(
+    name = "r15_with_prefix_plus_checker",
+    testonly = True,
+    modules = ["R15WithPrefixPlusSub.tla"],
+    spec = "R15WithPrefixPlus.tla",
+)
+
+tla_spec_binary(
+    name = "fast_parity_r16_checker",
+    testonly = True,
+    spec = "FastParityR16.tla",
+)
+
+tla_spec_binary(
+    name = "r16_subscript_mod_call_checker",
+    testonly = True,
+    modules = [
+        "R16SubscriptModCallSub.tla",
+        "R16SubscriptModCallMid.tla",
+    ],
+    spec = "R16SubscriptModCall.tla",
+)
+
+tla_spec_binary(
+    name = "r17_fairness_op_call_checker",
+    testonly = True,
+    modules = [
+        "R17FairnessOpCallSub.tla",
+        "R17FairnessOpCallMid.tla",
+    ],
+    spec = "R17FairnessOpCall.tla",
+)
+
+tla_spec_binary(
+    name = "speculative_slow_dead_branch_checker",
+    testonly = True,
+    spec = "SpeculativeSlowDeadBranch.tla",
+)
+
+tla_spec_binary(
+    name = "dyn_primed_let_checker",
+    testonly = True,
+    spec = "DynPrimedLet.tla",
+)
+
+tla_spec_binary(
+    name = "assume_missing_inv_bad_checker",
+    testonly = True,
+    spec = "AssumeMissingInvBad.tla",
+)
+
+###############################################################################
+# 1. Must pass
+###############################################################################
+
+# Exhaustive check with invariants, action properties and liveness properties
+# that all hold. The counter has exactly Max + 1 = 6 states.
+tlc_test(
+    name = "check_passes",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    min_distinct_states = 6,
+    spec = "Counter.tla",
+)
+
+# A line TLC prints, required of its output.
+tlc_test(
+    name = "check_passes_with_expected_output",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    expect_output = [
+        "^Model checking completed\\. No error has been found\\.$",
+        "^[0-9]+ states generated, 6 distinct states found",
+    ],
+    spec = "Counter.tla",
+)
+
+# A pattern that starts with "-" is a pattern, not an option of grep's.
+tlc_test(
+    name = "check_passes_with_expected_output_like_an_option",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    expect_output = ["-?Model checking completed"],
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "simulation_passes_with_expected_output",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    expect_output = ["^Progress: [0-9,]+ states checked\\.$"],
+    mode = "simulate",
+    sim_depth = 20,
+    sim_traces = 50,
+    spec = "Counter.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "invariant_violation_with_expected_output",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_invariant.cfg",
+    expect = "invariant",
+    expect_output = ["Invariant BelowThree is violated"],
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "check_passes_with_auto_workers",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    spec = "Counter.tla",
+    workers = "auto",
+)
+
+tlc_test(
+    name = "check_passes_with_extra_jvm_args",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    extra_jvm_args = ["-Xss4m"],
+    jvm_heap = "512m",
+    spec = "Counter.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "simulation_passes",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    mode = "simulate",
+    sim_depth = 20,
+    sim_seed = 42,
+    sim_traces = 50,
+    spec = "Counter.tla",
+    workers = 2,
+)
+
+# The root module EXTENDS a module from another package and INSTANCEs one from
+# this package, so this only works if all three are staged into one directory.
+tlc_test(
+    name = "modules_from_two_packages",
+    size = "small",
+    compiled = ":mcsplit_checker",
+    config = "MCSplit.cfg",
+    min_distinct_states = 5,
+    modules = [
+        "Counter.tla",
+        "//tla/testdata/lib:Limits.tla",
+    ],
+    spec = "MCSplit.tla",
+)
+
+tlc_test(
+    name = "invariant_violation",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_invariant.cfg",
+    expect = "invariant",
+    expect_violation_of = "BelowThree",
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "invariant_violation_in_initial_state",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_init_invariant.cfg",
+    expect = "invariant",
+    expect_violation_of = "StartsAtOne",
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "invariant_violation_in_simulation",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_invariant.cfg",
+    expect = "invariant",
+    expect_violation_of = "BelowThree",
+    mode = "simulate",
+    spec = "Counter.tla",
+)
+
+# `-tool` wraps every message in @!@!@ markers and drops the "Error: " prefix.
+tlc_test(
+    name = "invariant_violation_in_tool_mode",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_invariant.cfg",
+    expect = "invariant",
+    expect_violation_of = "BelowThree",
+    extra_tlc_args = ["-tool"],
+    spec = "Counter.tla",
+)
+
+# A PROPERTY of the form []P is reported by TLC as an invariant.
+tlc_test(
+    name = "box_property_violation_is_an_invariant_violation",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_box_property.cfg",
+    expect = "invariant",
+    expect_violation_of = "AlwaysBelowThree",
+    spec = "Counter.tla",
+)
+
+# A PROPERTY that is an action formula [][A]_v: TLC names it.
+tlc_test(
+    name = "action_property_violation",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_action_property.cfg",
+    expect = "property",
+    expect_violation_of = "NeverDecreases",
+    spec = "Counter.tla",
+)
+
+# A PROPERTY with an action formula as one conjunct: TLC reports a source
+# location, and the violation is attributed to the config's only PROPERTY.
+tlc_test(
+    name = "action_property_violation_inside_larger_property",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_refinement.cfg",
+    expect = "property",
+    expect_violation_of = "MonotoneSpec",
+    spec = "Counter.tla",
+)
+
+# Liveness: TLC names nothing, and the violation is attributed to the config's
+# only PROPERTY.
+tlc_test(
+    name = "liveness_violation",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_liveness.cfg",
+    expect = "property",
+    expect_violation_of = "EventuallyMax",
+    spec = "Counter.tla",
+)
+
+# Without expect_violation_of, any temporal property violation will do.
+tlc_test(
+    name = "liveness_violation_of_any_property",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_liveness_two_properties.cfg",
+    expect = "property",
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "liveness_violation_in_simulation",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_liveness.cfg",
+    expect = "property",
+    expect_violation_of = "EventuallyMax",
+    mode = "simulate",
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "deadlock",
+    size = "small",
+    check_deadlock = True,
+    compiled = ":counter_checker",
+    config = "Counter_deadlock.cfg",
+    expect = "deadlock",
+    spec = "Counter.tla",
+)
+
+# The same spec passes when deadlock checking is left off.
+tlc_test(
+    name = "deadlock_is_ignored_by_default",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_deadlock.cfg",
+    min_distinct_states = 6,
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "false_assumption",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_assumption.cfg",
+    expect = "assumption",
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "assert_in_action",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_assert_in_action.cfg",
+    expect = "assert",
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "assert_in_invariant",
+    size = "small",
+    compiled = ":counter_checker",
+    config = "Counter_assert_in_invariant.cfg",
+    expect = "assert",
+    spec = "Counter.tla",
+)
+
+tlc_test(
+    name = "fast_parity_c1_higher_order_lambda",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_c1.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_c2_infinite_sets",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_c2_infpass.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_c3_override_lambda",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_c3.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r1h4_override_wrapper",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r1h4.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_h1_action_prop_lambda",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_h1.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_h2_lazy_let_unused",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_h2.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r1h3_primed_enabled_let",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r1h3.cfg",
+    min_distinct_states = 3,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_m3_print_let_once",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_m3.cfg",
+    expect_output = ["HIT_COMP"],
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "fast_parity_m5_mutual_let_recursive",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_m5.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r1c1_65_model_values_symmetry",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r1c1.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_m2_empty_short_circuit",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_m2empty.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_m1_selectseq_assert",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_m1.cfg",
+    expect = "assert",
+    expect_output = ["COND_BOOM"],
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r2_ho_unused",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r2_ho_unused.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r2_direct_cond_lazy",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r2_direct_cond.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r2_liveness_quantified_pass",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r2_live_pass.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r2_liveness_quantified_fail",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r2_live_fail.cfg",
+    expect = "property",
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r2_prop_assert",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r2_propassert.cfg",
+    expect = "assert",
+    expect_output = ["PROP_ASSERT_BOOM"],
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "inst_parity_passes",
+    size = "small",
+    compiled = ":inst_parity_checker",
+    config = "InstParity.cfg",
+    min_distinct_states = 2,
+    modules = ["InstParitySub.tla"],
+    spec = "InstParity.tla",
+)
+
+tlc_test(
+    name = "inst_parity_r4_ho_const_act",
+    size = "small",
+    compiled = ":inst_parity_checker",
+    config = "InstParity_r4_ho_const_act.cfg",
+    min_distinct_states = 2,
+    modules = ["InstParitySub.tla"],
+    spec = "InstParity.tla",
+)
+
+tlc_test(
+    name = "inst_parity_chain_passes",
+    size = "small",
+    compiled = ":inst_parity_chain_checker",
+    config = "InstParityChain.cfg",
+    min_distinct_states = 2,
+    modules = [
+        "InstParityHO.tla",
+        "InstParityLeaf.tla",
+        "InstParityMid.tla",
+    ],
+    spec = "InstParityChain.tla",
+)
+
+tlc_test(
+    name = "inst_parity_r5_scope",
+    size = "small",
+    compiled = ":inst_parity_chain_checker",
+    config = "InstParityChain_r5.cfg",
+    min_distinct_states = 2,
+    modules = [
+        "InstParityHO.tla",
+        "InstParityLeaf.tla",
+        "InstParityMid.tla",
+    ],
+    spec = "InstParityChain.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_sv_prime_pass",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_sv_prime_pass.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_sv_prime_fail",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_sv_prime_fail.cfg",
+    expect = "property",
+    expect_violation_of = "R3PropSame",
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_sv_prime_ac",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_sv_prime_ac.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_sv_prime_apply",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_sv_prime_apply.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_sv_prime_let",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_sv_prime_let.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_sv_prime_apply_let",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_sv_prime_apply_let.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_hold_unchanged_fail",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_hold_unchanged_fail.cfg",
+    expect = "property",
+    expect_violation_of = "R3PropHold",
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_cond_prime_no_ov",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_cond_prime_no_ov.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_ov_helper_prime",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_ov_helper_prime.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_ov_helper_init",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_ov_helper_init.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_mut_let_state",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_mut_let_state.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_print_multi_state",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_print_multi_state.cfg",
+    expect_output = [
+        "R3_LET_G",
+        "R3_DIRECT_F",
+        "R3_LET_APPLY",
+        "R3_HO_DIRECT",
+        "R3_COND_ARG",
+    ],
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_let_direct_next",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_let_direct_next.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_hold_next",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_hold_next.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_lazy_nested_pass",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_lazy_nested_pass.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r3_init_inv_assert",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r3_init_inv_assert.cfg",
+    expect = "assert",
+    expect_output = ["R3_INIT_INV_BOOM"],
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r4_interleaved_let_rec",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r4_interleaved_let_rec.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r4_let_prime_alias",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r4_let_prime_alias.cfg",
+    min_distinct_states = 2,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r4_except_lazy_key",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r4_except_lazy_key.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r4_ho_let_memo",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r4_ho_let_memo.cfg",
+    expect_output = ["R4_FOO"],
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r4_empty_dom_funcset_nat_mem",
+    size = "small",
+    compiled = ":fast_parity_checker",
+    config = "FastParity_r4_empty_dom_funcset_nat_mem.cfg",
+    min_distinct_states = 1,
+    spec = "FastParity.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_let_and_ops_pass",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_ok.cfg",
+    min_distinct_states = 6,
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_sym_wf_pass",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_sym_wf_pass.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_sym_wf_fail",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_sym_wf_fail.cfg",
+    expect = "property",
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r6_ops_pass",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r6_ok.cfg",
+    min_distinct_states = 3,
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r7_adv_pass",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r7_ok.cfg",
+    min_distinct_states = 10,
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_sym_p1_xchg",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_sym_p1_xchg.cfg",
+    expect = "property",
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r8_ok",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r8_ok.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r8_constr_init_inv",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r8_constr_init_inv.cfg",
+    expect = "invariant",
+    expect_violation_of = "R8InvY0",
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r8_constr_next_inv",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r8_constr_next_inv.cfg",
+    expect = "invariant",
+    expect_violation_of = "R8InvXlt2",
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r8_ac_next_inv",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r8_ac_next_inv.cfg",
+    expect = "invariant",
+    expect_violation_of = "R8InvXlt2",
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r8_ac_next_prop",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r8_ac_next_prop.cfg",
+    expect = "property",
+    expect_violation_of = "R8PropXlt2",
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r8_ac_no_deadlock",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r8_ac_no_deadlock.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_err_r8_filt_lazy_pred",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_err_r8_filt_lazy_pred.cfg",
+    expect = "assert",
+    expect_output = ["pred_lazy"],
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r9_ok",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r9_ok.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "fast_parity_r5_r9_sym_edge_atom",
+    size = "small",
+    compiled = ":fast_parity_r5_checker",
+    config = "FastParityR5_r9_sym_edge_atom.cfg",
+    min_distinct_states = 1,
+    spec = "FastParityR5.tla",
+)
+
+tlc_test(
+    name = "inst_neg_with",
+    size = "small",
+    compiled = ":inst_neg_with_checker",
+    config = "InstNegWith.cfg",
+    min_distinct_states = 2,
+    modules = ["InstNegMid.tla"],
+    spec = "InstNegWith.tla",
+)
+
+tlc_test(
+    name = "extends_conflict",
+    size = "small",
+    compiled = ":extends_conflict_checker",
+    config = "ExtendsConflict.cfg",
+    min_distinct_states = 2,
+    modules = [
+        "ExtConflictA.tla",
+        "ExtConflictB.tla",
+        "ExtConflictTop.tla",
+    ],
+    spec = "ExtendsConflict.tla",
+)
+
+tlc_test(
+    name = "r10_ok",
+    size = "small",
+    compiled = ":fast_parity_r10_checker",
+    config = "FastParityR10_ok.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR10.tla",
+)
+
+tlc_test(
+    name = "r10_random_let",
+    size = "small",
+    compiled = ":fast_parity_r10_checker",
+    config = "FastParityR10_random_let.cfg",
+    min_distinct_states = 1,
+    spec = "FastParityR10.tla",
+)
+
+tlc_test(
+    name = "r10_assert_constraint",
+    size = "small",
+    compiled = ":fast_parity_r10_checker",
+    config = "FastParityR10_assert_constraint.cfg",
+    expect = "assert",
+    expect_output = ["CONSTRAINT_ASSERT_BOOM"],
+    spec = "FastParityR10.tla",
+)
+
+tlc_test(
+    name = "r10_assert_init_constraint",
+    size = "small",
+    compiled = ":fast_parity_r10_checker",
+    config = "FastParityR10_assert_init_constraint.cfg",
+    expect = "assert",
+    expect_output = ["INIT_CONSTRAINT_ASSERT_BOOM"],
+    spec = "FastParityR10.tla",
+)
+
+tlc_test(
+    name = "r10_assert_action_constraint",
+    size = "small",
+    compiled = ":fast_parity_r10_checker",
+    config = "FastParityR10_assert_action_constraint.cfg",
+    expect = "assert",
+    expect_output = ["ACTION_CONSTRAINT_ASSERT_BOOM"],
+    spec = "FastParityR10.tla",
+)
+
+tlc_test(
+    name = "r10_ltl_state_let",
+    size = "small",
+    compiled = ":fast_parity_r10_checker",
+    config = "FastParityR10_ltl_state_let.cfg",
+    expect = "property",
+    expect_violation_of = "PropStateLet",
+    spec = "FastParityR10.tla",
+)
+
+tlc_test(
+    name = "r10_sf_sub_scc",
+    size = "small",
+    compiled = ":fast_parity_r10_checker",
+    config = "FastParityR10_sf_sub_scc.cfg",
+    expect = "property",
+    expect_violation_of = "PropSfSubScc",
+    spec = "FastParityR10.tla",
+)
+
+tlc_test(
+    name = "inst_with_ops",
+    size = "small",
+    compiled = ":inst_with_ops_checker",
+    config = "InstWithOps.cfg",
+    min_distinct_states = 2,
+    modules = [
+        "InstWithOpsMid.tla",
+        "InstWithOpsSub.tla",
+    ],
+    spec = "InstWithOps.tla",
+)
+
+tlc_test(
+    name = "r11_ok",
+    size = "small",
+    compiled = ":fast_parity_r11_checker",
+    config = "FastParityR11_ok.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR11.tla",
+)
+
+tlc_test(
+    name = "r11_sim_constr_prune",
+    size = "small",
+    compiled = ":fast_parity_r11_checker",
+    config = "FastParityR11_sim_constr_prune.cfg",
+    mode = "simulate",
+    sim_depth = 5,
+    sim_traces = 5,
+    spec = "FastParityR11.tla",
+)
+
+tlc_test(
+    name = "r11_sym65_active1",
+    size = "small",
+    compiled = ":sym65_active1_checker",
+    config = "Sym65Active1.cfg",
+    min_distinct_states = 2,
+    spec = "Sym65Active1.tla",
+)
+
+tlc_test(
+    name = "inst_user_infix",
+    size = "small",
+    compiled = ":inst_user_infix_checker",
+    config = "InstUserInfix.cfg",
+    min_distinct_states = 1,
+    modules = ["InstUserInfixSub.tla"],
+    spec = "InstUserInfix.tla",
+)
+
+tlc_test(
+    name = "user_infix_def",
+    size = "small",
+    compiled = ":user_infix_def_checker",
+    config = "UserInfixDef.cfg",
+    min_distinct_states = 1,
+    spec = "UserInfixDef.tla",
+)
+
+tlc_test(
+    name = "speculative_slow_dead_branch",
+    size = "small",
+    compiled = ":speculative_slow_dead_branch_checker",
+    config = "SpeculativeSlowDeadBranch.cfg",
+    min_distinct_states = 1,
+    spec = "SpeculativeSlowDeadBranch.tla",
+)
+
+tlc_test(
+    name = "dyn_primed_let",
+    size = "small",
+    compiled = ":dyn_primed_let_checker",
+    config = "DynPrimedLet.cfg",
+    min_distinct_states = 2,
+    spec = "DynPrimedLet.tla",
+)
+
+tlc_test(
+    name = "r13_cyclic_let_act",
+    size = "small",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_cyclic.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR13.tla",
+)
+
+tlc_test(
+    name = "r13_func_with_print",
+    size = "small",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_func_with_print.cfg",
+    expect_output = [
+        "KEY2_EVAL",
+        "WITHOUT_EVAL",
+        "INLINE_WITH_EVAL",
+        "INLINE_WITHOUT_EVAL",
+    ],
+    min_distinct_states = 2,
+    spec = "FastParityR13.tla",
+)
+
+tlc_test(
+    name = "r13_recset_field_order_pass",
+    size = "small",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_recset_pass.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR13.tla",
+)
+
+tlc_test(
+    name = "r13_box_diam_angle",
+    size = "small",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_box_diam_angle.cfg",
+    expect = "property",
+    expect_violation_of = "PropBoxDiamAngle",
+    spec = "FastParityR13.tla",
+)
+
+tlc_test(
+    name = "r13_diam_box_sq",
+    size = "small",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_diam_box_sq.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR13.tla",
+)
+
+tlc_test(
+    name = "r13_param_diam_box",
+    size = "small",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_param_diam_box.cfg",
+    expect = "property",
+    expect_violation_of = "PropParamDiamBox",
+    spec = "FastParityR13.tla",
+)
+
+tlc_test(
+    name = "r13_lvl_let_dead_const_ok",
+    size = "small",
+    compiled = ":lvl_let_dead_const_ok_checker",
+    config = "LvlLetDeadConstOk.cfg",
+    min_distinct_states = 2,
+    spec = "LvlLetDeadConstOk.tla",
+)
+
+tlc_test(
+    name = "r14_prefix_infix_and_const_rand",
+    size = "small",
+    compiled = ":fast_parity_r14_checker",
+    config = "FastParityR14_prefix_rand.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR14.tla",
+)
+
+tlc_test(
+    name = "r14_spec_false_next_ok",
+    size = "small",
+    compiled = ":fast_parity_r14_checker",
+    config = "FastParityR14_spec_false_next.cfg",
+    min_distinct_states = 1,
+    spec = "FastParityR14.tla",
+)
+
+tlc_test(
+    name = "r14_spec_inline_ok",
+    size = "small",
+    compiled = ":fast_parity_r14_checker",
+    config = "FastParityR14_spec_inline.cfg",
+    min_distinct_states = 3,
+    spec = "FastParityR14.tla",
+)
+
+tlc_test(
+    name = "r14_valid_lazyset_membership_ok",
+    size = "small",
+    compiled = ":fast_parity_r14_checker",
+    config = "FastParityR14_valid_lazy.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR14.tla",
+)
+
+tlc_test(
+    name = "r15_fast_parity_ok",
+    size = "small",
+    compiled = ":fast_parity_r15_checker",
+    config = "FastParityR15.cfg",
+    min_distinct_states = 2,
+    spec = "FastParityR15.tla",
+)
+
+tlc_test(
+    name = "r15_implicit_plus_ok",
+    size = "small",
+    compiled = ":r15_implicit_plus_checker",
+    config = "R15ImplicitPlus.cfg",
+    min_distinct_states = 1,
+    modules = ["R15ImplicitPlusSub.tla"],
+    spec = "R15ImplicitPlus.tla",
+)
+
+tlc_test(
+    name = "r15_with_prefix_plus_ok",
+    size = "small",
+    compiled = ":r15_with_prefix_plus_checker",
+    config = "R15WithPrefixPlus.cfg",
+    min_distinct_states = 1,
+    modules = ["R15WithPrefixPlusSub.tla"],
+    spec = "R15WithPrefixPlus.tla",
+)
+
+tlc_test(
+    name = "r16_fast_parity_ok",
+    size = "small",
+    compiled = ":fast_parity_r16_checker",
+    config = "FastParityR16.cfg",
+    min_distinct_states = 1,
+    spec = "FastParityR16.tla",
+)
+
+tlc_test(
+    name = "r16_subscript_mod_call_ok",
+    size = "small",
+    compiled = ":r16_subscript_mod_call_checker",
+    config = "R16SubscriptModCall.cfg",
+    min_distinct_states = 2,
+    modules = [
+        "R16SubscriptModCallSub.tla",
+        "R16SubscriptModCallMid.tla",
+    ],
+    spec = "R16SubscriptModCall.tla",
+)
+
+tlc_test(
+    name = "r17_fairness_op_call_ok",
+    size = "small",
+    compiled = ":r17_fairness_op_call_checker",
+    config = "R17FairnessOpCall.cfg",
+    min_distinct_states = 4,
+    modules = [
+        "R17FairnessOpCallSub.tla",
+        "R17FairnessOpCallMid.tla",
+    ],
+    spec = "R17FairnessOpCall.tla",
+)
+
+tlc_test(
+    name = "r17_fairness_op_call_fail",
+    size = "small",
+    compiled = ":r17_fairness_op_call_checker",
+    config = "R17FairnessOpCall_fail.cfg",
+    expect = "property",
+    expect_violation_of = "LiveProp",
+    modules = [
+        "R17FairnessOpCallSub.tla",
+        "R17FairnessOpCallMid.tla",
+    ],
+    spec = "R17FairnessOpCall.tla",
+)
+
+###############################################################################
+# 2. Must fail when run
+###############################################################################
+
+failing_tlc_test(
+    name = "bad_expected_output_is_not_printed",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    expect_output = [
+        "^Model checking completed",
+        "^this line is never printed",
+    ],
+    reason = "model checking completed with no error, 6 distinct states, but TLC printed no line matching: ^this line is never printed",
+    spec = "Counter.tla",
+)
+
+# Every pattern missing is named, not only the first.
+failing_tlc_test(
+    name = "bad_two_expected_outputs_are_not_printed",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    expect_output = [
+        "^this line is never printed",
+        "^Model checking completed",
+        "^nor is this one",
+    ],
+    reason = "but TLC printed no line matching: ^this line is never printed, ^nor is this one",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expected_output_is_not_printed_in_simulation",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    expect_output = ["^this line is never printed"],
+    mode = "simulate",
+    reason = "but TLC printed no line matching: ^this line is never printed",
+    sim_depth = 20,
+    sim_traces = 50,
+    spec = "Counter.tla",
+    workers = 1,
+)
+
+# A pattern grep cannot use and one that is missing are both named.
+failing_tlc_test(
+    name = "bad_expected_output_is_invalid_and_missing",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    expect_output = [
+        "^this line is never printed",
+        "[",
+    ],
+    reason = "but grep could not use expect_output: [; TLC printed no line matching: ^this line is never printed",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expected_output_is_not_a_regular_expression",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    expect_output = ["["],
+    reason = "but grep could not use expect_output: [",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expected_output_is_not_printed_with_expected_violation",
+    compiled = ":counter_checker",
+    config = "Counter_invariant.cfg",
+    expect = "invariant",
+    expect_output = ["^this line is never printed"],
+    reason = "invariant BelowThree violated, as expected, but TLC printed no line matching: ^this line is never printed",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_success_but_invariant_is_violated",
+    compiled = ":counter_checker",
+    config = "Counter_invariant.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 12 (safety violation): invariant BelowThree violated",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_success_but_simulation_violates_invariant",
+    compiled = ":counter_checker",
+    config = "Counter_invariant.cfg",
+    mode = "simulate",
+    reason = "expected TLC to find no error, but TLC exited with status 12 (safety violation): invariant BelowThree violated",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_success_but_deadlocks",
+    check_deadlock = True,
+    compiled = ":counter_checker",
+    config = "Counter_deadlock.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 11 (deadlock): deadlock reached",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_success_but_spec_does_not_parse",
+    config = "Broken.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "Broken.tla",
+)
+
+# Limits.tla is missing from `modules`. TLC must not find it some other way.
+failing_tlc_test(
+    name = "bad_module_not_listed",
+    config = "MCSplit.cfg",
+    modules = ["Counter.tla"],
+    reason = "TLC exited with status 150 (the spec does not parse or has semantic errors): module not staged: Limits.tla (imported by MCSplit); add it to the modules attribute",
+    spec = "MCSplit.tla",
+)
+
+failing_tlc_test(
+    name = "bad_min_distinct_states_too_high",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    min_distinct_states = 7,
+    reason = "TLC found no error but only 6 distinct states; min_distinct_states = 7",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_invariant_violation_but_spec_is_correct",
+    compiled = ":counter_checker",
+    config = "Counter_ok.cfg",
+    expect = "invariant",
+    reason = "expected an invariant violation, but TLC found no error",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_violation_of_wrong_invariant",
+    compiled = ":counter_checker",
+    config = "Counter_invariant.cfg",
+    expect = "invariant",
+    expect_violation_of = "TypeOK",
+    reason = "expected invariant TypeOK to be violated, but TLC reported: invariant BelowThree violated",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_invariant_violation_but_property_is_violated",
+    compiled = ":counter_checker",
+    config = "Counter_action_property.cfg",
+    expect = "invariant",
+    reason = "expected an invariant violation, but TLC exited with status 13 (temporal property violation): property NeverDecreases violated",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_property_violation_but_invariant_is_violated",
+    compiled = ":counter_checker",
+    config = "Counter_box_property.cfg",
+    expect = "property",
+    expect_violation_of = "AlwaysBelowThree",
+    reason = "expected a temporal property violation, but TLC exited with status 12 (safety violation): invariant AlwaysBelowThree violated",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_violation_of_wrong_property",
+    compiled = ":counter_checker",
+    config = "Counter_action_property.cfg",
+    expect = "property",
+    expect_violation_of = "StepsByOneOrWraps",
+    reason = "expected property StepsByOneOrWraps to be violated, but TLC reported: property NeverDecreases violated",
+    spec = "Counter.tla",
+)
+
+# TLC does not say which property a liveness violation belongs to, and this
+# config checks two, so the violation cannot be pinned on EventuallyMax.
+failing_tlc_test(
+    name = "bad_liveness_violation_cannot_be_attributed",
+    compiled = ":counter_checker",
+    config = "Counter_liveness_two_properties.cfg",
+    expect = "property",
+    expect_violation_of = "EventuallyMax",
+    reason = "Counter_liveness_two_properties.cfg checks these properties: EventuallyMax, StepsByOneOrWraps; the violation can only be attributed to EventuallyMax if it is the only PROPERTY in the config",
+    spec = "Counter.tla",
+)
+
+# An ASSUME that cannot be evaluated is an error in the spec, not a false assumption.
+failing_tlc_test(
+    name = "bad_expects_false_assumption_but_assumption_cannot_be_evaluated",
+    compiled = ":counter_checker",
+    config = "Counter_assumption_eval_error.cfg",
+    expect = "assumption",
+    reason = "expected a false assumption; TLC exited with status 10 (assumption violation) but printed no message reporting one",
+    spec = "Counter.tla",
+)
+
+failing_tlc_test(
+    name = "bad_expects_assert_but_invariant_is_violated",
+    compiled = ":counter_checker",
+    config = "Counter_invariant.cfg",
+    expect = "assert",
+    reason = "expected an Assert failure, but TLC exited with status 12 (safety violation): invariant BelowThree violated",
+    spec = "Counter.tla",
+)
+
+# Non-Assert runtime error parity tests (exit 75 matching TLC, no premature Assert).
+[
+    failing_tlc_test(
+        name = name,
+        compiled = ":fast_parity_checker",
+        config = cfg,
+        expect = "assert",
+        reason = "expected an Assert failure; TLC exited with status 75 (error while evaluating the specification) but printed no message reporting one",
+        spec = "FastParity.tla",
+    )
+    for name, cfg in [
+        ("fast_parity_c2_infcap_err", "FastParity_c2_infcap.cfg"),
+        ("fast_parity_c2_infdiff_err", "FastParity_c2_infdiff.cfg"),
+        ("fast_parity_h3a_set_contains_order_err", "FastParity_h3a.cfg"),
+        ("fast_parity_h3b_func_with_order_err", "FastParity_h3b.cfg"),
+        ("fast_parity_h3c_filtered_domain_order_err", "FastParity_h3c.cfg"),
+        ("fast_parity_h3d_with_lazy_order_err", "FastParity_h3d.cfg"),
+        ("fast_parity_m4_domain_diff_order_err", "FastParity_m4.cfg"),
+        ("fast_parity_h4_cyclic_unchanged_err", "FastParity_h4cyc.cfg"),
+        ("fast_parity_m2a_selectseq_nonbool_err", "FastParity_m2a.cfg"),
+        ("fast_parity_m2b_sortseq_nonbool_err", "FastParity_m2b.cfg"),
+        ("fast_parity_r1h5_nat_in_subset_int_err", "FastParity_r1h5.cfg"),
+        ("fast_parity_r1m10c_cardinality_empty_nat_err", "FastParity_r1m10c.cfg"),
+        ("fast_parity_r1m10f_funcset_nat_empty_err", "FastParity_r1m10f.cfg"),
+        ("fast_parity_r2_unbound_init", "FastParity_r2_unbound_init.cfg"),
+        ("fast_parity_r2_unbound_next", "FastParity_r2_unbound_next.cfg"),
+        ("fast_parity_r2_filter_func_nonbool", "FastParity_r2_filter_func_nonbool.cfg"),
+        ("fast_parity_r2_filter_setmap_nonbool", "FastParity_r2_filter_setmap_nonbool.cfg"),
+        ("fast_parity_r3_filter_inv_fc", "FastParity_r3_filter_inv_fc.cfg"),
+        ("fast_parity_r3_filter_inv_sm", "FastParity_r3_filter_inv_sm.cfg"),
+        ("fast_parity_r3_inf_funcset_in_finite", "FastParity_r3_inf_funcset_in_finite.cfg"),
+        ("fast_parity_r4_nat_eq_scalar_fails", "FastParity_r4_nat_eq_scalar_fails.cfg"),
+        ("fast_parity_r4_filter_nat_eq_scalar_fails", "FastParity_r4_filter_nat_eq_scalar_fails.cfg"),
+        ("fast_parity_r4_empty_dom_funcset_nat_fails", "FastParity_r4_empty_dom_funcset_nat_fails.cfg"),
+    ]
+]
+
+[
+    failing_tlc_test(
+        name = name,
+        compiled = ":fast_parity_r5_checker",
+        config = cfg,
+        expect = "assert",
+        reason = "expected an Assert failure; TLC exited with status 75 (error while evaluating the specification) but printed no message reporting one",
+        spec = "FastParityR5.tla",
+    )
+    for name, cfg in [
+        ("fast_parity_r5_err_nat_union_self_eq", "FastParityR5_err_nat_union_self_eq.cfg"),
+        ("fast_parity_r5_err_let_alias_self_eq", "FastParityR5_err_let_alias_self_eq.cfg"),
+        ("fast_parity_r5_err_nat_cross_int_eq_scalar", "FastParityR5_err_nat_cross_int_eq_scalar.cfg"),
+        ("fast_parity_r5_err_empty_cross_nat_eq_scalar", "FastParityR5_err_empty_cross_nat_eq_scalar.cfg"),
+        ("fast_parity_r5_err_nat_in_small_int_set", "FastParityR5_err_nat_in_small_int_set.cfg"),
+        ("fast_parity_r5_err_seq_except_non_int", "FastParityR5_err_seq_except_non_int.cfg"),
+        ("fast_parity_r5_err_func_lazy_key", "FastParityR5_err_func_lazy_key.cfg"),
+        ("fast_parity_r5_err_set_cap_lazy", "FastParityR5_err_set_cap_lazy.cfg"),
+        ("fast_parity_r5_err_set_minus_key", "FastParityR5_err_set_minus_key.cfg"),
+        ("fast_parity_r5_err_big_fn_minus", "FastParityR5_err_big_fn_minus.cfg"),
+        ("fast_parity_r5_err_set_sub_lazy_self", "FastParityR5_err_set_sub_lazy_self.cfg"),
+        ("fast_parity_r5_err_rec_except_int", "FastParityR5_err_rec_except_int.cfg"),
+        ("fast_parity_r5_err_rec_except_nat", "FastParityR5_err_rec_except_nat.cfg"),
+        ("fast_parity_r5_err_tuple_nat_mask", "FastParityR5_err_tuple_nat_mask.cfg"),
+        ("fast_parity_r5_err_nat_eq_str", "FastParityR5_err_nat_eq_str.cfg"),
+        ("fast_parity_r5_err_zero_rec_self_cycle", "FastParityR5_err_zero_rec_self_cycle.cfg"),
+        ("fast_parity_r5_err_r7_seq_except_field", "FastParityR5_err_r7_seq_except_field.cfg"),
+        ("fast_parity_r5_err_r7_empty_seq_except_field", "FastParityR5_err_r7_empty_seq_except_field.cfg"),
+        ("fast_parity_r5_err_r7_tup_nat_eq_scalar", "FastParityR5_err_r7_tup_nat_eq_scalar.cfg"),
+        ("fast_parity_r5_err_r7_rec_nat_eq_scalar", "FastParityR5_err_r7_rec_nat_eq_scalar.cfg"),
+        ("fast_parity_r5_err_r7_const_tup_nat_in_int2", "FastParityR5_err_r7_const_tup_nat_in_int2.cfg"),
+        ("fast_parity_r5_err_r7_state_tup_nat_in_int64", "FastParityR5_err_r7_state_tup_nat_in_int64.cfg"),
+        ("fast_parity_r5_err_r7_state_tup_nat_in_mixed", "FastParityR5_err_r7_state_tup_nat_in_mixed.cfg"),
+        ("fast_parity_r5_err_r7_tup_nat_in_union_mask", "FastParityR5_err_r7_tup_nat_in_union_mask.cfg"),
+        ("fast_parity_r5_err_r7_filtered_dom_key", "FastParityR5_err_r7_filtered_dom_key.cfg"),
+        ("fast_parity_r5_err_r7_empty_cross_subset", "FastParityR5_err_r7_empty_cross_subset.cfg"),
+        ("fast_parity_r5_err_r8_filt_lazy_body", "FastParityR5_err_r8_filt_lazy_body.cfg"),
+        ("fast_parity_r5_err_r8_filt_setmap_lazy_body", "FastParityR5_err_r8_filt_setmap_lazy_body.cfg"),
+        ("fast_parity_r5_err_r8_isfin_nat_cap_str", "FastParityR5_err_r8_isfin_nat_cap_str.cfg"),
+        ("fast_parity_r5_err_r8_isfin_nat_diff_int", "FastParityR5_err_r8_isfin_nat_diff_int.cfg"),
+        ("fast_parity_r5_err_r8_set_nat_scalar", "FastParityR5_err_r8_set_nat_scalar.cfg"),
+        ("fast_parity_r5_err_r8_choose_nat", "FastParityR5_err_r8_choose_nat.cfg"),
+        ("fast_parity_r5_err_r9_func_with_key_first", "FastParityR5_err_r9_func_with_key_first.cfg"),
+    ]
+]
+
+failing_tlc_test(
+    name = "inst_parity_ho_const_err",
+    compiled = ":inst_parity_checker",
+    config = "InstParity_ho_const_err.cfg",
+    modules = ["InstParitySub.tla"],
+    reason = "expected TLC to find no error, but TLC exited with status 151 (error in the config file)",
+    spec = "InstParity.tla",
+)
+
+failing_tlc_test(
+    name = "bad_mixed_unparenthesized_junctions",
+    config = "MixedJuncBad.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "MixedJuncBad.tla",
+)
+
+failing_tlc_test(
+    name = "selectseq_bad_arity",
+    config = "SelectSeqBadArity.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "SelectSeqBadArity.tla",
+)
+
+failing_tlc_test(
+    name = "sortseq_bad_arity",
+    config = "SortSeqBadArity.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "SortSeqBadArity.tla",
+)
+
+failing_tlc_test(
+    name = "unch_let_prime_bad",
+    config = "UnchLetPrimeBad.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "UnchLetPrimeBad.tla",
+)
+
+failing_tlc_test(
+    name = "unch_if_false_prime_bad",
+    config = "UnchIfFalsePrimeBad.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "UnchIfFalsePrimeBad.tla",
+)
+
+failing_tlc_test(
+    name = "unch_op_prime_bad",
+    config = "UnchOpPrimeBad.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "UnchOpPrimeBad.tla",
+)
+
+[
+    failing_tlc_test(
+        name = name,
+        compiled = ":fast_parity_r10_checker",
+        config = cfg,
+        expect = "assert",
+        reason = "expected an Assert failure; TLC exited with status 75 (error while evaluating the specification) but printed no message reporting one",
+        spec = "FastParityR10.tla",
+    )
+    for name, cfg in [
+        ("r10_func_with_val_order", "FastParityR10_func_with_val_order.cfg"),
+        ("r10_func_with_incomp_lazy", "FastParityR10_func_with_incomp_lazy.cfg"),
+        ("r10_func_combine_incomp_lazy", "FastParityR10_func_combine_incomp_lazy.cfg"),
+        ("r10_assert_true_strict", "FastParityR10_assert_true_strict.cfg"),
+    ]
+]
+
+failing_tlc_test(
+    name = "inst_with_paren_bad",
+    config = "InstWithParenBad.cfg",
+    modules = ["InstWithOpsSub.tla"],
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "InstWithParenBad.tla",
+)
+
+[
+    failing_tlc_test(
+        name = name,
+        config = cfg,
+        reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+        spec = spec,
+    )
+    for name, spec, cfg in [
+        ("level_wf_temporal_bad", "LevelWfTemporalBad.tla", "LevelWfTemporalBad.cfg"),
+        ("level_box_act_temporal_bad", "LevelBoxActTemporalBad.tla", "LevelBoxActTemporalBad.cfg"),
+        ("level_enabled_temporal_bad", "LevelEnabledTemporalBad.tla", "LevelEnabledTemporalBad.cfg"),
+        ("level_ho_prime_bad", "LevelHoPrimeBad.tla", "LevelHoPrimeBad.cfg"),
+        ("level_except_at_prime_bad", "LevelExceptAtPrimeBad.tla", "LevelExceptAtPrimeBad.cfg"),
+        ("level_assume_state_bad", "LevelAssumeStateBad.tla", "LevelAssumeStateBad.cfg"),
+    ]
+]
+
+[
+    failing_tlc_test(
+        name = name,
+        compiled = ":fast_parity_r11_checker",
+        config = cfg,
+        expect = "assert",
+        reason = "expected an Assert failure; TLC exited with status 75 (error while evaluating the specification) but printed no message reporting one",
+        spec = "FastParityR11.tla",
+    )
+    for name, cfg in [
+        ("r11_func_with_nonfunc", "FastParityR11_func_with_nonfunc.cfg"),
+        ("r11_func_with_incomp_key", "FastParityR11_func_with_incomp_key.cfg"),
+        ("r11_empty_cross_func_ctor", "FastParityR11_empty_cross_fc.cfg"),
+        ("r11_empty_cross_union_func_ctor", "FastParityR11_empty_cross_union_fc.cfg"),
+        ("r11_empty_funcset_func_ctor", "FastParityR11_empty_funcset_fc.cfg"),
+        ("r11_empty_recset_func_ctor", "FastParityR11_empty_recset_fc.cfg"),
+    ]
+]
+
+failing_tlc_test(
+    name = "r11_sim_init_false",
+    compiled = ":fast_parity_r11_checker",
+    config = "FastParityR11_sim_init_false.cfg",
+    mode = "simulate",
+    reason = "expected TLC to find no error, but TLC exited with status 255 (TLC error)",
+    sim_depth = 5,
+    sim_traces = 5,
+    spec = "FastParityR11.tla",
+)
+
+failing_tlc_test(
+    name = "inst_with_cross_bad",
+    config = "InstWithCrossBad.cfg",
+    modules = ["InstUserInfixSub.tla"],
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "InstWithCrossBad.tla",
+)
+
+[
+    failing_tlc_test(
+        name = name,
+        config = cfg,
+        reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+        spec = spec,
+    )
+    for name, spec, cfg in [
+        ("level_ho_let_if_false_bad", "LevelHoLetIfFalseBad.tla", "LevelHoLetIfFalseBad.cfg"),
+        ("level_ho_let_op_local_bad", "LevelHoLetOpLocalBad.tla", "LevelHoLetOpLocalBad.cfg"),
+        ("level_ho_let_nested_bad", "LevelHoLetNestedBad.tla", "LevelHoLetNestedBad.cfg"),
+        ("level_ho_let_pass_param_bad", "LevelHoLetPassParamBad.tla", "LevelHoLetPassParamBad.cfg"),
+        ("level_ho_let_indirect_bad", "LevelHoLetIndirectBad.tla", "LevelHoLetIndirectBad.cfg"),
+        ("const_cross_bad", "ConstCrossBad.tla", "ConstCrossBad.cfg"),
+        ("level_box_bare_action_bad", "LevelBoxBareActionBad.tla", "LevelBoxBareActionBad.cfg"),
+        ("level_diamond_bare_action_bad", "LevelDiamondBareActionBad.tla", "LevelDiamondBareActionBad.cfg"),
+        ("level_leads_to_bare_action_bad", "LevelLeadsToBareActionBad.tla", "LevelLeadsToBareActionBad.cfg"),
+        ("lex_digit_no_letter_bad", "LexDigitNoLetterBad.tla", "LexDigitNoLetterBad.cfg"),
+        ("lex_double_minus_bad", "LexDoubleMinusBad.tla", "LexDoubleMinusBad.cfg"),
+        ("ho_let_arg_bad", "HoLetArgBad.tla", "HoLetArgBad.cfg"),
+        ("ho_let_lambda_arg_bad", "HoLetLambdaArgBad.tla", "HoLetLambdaArgBad.cfg"),
+    ]
+]
+
+failing_tlc_test(
+    name = "inst_qual_arity_unused_bad",
+    config = "InstQualArityUnusedBad.cfg",
+    modules = ["InstQualSub.tla"],
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "InstQualArityUnusedBad.tla",
+)
+
+failing_tlc_test(
+    name = "assume_missing_inv_bad",
+    compiled = ":assume_missing_inv_bad_checker",
+    config = "AssumeMissingInvBad.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 151 (error in the config file)",
+    spec = "AssumeMissingInvBad.tla",
+)
+
+failing_tlc_test(
+    name = "r13_recset_field_order_err",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_recset_err.cfg",
+    expect = "assert",
+    reason = "expected an Assert failure; TLC exited with status 75 (error while evaluating the specification) but printed no message reporting one",
+    spec = "FastParityR13.tla",
+)
+
+failing_tlc_test(
+    name = "r13_const_inv_false",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_const_inv_false.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 151 (error in the config file)",
+    spec = "FastParityR13.tla",
+)
+
+failing_tlc_test(
+    name = "r13_const_prop_false",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_const_prop_false.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 151 (error in the config file)",
+    spec = "FastParityR13.tla",
+)
+
+failing_tlc_test(
+    name = "r13_diam_angle_bad",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_diam_angle_bad.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 255 (TLC error)",
+    spec = "FastParityR13.tla",
+)
+
+failing_tlc_test(
+    name = "r13_box_diam_box_bad",
+    compiled = ":fast_parity_r13_checker",
+    config = "FastParityR13_box_diam_box_bad.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 255 (TLC error)",
+    spec = "FastParityR13.tla",
+)
+
+failing_tlc_test(
+    name = "r13_inst_unused_nosuch_bad",
+    config = "InstUnusedNoSuchBad.cfg",
+    modules = ["InstUnusedSub.tla"],
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "InstUnusedNoSuchBad.tla",
+)
+
+[
+    failing_tlc_test(
+        name = name,
+        config = cfg,
+        reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+        spec = spec,
+    )
+    for name, spec, cfg in [
+        ("r13_lvl_let_ho_deps_bad", "LvlLetHoDepsBad.tla", "LvlLetHoDepsBad.cfg"),
+        ("r13_redef_std_op_bad", "RedefStdOpBad.tla", "RedefStdOpBad.cfg"),
+        ("r13_bp_add_conflict_bad", "BpAddConflictBad.tla", "BpAddConflictBad.cfg"),
+        ("r13_op_cross_lambda_bad", "OpCrossLambdaBad.tla", "OpCrossLambdaBad.cfg"),
+        ("r14_dup_tuple_binder_bad", "R14DupTupleBinderBad.tla", "R14DupTupleBinderBad.cfg"),
+        ("r14_shadow_binder_bad", "R14ShadowBinderBad.tla", "R14ShadowBinderBad.cfg"),
+        ("r14_temp_in_add_bad", "R14TempInAddBad.tla", "R14TempInAddBad.cfg"),
+        ("r14_mixed_act_temp_and_bad", "R14MixedActTempAndBad.tla", "R14MixedActTempAndBad.cfg"),
+        ("r14_const_redef_std_op_bad", "R14ConstRedefStdOpBad.tla", "R14ConstRedefStdOpBad.cfg"),
+        ("r14_underscore_ident_bad", "R14UnderscoreIdentBad.tla", "R14UnderscoreIdentBad.cfg"),
+    ]
+]
+
+[
+    failing_tlc_test(
+        name = name,
+        compiled = ":fast_parity_r14_checker",
+        config = cfg,
+        reason = "expected TLC to find no error, but TLC exited with status 151 (error in the config file)",
+        spec = "FastParityR14.tla",
+    )
+    for name, cfg in [
+        ("r14_const_init_false_bad", "FastParityR14_const_init_false.cfg"),
+        ("r14_const_next_false_bad", "FastParityR14_const_next_false.cfg"),
+        ("r14_spec_const_init_bad", "FastParityR14_spec_const_init.cfg"),
+    ]
+]
+
+[
+    failing_tlc_test(
+        name = name,
+        compiled = ":fast_parity_r14_checker",
+        config = cfg,
+        expect = "assert",
+        reason = "expected an Assert failure; TLC exited with status 75 (error while evaluating the specification) but printed no message reporting one",
+        spec = "FastParityR14.tla",
+    )
+    for name, cfg in [
+        ("r14_ill_typed_in_funcset_bad", "FastParityR14_bad_funcset.cfg"),
+        ("r14_ill_typed_in_recset_bad", "FastParityR14_bad_recset.cfg"),
+        ("r14_ill_typed_in_seq_bad", "FastParityR14_bad_seq.cfg"),
+        ("r14_ill_typed_in_cross_bad", "FastParityR14_bad_cross.cfg"),
+    ]
+]
+
+failing_tlc_test(
+    name = "r14_inst_chain_unused_arity_bad",
+    config = "R14ChainTop.cfg",
+    modules = [
+        "R14ChainSub.tla",
+        "R14ChainMid.tla",
+    ],
+    reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+    spec = "R14ChainTop.tla",
+)
+
+[
+    failing_tlc_test(
+        name = name,
+        compiled = ":fast_parity_r15_checker",
+        config = cfg,
+        expect = "assert",
+        reason = "expected an Assert failure; TLC exited with status 75 (error while evaluating the specification) but printed no message reporting one",
+        spec = "FastParityR15.tla",
+    )
+    for name, cfg in [
+        ("r15_large_funcset_eq_empty_bad", "FastParityR15_bad_funcset_empty.cfg"),
+        ("r15_dom_stutter_nat_bad", "FastParityR15_bad_stutter_nat.cfg"),
+    ]
+]
+
+[
+    failing_tlc_test(
+        name = name,
+        config = cfg,
+        modules = ["R15WithPrefixPlusSub.tla"],
+        reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+        spec = spec,
+    )
+    for name, spec, cfg in [
+        ("r15_with_temp_bad", "R15WithTempBad.tla", "R15WithTempBad.cfg"),
+        ("r15_with_ho_bad", "R15WithHoBad.tla", "R15WithHoBad.cfg"),
+    ]
+]
+
+[
+    failing_tlc_test(
+        name = name,
+        config = cfg,
+        reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+        spec = spec,
+    )
+    for name, spec, cfg in [
+        ("r15_selectseq_double_prime_bad", "R15SelectSeqDoublePrimeBad.tla", "R15SelectSeqDoublePrimeBad.cfg"),
+        ("r15_selectseq_double_prime_op_bad", "R15SelectSeqDoublePrimeOpBad.tla", "R15SelectSeqDoublePrimeOpBad.cfg"),
+        ("r15_subscript_dot_bad", "R15SubscriptDotBad.tla", "R15SubscriptDotBad.cfg"),
+        ("r16_subscript_op_call_bad", "R16SubscriptOpCallBad.tla", "R16SubscriptOpCallBad.cfg"),
+        ("r18_empty_args_bad", "R18EmptyArgsBad.tla", "R18EmptyArgsBad.cfg"),
+    ]
+]
+
+failing_tlc_test(
+    name = "r18_action_prop_bad",
+    config = "R18ActionPropBad.cfg",
+    reason = "expected TLC to find no error, but TLC exited with status 151 (error in the config file)",
+    spec = "R18ActionPropBad.tla",
+)
+
+tlc_test(
+    name = "r18_mixed_box_live",
+    config = "R18MixedBoxLive.cfg",
+    min_distinct_states = 3,
+    spec = "R18MixedBoxLive.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "r18_let_fairness",
+    config = "R18LetFairness.cfg",
+    min_distinct_states = 3,
+    spec = "R18LetFairness.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "r18_subset_inf_eq",
+    config = "R18SubsetInfEq.cfg",
+    min_distinct_states = 1,
+    spec = "R18SubsetInfEq.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "r19_param_let_fairness",
+    config = "R19ParamLetFairness.cfg",
+    min_distinct_states = 3,
+    spec = "R19ParamLetFairness.tla",
+    workers = 1,
+)
+
+###############################################################################
+# 3. Must be rejected at analysis time
+###############################################################################
+
+rejected_tlc_test(
+    name = "invalid_two_modules_with_the_same_file_name",
+    config = "MCSplit.cfg",
+    message = "two different files are both named Counter.tla: tla/testdata/Counter.tla and tla/testdata/lib/Counter.tla",
+    modules = [
+        "Counter.tla",
+        "//tla/testdata/lib:Counter.tla",
+        "//tla/testdata/lib:Limits.tla",
+    ],
+    spec = "MCSplit.tla",
+)
+
+rejected_tlc_test(
+    name = "invalid_empty_expected_output",
+    config = "Counter_ok.cfg",
+    expect_output = [""],
+    message = "attribute expect_output: must not hold an empty pattern, which every output matches",
+    spec = "Counter.tla",
+)
+
+rejected_tlc_test(
+    name = "invalid_expected_output_with_a_newline",
+    config = "Counter_ok.cfg",
+    expect_output = ["this line is never printed\n"],
+    message = "attribute expect_output: must not hold a pattern with a newline",
+    spec = "Counter.tla",
+)
+
+rejected_tlc_test(
+    name = "invalid_min_distinct_states_with_expected_violation",
+    config = "Counter_invariant.cfg",
+    expect = "invariant",
+    message = "attribute min_distinct_states: needs the state count of a completed exhaustive check, so it requires mode = \"check\" and expect = \"success\" (got mode = \"check\", expect = \"invariant\")",
+    min_distinct_states = 3,
+    spec = "Counter.tla",
+)
+
+rejected_tlc_test(
+    name = "invalid_min_distinct_states_in_simulation",
+    config = "Counter_ok.cfg",
+    message = "attribute min_distinct_states: needs the state count of a completed exhaustive check, so it requires mode = \"check\" and expect = \"success\" (got mode = \"simulate\", expect = \"success\")",
+    min_distinct_states = 3,
+    mode = "simulate",
+    spec = "Counter.tla",
+)
+
+rejected_tlc_test(
+    name = "invalid_expect_violation_of_with_success",
+    config = "Counter_ok.cfg",
+    expect_violation_of = "TypeOK",
+    message = "attribute expect_violation_of: only applies to expect = \"invariant\" or \"property\", got expect = \"success\"",
+    spec = "Counter.tla",
+)
+
+rejected_tlc_test(
+    name = "invalid_jvm_heap",
+    config = "Counter_ok.cfg",
+    jvm_heap = "lots",
+    message = "attribute jvm_heap: must look like \"512m\" or \"4g\", got \"lots\"",
+    spec = "Counter.tla",
+)

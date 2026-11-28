@@ -1,0 +1,147 @@
+# Runs `bazel ci` (tools/bazel, tools/ci/ci.sh), dual-engine TLC parity, and Cargo workspace checks.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bazel:
+    name: bazel ci & parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            releases.bazel.build:443
+            bcr.bazel.build:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            cdn.azul.com:443
+            results-receiver.actions.githubusercontent.com:443
+          disable-sudo-and-containers: true
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          cache-save: ${{ github.event_name == 'push' }}
+          bazelrc: |
+            common --color=yes
+            build --spawn_strategy=linux-sandbox
+            build --disk_cache=~/.cache/bazel-disk
+            build --experimental_disk_cache_gc_max_size=4G
+
+      - name: Restore the disk cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/bazel-disk
+          key: bazel-disk-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.sha }}
+          restore-keys: bazel-disk-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - name: bazel ci
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            bazel ci --base=HEAD^1
+            bazel test --config=ci --//tla:engine=both //tla/testdata/... //examples/...
+          else
+            bazel ci --//tla:engine=both
+          fi
+
+      - name: Save the disk cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/bazel-disk
+          key: bazel-disk-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.sha }}
+
+  cargo:
+    name: cargo fmt, clippy & test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            objects.githubusercontent.com:443
+            crates.io:443
+            index.crates.io:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            results-receiver.actions.githubusercontent.com:443
+          disable-sudo-and-containers: true
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore Cargo and Rust toolchain cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-1.100.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-1.100.0-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install pinned Rust toolchain (1.100.0)
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.100.0
+          rustc --version
+
+      - name: Cargo fmt, clippy, and test
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Save Cargo and Rust toolchain cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-1.100.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}

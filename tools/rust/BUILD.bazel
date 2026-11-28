@@ -1,0 +1,43 @@
+"""Rust toolchain configuration that is ours rather than a rule set's default.
+
+prost_toolchain generates Rust from .proto files for rust_prost_library: prost
+messages, and tonic clients and servers for any services. protoc itself comes
+from the protobuf module, prebuilt.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library_group")
+load("@rules_rust_prost//:defs.bzl", "rust_prost_toolchain")
+
+rust_library_group(
+    name = "prost_runtime",
+    deps = ["@eistla_crates//:prost"],
+)
+
+# What generated service code links against. tonic 0.14 moved the prost codec
+# into its own crate, tonic-prost, which the generated code names directly.
+rust_library_group(
+    name = "tonic_runtime",
+    deps = [
+        ":prost_runtime",
+        "@eistla_crates//:tonic",
+        "@eistla_crates//:tonic-prost",
+    ],
+)
+
+rust_prost_toolchain(
+    name = "prost_toolchain_impl",
+    # Use prost-types for google.protobuf.* rather than generating them again
+    # in every crate that imports one.
+    compile_well_known_types = False,
+    prost_plugin = "@eistla_crates//:protoc-gen-prost__protoc-gen-prost",
+    prost_runtime = ":prost_runtime",
+    prost_types = "@eistla_crates//:prost-types",
+    tonic_plugin = "@eistla_crates//:protoc-gen-tonic__protoc-gen-tonic",
+    tonic_runtime = ":tonic_runtime",
+)
+
+toolchain(
+    name = "prost_toolchain",
+    toolchain = ":prost_toolchain_impl",
+    toolchain_type = "@rules_rust_prost//:toolchain_type",
+)

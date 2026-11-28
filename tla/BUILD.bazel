@@ -1,0 +1,71 @@
+# TLA+ tooling. `tlc_test` and `tla_spec_binary` are defined in defs.bzl; self-tests are in testdata/.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files(
+    ["private/tlc_runner.sh.tpl"],
+    # Only the tlc_test rule uses it, as an implicit dependency, and those are
+    # checked against the package that defines the rule: this one.
+    visibility = ["//visibility:private"],
+)
+
+# Selects which TLA+ checking engine `tlc_test` targets run:
+#   - "rust": native TLA+-to-Rust engine (//crates/cli:eistla or compiled)
+#   - "tlc":  Java TLC (v1.7.4)
+#   - "both": runs both engines and verifies matching outcomes and state counts
+string_flag(
+    name = "engine",
+    build_setting_default = "rust",
+    values = [
+        "rust",
+        "tlc",
+        "both",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "engine_rust",
+    flag_values = {":engine": "rust"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "engine_tlc",
+    flag_values = {":engine": "tlc"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "engine_both",
+    flag_values = {":engine": "both"},
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "engine_uses_rust",
+    match_any = [
+        ":engine_rust",
+        ":engine_both",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "engine_uses_tlc",
+    match_any = [
+        ":engine_tlc",
+        ":engine_both",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "tlc_runner_both_guards_test",
+    size = "small",
+    srcs = ["tlc_runner_both_guards_test.sh"],
+    data = ["private/tlc_runner.sh.tpl"],
+    deps = ["@rules_shell//shell/runfiles"],
+)

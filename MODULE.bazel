@@ -1,0 +1,127 @@
+"""EisTLA: AOT-compiling native Rust TLA+ model checker and distributed BFS engine."""
+
+module(
+    name = "eistla",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "rules_java", version = "9.9.0")
+bazel_dep(name = "rules_rust", version = "0.75.0")
+bazel_dep(name = "rules_shell", version = "0.10.0")
+
+bazel_dep(name = "protobuf", version = "33.4", dev_dependency = True)
+bazel_dep(name = "rules_rust_prost", version = "0.75.0", dev_dependency = True)
+
+###############################################################################
+# TLA+ model checker (TLC)
+###############################################################################
+
+# The stable release jar, pinned by checksum. Do not move this to the v1.8.0
+# "rolling" pre-release: that asset is replaced in place, so a checksum pin
+# breaks every time upstream publishes.
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "tla2tools",
+    downloaded_file_path = "tla2tools.jar",
+    sha256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+    urls = ["https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"],
+)
+
+###############################################################################
+# Rust
+###############################################################################
+
+# The version, edition and archive hashes are in this file, which
+# tools/rust/update_toolchain.py writes.
+include("//tools/rust:toolchain.MODULE.bazel")
+
+###############################################################################
+# Third-party Rust crates
+###############################################################################
+
+# Every crate a Bazel target depends on is named here, as @eistla_crates//:<name>.
+# tools/rust/Cargo.bazel.lock pins the full Cargo graph, and
+# tools/rust/cargo-bazel-lock.json ships the pre-spliced crate_universe lockfile
+# so external Bzlmod consumers can use EisTLA without repinning.
+#
+# After changing a spec, re-pin with:
+#
+#   CARGO_BAZEL_REPIN=1 bazel mod tidy
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+
+# gRPC: tonic over prost. tonic, tonic-prost, prost and prost-types move
+# together; protoc-gen-prost and protoc-gen-tonic are the protoc plugins that
+# generate code for that version (0.5 targets prost and tonic 0.14).
+crate.spec(
+    package = "prost",
+    version = "0.14.6",
+)
+crate.spec(
+    package = "prost-types",
+    version = "0.14.6",
+)
+crate.spec(
+    package = "tonic",
+    version = "0.14.9",
+)
+crate.spec(
+    package = "tonic-prost",
+    version = "0.14.9",
+)
+crate.spec(
+    package = "protoc-gen-prost",
+    version = "0.5.0",
+)
+crate.annotation(
+    crate = "protoc-gen-prost",
+    gen_binaries = ["protoc-gen-prost"],
+)
+crate.spec(
+    package = "protoc-gen-tonic",
+    version = "0.5.0",
+)
+crate.annotation(
+    crate = "protoc-gen-tonic",
+    gen_binaries = ["protoc-gen-tonic"],
+)
+
+# Async runtime.
+crate.spec(
+    features = [
+        "macros",
+        "net",
+        "rt-multi-thread",
+        "sync",
+        "time",
+    ],
+    package = "tokio",
+    version = "1.54.1",
+)
+crate.spec(
+    features = ["net"],
+    package = "tokio-stream",
+    version = "0.1.19",
+)
+crate.from_specs(
+    name = "eistla_crates",
+    cargo_lockfile = "//tools/rust:Cargo.bazel.lock",
+    lockfile = "//tools/rust:cargo-bazel-lock.json",
+)
+use_repo(crate, "eistla_crates")
+
+# Code generation for .proto files (used only by dev tests: proto_sync_test and
+# //tools/rust/testdata:echo_test). Marked dev_dependency so external consumers
+# neither fetch protobuf/protoc nor override their own prost toolchain.
+register_toolchains(
+    "//tools/rust:prost_toolchain",
+    dev_dependency = True,
+)
+
+###############################################################################
+# Lint and CI tools
+###############################################################################
+
+ci_tools = use_extension("//tools/ci:extensions.bzl", "ci_tools", dev_dependency = True)
+use_repo(ci_tools, "ci_tools")

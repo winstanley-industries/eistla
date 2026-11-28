@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cli",
+    "crates/cluster",
+    "crates/codegen",
+    "crates/ir",
+    "crates/runtime",
+    "crates/sema",
+    "crates/syntax",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/winstanley-industries/eistla"
+description = "Drop-in native TLA+ to Rust compiler, parallel runtime, and distributed BFS model checker"
+
+[workspace.dependencies]
+eistla-ir = { path = "crates/ir", version = "0.1.0" }
+eistla-syntax = { path = "crates/syntax", version = "0.1.0" }
+eistla-sema = { path = "crates/sema", version = "0.1.0" }
+eistla-codegen = { path = "crates/codegen", version = "0.1.0" }
+eistla-runtime = { path = "crates/runtime", version = "0.1.0" }
+eistla-cluster = { path = "crates/cluster", version = "0.1.0" }
+eistla-cli = { path = "crates/cli", version = "0.1.0" }
+
+prost = "0.14.6"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1.19", features = ["net"] }
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(eistla_bazel)"] }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }

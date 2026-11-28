@@ -1,0 +1,129 @@
+load("//tla:defs.bzl", "tla_spec_binary", "tlc_test")
+
+filegroup(
+    name = "example_specs",
+    srcs = glob([
+        "*.cfg",
+        "*.tla",
+    ]),
+    visibility = ["//visibility:public"],
+)
+
+tla_spec_binary(
+    name = "die_hard_checker",
+    spec = "DieHard.tla",
+)
+
+tlc_test(
+    name = "die_hard",
+    compiled = ":die_hard_checker",
+    config = "DieHard.cfg",
+    expect = "invariant",
+    expect_violation_of = "NotSolved",
+    spec = "DieHard.tla",
+    workers = 1,
+)
+
+tla_spec_binary(
+    name = "two_phase_checker",
+    spec = "TwoPhase.tla",
+)
+
+tlc_test(
+    name = "two_phase",
+    check_deadlock = True,
+    compiled = ":two_phase_checker",
+    config = "TwoPhase.cfg",
+    min_distinct_states = 50,
+    spec = "TwoPhase.tla",
+    workers = 2,
+)
+
+tla_spec_binary(
+    name = "consensus_checker",
+    modules = [
+        "Consensus.tla",
+        "ConsensusBase.tla",
+        "ConsensusTypes.tla",
+    ],
+    spec = "MCConsensus.tla",
+)
+
+tlc_test(
+    name = "consensus_ok",
+    check_deadlock = True,
+    compiled = ":consensus_checker",
+    config = "consensus_ok.cfg",
+    min_distinct_states = 50,
+    modules = [
+        "Consensus.tla",
+        "ConsensusBase.tla",
+        "ConsensusTypes.tla",
+    ],
+    spec = "MCConsensus.tla",
+    workers = 2,
+)
+
+tlc_test(
+    name = "consensus_fault",
+    check_deadlock = False,
+    compiled = ":consensus_checker",
+    config = "consensus_fault.cfg",
+    expect = "invariant",
+    expect_violation_of = "SingleLeaderPerTerm",
+    modules = [
+        "Consensus.tla",
+        "ConsensusBase.tla",
+        "ConsensusTypes.tla",
+    ],
+    spec = "MCConsensus.tla",
+    workers = 2,
+)
+
+tlc_test(
+    name = "consensus_witness",
+    check_deadlock = False,
+    compiled = ":consensus_checker",
+    config = "consensus_witness.cfg",
+    expect = "invariant",
+    expect_violation_of = "WitnessCommitted",
+    modules = [
+        "Consensus.tla",
+        "ConsensusBase.tla",
+        "ConsensusTypes.tla",
+    ],
+    spec = "MCConsensus.tla",
+    workers = 2,
+)
+
+tlc_test(
+    name = "consensus_deadlock",
+    check_deadlock = True,
+    compiled = ":consensus_checker",
+    config = "consensus_deadlock.cfg",
+    expect = "deadlock",
+    modules = [
+        "Consensus.tla",
+        "ConsensusBase.tla",
+        "ConsensusTypes.tla",
+    ],
+    spec = "MCConsensus.tla",
+    workers = 2,
+)
+
+tla_spec_binary(
+    name = "storage_mini_checker",
+    modules = ["StorageMini.tla"],
+    spec = "MCStorageMini.tla",
+)
+
+tlc_test(
+    name = "storage_mini",
+    check_deadlock = True,
+    compiled = ":storage_mini_checker",
+    config = "storage_ok.cfg",
+    min_distinct_states = 20,
+    modules = ["StorageMini.tla"],
+    spec = "MCStorageMini.tla",
+    workers = 2,
+)

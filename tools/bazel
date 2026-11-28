@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+#
+# Bazelisk, and Bazel's own launcher, run this script in place of Bazel, with
+# BAZEL_REAL set to the Bazel binary that .bazelversion names. It adds two
+# commands, which tools/ci/ci.sh implements:
+#
+#   bazel ci        run every check that CI runs (`bazel ci --help`)
+#   bazel format    fix formatting in place
+#
+# and hands every other command to Bazel untouched. BAZELISK_SKIP_WRAPPER=1
+# bypasses it.
+#
+# Must stay compatible with bash 3.2, the /bin/bash that ships with macOS.
+
+if [ -z "${BAZEL_REAL:-}" ]; then
+  echo >&2 "tools/bazel: BAZEL_REAL is not set; run this through bazelisk as 'bazel'."
+  exit 2
+fi
+
+# The command is the first argument that is not a startup option. A startup
+# option given as two words (--output_base /x) ends the search early, and the
+# command then goes to Bazel unchanged.
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    ci | format) exec "$(dirname "${BASH_SOURCE[0]}")/ci/ci.sh" "$@" ;;
+    *) break ;;
+  esac
+done
+
+exec "$BAZEL_REAL" "$@"

@@ -1,0 +1,74 @@
+"""Stern-Dill owner-partitioned distributed BFS model checker over tonic gRPC."""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(
+    [
+        "cluster.proto",
+        "src/generated/eistla_cluster.rs",
+    ],
+    visibility = ["//tools/rust/proto_sync:__pkg__"],
+)
+
+rust_library(
+    name = "cluster",
+    srcs = [
+        "src/codec.rs",
+        "src/generated/eistla_cluster.rs",
+        "src/lib.rs",
+        "src/node.rs",
+        "src/proto.rs",
+        "src/quiescence.rs",
+    ],
+    crate_name = "eistla_cluster",
+    edition = "2024",
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/ir",
+        "@eistla_crates//:prost",
+        "@eistla_crates//:tokio",
+        "@eistla_crates//:tokio-stream",
+        "@eistla_crates//:tonic",
+        "@eistla_crates//:tonic-prost",
+    ],
+)
+
+rust_test(
+    name = "cluster_test",
+    size = "medium",
+    crate = ":cluster",
+    edition = "2024",
+)
+
+rust_test(
+    name = "loopback_test",
+    size = "small",
+    srcs = ["tests/loopback_test.rs"],
+    edition = "2024",
+    deps = [
+        ":cluster",
+        "//crates/ir",
+        "@eistla_crates//:tokio",
+        "@eistla_crates//:tokio-stream",
+        "@eistla_crates//:tonic",
+    ],
+)
+
+rust_test(
+    name = "real_spec_cluster_test",
+    size = "medium",
+    srcs = ["tests/real_spec_cluster_test.rs"],
+    data = ["//examples:example_specs"],
+    edition = "2024",
+    deps = [
+        ":cluster",
+        "//crates/ir",
+        "//crates/runtime",
+        "//crates/sema",
+        "//crates/syntax",
+    ],
+)

@@ -1,0 +1,25 @@
+"""Single-node parallel TLA+ runtime (FpSet128, symmetry, HIR evaluator, BFS, liveness, simulation, CLI)."""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+SRCS = glob(["src/**/*.rs"])
+
+rust_library(
+    name = "runtime",
+    srcs = SRCS,
+    crate_name = "eistla_runtime",
+    edition = "2024",
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+    visibility = ["//visibility:public"],
+    deps = ["//crates/ir"],
+)
+
+rust_test(
+    name = "runtime_test",
+    size = "small",
+    crate = ":runtime",
+    edition = "2024",
+)

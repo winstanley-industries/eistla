@@ -1,0 +1,41 @@
+"""What `bazel ci` and `bazel format` run (tools/bazel).
+
+    bazel run //tools/ci:lint      check every file that no Bazel rule covers
+    bazel run //tools/ci:format    rewrite those files in place where a tool can
+
+Rust is not here: clippy and rustfmt run as aspects on the Rust targets
+themselves (`--config=lint` in .bazelrc). The tools are prebuilt binaries
+pinned in multitool.lock.json (see extensions.bzl).
+"""
+
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+exports_files(["multitool.lock.json"])
+
+TOOLS = {
+    "ACTIONLINT": "@ci_tools//:actionlint",
+    "BUILDIFIER": "@ci_tools//:buildifier",
+    "RUFF": "@ci_tools//:ruff",
+    "SHELLCHECK": "@ci_tools//:shellcheck",
+    "ZIZMOR": "@ci_tools//:zizmor",
+}
+
+[
+    sh_binary(
+        name = name,
+        srcs = ["lint.sh"],
+        args = [mode],
+        data = TOOLS.values(),
+        env = {
+            var: "$(rlocationpath %s)" % tool
+            for var, tool in TOOLS.items()
+        },
+        # Only `bazel run`, never `bazel build //...`: no build needs the tools.
+        tags = ["manual"],
+        deps = ["@rules_shell//shell/runfiles"],
+    )
+    for name, mode in [
+        ("lint", "check"),
+        ("format", "fix"),
+    ]
+]

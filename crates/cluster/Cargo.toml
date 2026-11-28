@@ -1,0 +1,23 @@
+[package]
+name = "eistla-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stern-Dill owner-partitioned distributed BFS TLA+ model checker over tonic gRPC"
+
+[dependencies]
+eistla-ir.workspace = true
+prost.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[dev-dependencies]
+eistla-runtime.workspace = true
+eistla-sema.workspace = true
+eistla-syntax.workspace = true
+
+[lints]
+workspace = true

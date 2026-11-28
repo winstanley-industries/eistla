@@ -1,0 +1,26 @@
+[package]
+name = "eistla-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "TLA+-to-Rust ahead-of-time code generator"
+
+[features]
+default = ["codegen-bin"]
+codegen-bin = ["dep:eistla-sema"]
+
+[[bin]]
+name = "eistla-codegen"
+path = "src/main.rs"
+required-features = ["codegen-bin"]
+
+[dependencies]
+eistla-ir.workspace = true
+eistla-sema = { workspace = true, optional = true }
+
+[dev-dependencies]
+eistla-runtime.workspace = true
+
+[lints]
+workspace = true

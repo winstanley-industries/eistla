@@ -1,0 +1,10 @@
+# A second package, so that the self-tests in the parent package can take
+# modules from somewhere other than their own directory.
+
+exports_files(
+    [
+        "Counter.tla",
+        "Limits.tla",
+    ],
+    visibility = ["//tla/testdata:__pkg__"],
+)

@@ -1,0 +1,24 @@
+"""Shared IR, canonical TLA+ values, 128-bit fingerprints, and evaluation traits."""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+SRCS = glob(["src/**/*.rs"])
+
+rust_library(
+    name = "ir",
+    srcs = SRCS,
+    crate_name = "eistla_ir",
+    edition = "2024",
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "ir_test",
+    size = "small",
+    crate = ":ir",
+    edition = "2024",
+)

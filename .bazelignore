@@ -1,0 +1,4 @@
+# Ignore agent worktrees, Cargo target dir, and local scratch directories.
+.claude
+local
+target

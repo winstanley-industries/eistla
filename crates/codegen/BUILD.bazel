@@ -1,0 +1,48 @@
+"""TLA+-to-Rust ahead-of-time code generator (`eistla_codegen`)."""
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+LIB_SRCS = [
+    "src/emit.rs",
+    "src/fast_emit.rs",
+    "src/hir_serialize.rs",
+    "src/lib.rs",
+    "src/opt.rs",
+    "src/tests.rs",
+]
+
+rust_library(
+    name = "codegen",
+    srcs = LIB_SRCS,
+    crate_name = "eistla_codegen",
+    edition = "2024",
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+    visibility = ["//visibility:public"],
+    deps = ["//crates/ir"],
+)
+
+rust_binary(
+    name = "eistla_codegen",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    rustc_flags = [
+        "-C",
+        "opt-level=3",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":codegen",
+        "//crates/sema",
+    ],
+)
+
+rust_test(
+    name = "codegen_test",
+    size = "small",
+    crate = ":codegen",
+    edition = "2024",
+    deps = ["//crates/runtime"],
+)
