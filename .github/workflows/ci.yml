@@ -22,9 +22,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Allow unprivileged user namespaces
-        run: sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
-
       - name: Harden the runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
@@ -55,7 +52,6 @@ jobs:
           cache-save: ${{ github.event_name == 'push' }}
           bazelrc: |
             common --color=yes
-            build --spawn_strategy=linux-sandbox
             build --disk_cache=~/.cache/bazel-disk
             build --experimental_disk_cache_gc_max_size=4G
 
