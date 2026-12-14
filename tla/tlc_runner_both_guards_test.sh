@@ -112,6 +112,34 @@ case "${MOCK_CASE}" in
     echo "BOOM"
     exit 14
     ;;
+  flags_forwarded)
+    echo "ARGS:$*:"
+    echo "Model checking completed. No error has been found."
+    echo "10 states generated, 6 distinct states found, 0 states left on queue."
+    exit 0
+    ;;
+  tool_mode_1_header)
+    echo "@!@!@STARTMSG 2110:1 @!@!@"
+    echo "Invariant InvA is violated."
+    echo "@!@!@ENDMSG 2110 @!@!@"
+    echo "@!@!@STARTMSG 2217:4 @!@!@"
+    echo "1: <Initial predicate>"
+    echo "x = 0"
+    echo "@!@!@ENDMSG 2217 @!@!@"
+    exit 12
+    ;;
+  tool_init_inv_int)
+    echo "@!@!@STARTMSG 2107:1 @!@!@"
+    echo "Invariant InvA is violated by the initial state:"
+    echo "x = 0"
+    echo "@!@!@ENDMSG 2107 @!@!@"
+    exit 12
+    ;;
+  dfid_distinct_match)
+    echo "Model checking completed. No error has been found."
+    echo "10 states generated, 6 distinct states found."
+    exit 0
+    ;;
 esac
 EOF
 chmod +x "${mock_rf}/rust_bin"
@@ -166,6 +194,34 @@ case "${MOCK_CASE}" in
     echo "BOOM"
     exit 14
     ;;
+  flags_forwarded)
+    echo "ARGS:$*:"
+    echo "Model checking completed. No error has been found."
+    echo "10 states generated, 6 distinct states found, 0 states left on queue."
+    exit 0
+    ;;
+  tool_mode_1_header)
+    echo "@!@!@STARTMSG 2110:1 @!@!@"
+    echo "Invariant InvA is violated."
+    echo "@!@!@ENDMSG 2110 @!@!@"
+    echo "@!@!@STARTMSG 2217:4 @!@!@"
+    echo "1: <Initial predicate>"
+    echo "x = 0"
+    echo "@!@!@ENDMSG 2217 @!@!@"
+    exit 12
+    ;;
+  tool_init_inv_int)
+    echo "@!@!@STARTMSG 2107:1 @!@!@"
+    echo "Invariant InvA is violated by the initial state:"
+    echo "x = 0"
+    echo "@!@!@ENDMSG 2107 @!@!@"
+    exit 12
+    ;;
+  dfid_distinct_match)
+    echo "Model checking completed. No error has been found."
+    echo "10 states generated, 6 distinct states found."
+    exit 0
+    ;;
 esac
 EOF
 chmod +x "${mock_rf}/java"
@@ -178,6 +234,7 @@ run_case() {
   local expect_out_arr="$5"
   local mode="${6:-check}"
   local engine="${7:-both}"
+  local tlc_args="${8:-()}"
 
   local runner="${TEST_TMPDIR}/runner_${name}_${engine}.sh"
   python3 -c '
@@ -188,6 +245,7 @@ expect = sys.argv[3]
 expect_out = sys.argv[4]
 mode = sys.argv[6]
 engine = sys.argv[7]
+tlc_args = sys.argv[8]
 subs = {
     "%{label}": f"\"//tla:mock_{engine}\"",
     "%{engine}": f"\"{engine}\"",
@@ -201,14 +259,15 @@ subs = {
     "%{expect}": f"\"{expect}\"",
     "%{expect_violation_of}": "\"\"",
     "%{min_distinct_states}": "0",
+    "%{compare_distinct_states}": "1",
     "%{expect_output}": expect_out,
     "%{jvm_args}": "()",
-    "%{tlc_args}": "()",
+    "%{tlc_args}": tlc_args,
 }
 for k, v in subs.items():
     tpl = tpl.replace(k, v)
 pathlib.Path(sys.argv[5]).write_text(tpl)
-' "${tpl_path}" "${TEST_WORKSPACE}" "${expect}" "${expect_out_arr}" "${runner}" "${mode}" "${engine}"
+' "${tpl_path}" "${TEST_WORKSPACE}" "${expect}" "${expect_out_arr}" "${runner}" "${mode}" "${engine}" "${tlc_args}"
   chmod +x "${runner}"
 
   local work_tmp="${TEST_TMPDIR}/inner_tmp/${name}"
@@ -247,11 +306,15 @@ run_case rust_missing_completed_line success 1 "rust engine exited with status 0
 run_case simulate_rust_missing_checked success 1 "rust engine exited with status 0 but did not report how many states simulation checked" "()" simulate
 run_case simulate_rust_zero_checked success 1 "rust engine checked 0 simulation states while tlc checked 20" "()" simulate
 run_case simulate_both_zero_checked success 1 "rust engine checked 0 simulation states while tlc checked 0" "()" simulate
-run_case invariant_rust_missing_trace invariant 1 "rust engine reported invariant violation without a counterexample trace (missing 'State 1:')" "()"
-run_case property_rust_missing_trace property 1 "rust engine reported property violation without a counterexample trace (missing 'State 1:')" "()"
-run_case deadlock_rust_missing_trace deadlock 1 "rust engine reported deadlock violation without a counterexample trace (missing 'State 1:')" "()"
-run_case invariant_rust_missing_trace invariant 1 "rust engine reported invariant violation without a counterexample trace (missing 'State 1:')" "()" check rust
+run_case invariant_rust_missing_trace invariant 1 "rust engine reported invariant violation without a counterexample trace (missing 'State 1:' or '1:')" "()"
+run_case property_rust_missing_trace property 1 "rust engine reported property violation without a counterexample trace (missing 'State 1:' or '1:')" "()"
+run_case deadlock_rust_missing_trace deadlock 1 "rust engine reported deadlock violation without a counterexample trace (missing 'State 1:' or '1:')" "()"
+run_case invariant_rust_missing_trace invariant 1 "rust engine reported invariant violation without a counterexample trace (missing 'State 1:' or '1:')" "()" check rust
 run_case simulate_rust_zero_checked success 1 "rust engine exited with status 0 but checked 0 simulation states" "()" simulate rust
 run_case wrapped_eval_assert assert 0 "tlc_test //tla:mock_both: PASS:" "('^BOOM\$')"
+run_case flags_forwarded success 0 "tlc_test //tla:mock_rust: PASS:" "('^ARGS:.*-difftrace -continue -coverage 1 -dump dot out\.dot -dfid 2 -maxSetSize 17 -view -terse')" check rust "('-difftrace' '-continue' '-coverage' '1' '-dump' 'dot' 'out.dot' '-dfid' '2' '-maxSetSize' '17' '-view' '-terse')"
+run_case tool_mode_1_header invariant 0 "tlc_test //tla:mock_both: PASS:" "()" check both "('-tool')"
+run_case tool_init_inv_int invariant 0 "tlc_test //tla:mock_both: PASS:" "()" check both "('-tool')"
+run_case dfid_distinct_match success 0 "tlc_test //tla:mock_both: PASS:" "()" check both "('-dfid' '2')"
 
 echo "PASS: all ENGINE=both and ENGINE=rust guards verified"

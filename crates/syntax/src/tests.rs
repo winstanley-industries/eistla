@@ -308,7 +308,9 @@ POSTCONDITION PostOp
 #[test]
 fn cfg_parser_rejects_malformed_inputs() {
     assert!(parse_cfg("CONSTANT Max =").is_err());
-    assert!(parse_cfg("CONSTANT N = -3").is_err());
+    assert!(parse_cfg("CONSTANT N = --1").is_err());
+    assert!(parse_cfg("CONSTANT N = -TRUE").is_err());
+    assert!(parse_cfg("CONSTANT N = 9223372036854775808").is_err());
     assert!(parse_cfg("INIT").is_err());
     assert!(parse_cfg("CHECK_DEADLOCK MAYBE").is_err());
     assert!(parse_cfg("UNKNOWN_DIRECTIVE Foo").is_err());
@@ -1210,4 +1212,1308 @@ fn round18_empty_param_and_call_arg_lists_rejected() {
 
     let empty_fair = "---- MODULE EmptyFair ----\nOp == WF_Op0()(Next)\n====";
     assert!(parse_module(empty_fair, ModuleId(0)).is_err());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cfg_parser_supports_negative_ints_operators_qualified_and_type_directives() {
+    let cfg_text = "\
+CONSTANT
+    Neg1 = -1
+    NegSp = - 5
+    MinInt = -9223372036854775808
+    NegSet = {-1, 0, 1}
+    NegTup = <<-1, -2>>
+    NegRec = [a |-> -5]
+    M!C = -7
+    + <- MyPlus
+    - <- MyMinus
+    \\o <- MyConcat
+    \\circ <- MyConcat2
+    -. <- MyNeg
+    \\leq <- MyLeq
+    <= <- MyLeq2
+    =< <- MyLeq3
+    \\geq <- MyGeq
+    >= <- MyGeq2
+    \\oplus <- MyOplus
+    (+) <- MyOplus2
+    (-) <- MyOminus
+    (.) <- MyOdot
+    (/) <- MyOslash
+    (\\X) <- MyOtimes
+    ^* <- MyStar
+    ^+ <- MyPlusPost
+    ^# <- MyHash
+    Len <- MyLen
+    Cardinality <- MyCard
+    F <- +
+    G <- -.
+    H <- \\o
+    M!Op <- MyOp
+    M ! SpacedOp <- MyOp2
+    M!N!DeepOp <- OtherOp
+    M!+ <- ModPlus
+    Op <- [SubMod] Repl
+TYPE TypeOK
+TYPE_CONSTRAINT TypeConstr
+TERMINAL TermPred
+";
+    let cfg = parse_cfg(cfg_text).expect("extended cfg must parse");
+    assert_eq!(cfg.type_name.as_deref(), Some("TypeOK"));
+    assert_eq!(cfg.type_constraint.as_deref(), Some("TypeConstr"));
+    assert_eq!(cfg.terminal.as_deref(), Some("TermPred"));
+    assert_eq!(cfg.constants.len(), 36);
+
+    assert!(matches!(
+        &cfg.constants[0],
+        ConstBinding::Assign {
+            lhs,
+            value: CfgValue::Int(-1),
+            ..
+        } if lhs == "Neg1"
+    ));
+    assert!(matches!(
+        &cfg.constants[1],
+        ConstBinding::Assign {
+            lhs,
+            value: CfgValue::Int(-5),
+            ..
+        } if lhs == "NegSp"
+    ));
+    assert!(matches!(
+        &cfg.constants[2],
+        ConstBinding::Assign {
+            lhs,
+            value: CfgValue::Int(i64::MIN),
+            ..
+        } if lhs == "MinInt"
+    ));
+    assert!(matches!(
+        &cfg.constants[3],
+        ConstBinding::Assign {
+            lhs,
+            value: CfgValue::Set(items),
+            ..
+        } if lhs == "NegSet" && items == &vec![CfgValue::Int(-1), CfgValue::Int(0), CfgValue::Int(1)]
+    ));
+    assert!(matches!(
+        &cfg.constants[4],
+        ConstBinding::Assign {
+            lhs,
+            value: CfgValue::Tuple(items),
+            ..
+        } if lhs == "NegTup" && items == &vec![CfgValue::Int(-1), CfgValue::Int(-2)]
+    ));
+    assert!(matches!(
+        &cfg.constants[5],
+        ConstBinding::Assign {
+            lhs,
+            value: CfgValue::Record(fields),
+            ..
+        } if lhs == "NegRec" && fields == &vec![("a".to_owned(), CfgValue::Int(-5))]
+    ));
+    assert!(matches!(
+        &cfg.constants[6],
+        ConstBinding::Assign {
+            lhs,
+            value: CfgValue::Int(-7),
+            ..
+        } if lhs == "M!C"
+    ));
+    assert!(matches!(
+        &cfg.constants[32],
+        ConstBinding::Substitute { lhs, rhs, .. } if lhs == "M!SpacedOp" && rhs == "MyOp2"
+    ));
+    assert!(matches!(
+        &cfg.constants[33],
+        ConstBinding::Substitute { lhs, rhs, .. } if lhs == "M!N!DeepOp" && rhs == "OtherOp"
+    ));
+    assert!(matches!(
+        &cfg.constants[34],
+        ConstBinding::Substitute { lhs, rhs, .. } if lhs == "M!+" && rhs == "ModPlus"
+    ));
+    assert!(matches!(
+        &cfg.constants[35],
+        ConstBinding::ModSubstitute { lhs, module, rhs, .. }
+            if lhs == "Op" && module == "SubMod" && rhs == "Repl"
+    ));
+}
+
+#[test]
+fn cfg_parser_rejects_invalid_negative_ops_qualified_and_type_directives() {
+    for bad in [
+        "CONSTANT N = -9223372036854775809",
+        "CONSTANT N = - -1",
+        "CONSTANT N = -",
+        "CONSTANT N = -.1",
+        "CONSTANTS A = 1, B = 2",
+        "CONSTANT Op <- M!Repl",
+        "CONSTANT Op <- [Mod] M!Repl",
+        "CONSTANT = 1",
+        "CONSTANT = = 1",
+        "INIT M!Init",
+        "INVARIANT M!Inv",
+        "TYPE",
+        "TYPE\nINIT Init",
+        "TYPE A B",
+        "TYPE A\nTYPE B",
+        "TYPE_CONSTRAINT",
+        "TYPE_CONSTRAINT A B",
+        "TYPE_CONSTRAINT A\nTYPE_CONSTRAINT B",
+        "TERMINAL",
+        "TERMINAL A B",
+        "TERMINAL A\nTERMINAL B",
+    ] {
+        assert!(parse_cfg(bad).is_err(), "expected parse error for:\n{bad}");
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m1_2_module_framing_theorems_proofs_func_defs_and_let_instance() {
+    // 1. Pre-module preamble (prose ?, PlusCal ;, CONFIG block) + post-==== trailing text + accurate spans + submodule + inner divider.
+    let framed = "\
+Some prose before module? Yes! PlusCal ; --- ===
+---- CONFIG Foo ----
+INIT Init
+=====
+---- MODULE FramedRoot ----
+EXTENDS Naturals
+CONSTANT N
+----
+f[x \\in 1..N] == x + 1
+---- MODULE Inner ----
+Helper(a) == a + N
+====
+LOCAL g[x \\in {1, 2}] == x * 2
+Op == LET LOCAL M == INSTANCE Inner IN M!Helper(f[1]) + g[2]
+====
+Trailing text after module end with invalid tokens ? ; --- ===
+---- MODULE SecondModule ----
+X == 1
+====
+";
+    let m = parse_module(framed, ModuleId(0)).expect("framed module must parse");
+    assert_eq!(m.name, "FramedRoot");
+    assert_eq!(m.span.start_line, 5);
+    assert!(
+        m.items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::FuncDef(f) if f.name == "f"))
+    );
+    assert!(
+        m.items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::Submodule(sub) if sub.name == "Inner"))
+    );
+    assert!(
+        m.items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::FuncDef(g) if g.name == "g" && g.is_local))
+    );
+
+    // 2. Reject <4 dashes/equals inside module or LOCAL submodule / LOCAL ASSUME / LOCAL THEOREM.
+    for bad in [
+        "--- MODULE TooFew ----\nA == 1\n====",
+        "---- MODULE Unclosed ----\nA == 1\n===",
+        "---- MODULE Trailing ---- junk\nA == 1\n====",
+        "---- MODULE LocalSub ----\nLOCAL ---- MODULE S ----\nA == 1\n====\n====",
+        "---- MODULE LocalAssume ----\nLOCAL ASSUME TRUE\n====",
+        "---- MODULE LocalThm ----\nLOCAL THEOREM TRUE\n====",
+        "---- MODULE BadStepStar ----\nTHEOREM TRUE\n<*>1. TRUE\n<1> QED\n====",
+        "---- MODULE BadStepPlus ----\nTHEOREM TRUE\n<+>1. TRUE\n<1> QED\n====",
+        "---- MODULE ConsecPlusTop ----\nTHEOREM 1 = 1\n<+>. 1 = 1\n<+>. QED\n====",
+        "---- MODULE ConsecPlusSub ----\nTHEOREM 1 = 1\n<1>1. 1 = 1\n  <+>. 1 = 1\n  <+>. QED\n<1>2. QED\n====",
+        "---- MODULE MissingQed ----\nTHEOREM 1 = 1\n<1>1. 1 = 1\n====",
+        "---- MODULE SpacedNegDot ----\nI == INSTANCE Integers\nA == I!- .(5)\n====",
+    ] {
+        assert!(
+            parse_module(bad, ModuleId(0)).is_err(),
+            "must reject:\n{bad}"
+        );
+    }
+
+    // 3. Theorems, AXIOM, LEMMA, COROLLARY, PROPOSITION, ASSUME/PROVE, step proofs, record fields, circled ops, LET INSTANCE WITH ... IN.
+    let proofs_and_sugar = "\
+---- MODULE ProofsAndSugar ----
+EXTENDS Naturals
+AXIOM Ax == TRUE
+ASSUME Asm == 1 = 1
+LEMMA Lem == ASSUME NEW CONSTANT x, lab :: x \\in Nat, NEW STATE s, NEW ACTION a, NEW TEMPORAL t PROVE x = x
+  PROOF OBVIOUS
+COROLLARY Cor == TRUE
+  PROOF OMITTED
+PROPOSITION Prop == TRUE
+  PROOF BY ONLY Asm, Ax DEF Nat
+THEOREM Thm == 1 + 1 = 2
+  <1>a. DEFINE helper[n \\in 1..2] == n
+        H(z) == z + 1
+  <1>1. HAVE 1 = 1
+  <1>2. TAKE y \\in {1, 2}
+  <1>3. WITNESS 1
+  <1>4. SUFFICES ASSUME TRUE PROVE TRUE
+    <+>. PICK w \\in {1} : w = 1
+      PROOF BY <1>1
+    <*>. QED OBVIOUS
+  <1> QED BY DEF helper, H
+Fields(r) == r.WF_ \\cup r.SF_ \\cup r.PROOF \\cup r.NEW \\cup [r EXCEPT !.BY = 1, !.OBVIOUS = 2]
+Circled(a, b) == (a (+) b) = (a (-) b) /\\ (1 < 2) /\\ (2 > 1)
+LetSugar(x) == LET N == INSTANCE Naturals
+                   M(p) == INSTANCE Inner WITH c <- x + p
+               IN N!+(x, 1) + M(2)!Val
+====
+";
+    let pm = parse_module(proofs_and_sugar, ModuleId(0)).expect("proofs & sugar must parse");
+    assert!(
+        pm.items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::Theorem(t) if t.kind == crate::ast::TheoremKind::Axiom && t.name.as_deref() == Some("Ax")))
+    );
+    assert!(
+        pm.items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::Theorem(t) if t.kind == crate::ast::TheoremKind::Theorem && t.name.as_deref() == Some("Thm")))
+    );
+
+    // 4. C2 (I!-.(5)), C6 (valid <+>. subproofs & <+>. QED), C8 (test208 LEMMA/PROPOSITION/COROLLARY record fields).
+    let c2_c6_c8 = "\
+---- MODULE C2C6C8 ----
+I == INSTANCE Integers
+NegVal == I!-.(5)
+THEOREM TopPlusQed == 1 = 1
+  <+>. QED
+THEOREM SubPlusNested == 1 = 1
+  <+>. 1 = 1
+  <+>. QED
+  <0>2. QED
+THEOREM SubPlusLeaf == 1 = 1
+  <1>1. 1 = 1
+    <+>. 1 = 1
+      BY 1 = 1
+    <2>2. QED
+  <1>2. QED
+Fields2(r) == r.LEMMA \\cup r.PROPOSITION \\cup r.COROLLARY \\cup [r EXCEPT !.LEMMA = 0]
+RecCtor2 == [LEMMA |-> 1]
+RecCtor3 == [COROLLARY |-> 2]
+====
+";
+    assert!(parse_module(c2_c6_c8, ModuleId(0)).is_ok());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m1_3_operators_patterns_literals_and_temporal_syntax() {
+    // 1. User-defined prefix (`-.`) and postfix (`^+`, `^*`, `^#`) operators.
+    let prefix_postfix_ok = "\
+---- MODULE M13PrefixPostfixOk ----
+-. z == z
+^+ x == x
+x ^+ == x
+x ^* == x
+x ^# == x
+CONSTANT -. _, _ ^+, _ ^*, _ ^#
+Op(F(_)) == F(1)
+M == INSTANCE Inner WITH -. <- -. , ^+ <- ^+ , ^* <- ^* , ^# <- ^#
+LET_Def == LET -. u == u
+               v ^+ == v
+           IN -. (5) = ^+(5) /\\ 5^+ = 5^* /\\ 5^+^* = 5^#
+Qual == M!-.(1) = M!-.
+Prec1 == - 3^+
+Prec2 == 2 ^ 3^+
+Prec3(r, s) == r.a^+ /\\ s[1]^+
+Parens == 2 * -.(3)
+HO == Op(-.) /\\ Op(^+) /\\ Op(^*) /\\ Op(^#)
+====
+";
+    assert!(
+        parse_module(prefix_postfix_ok, ModuleId(0)).is_ok(),
+        "valid prefix/postfix syntax failed to parse"
+    );
+
+    // Inspect AST shapes to verify precedence:
+    // `- 3^+` parses as Neg(UserPostfix(3, ^+)) and `2 ^ 3^+` as Pow(2, UserPostfix(3, ^+)),
+    // while `r.a^+` parses as UserPostfix(RecordField(r, a), ^+).
+    let prec_ast = "\
+---- MODULE M13PrecAst ----
+A == - 3^+
+B == 2 ^ 3^+
+C(r) == r.a^+
+D(s) == s[1]^+
+E == 2^+^*
+F == 2 * (- 3)
+====
+";
+    let pm = parse_module(prec_ast, ModuleId(0)).expect("prec_ast must parse");
+    let find_body = |name: &str| -> &Expr {
+        pm.items
+            .iter()
+            .find_map(|it| match it {
+                ModuleItem::OpDef(d) if d.name == name => Some(&d.body),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(matches!(
+        find_body("A"),
+        Expr::Unary {
+            op: UnaryOpAst::Neg,
+            expr: inner,
+            ..
+        } if matches!(&**inner, Expr::UserPostfix { op, .. } if *op == "^+")
+    ));
+    assert!(matches!(
+        find_body("B"),
+        Expr::BinOp {
+            op: BinOpAst::Pow,
+            rhs,
+            ..
+        } if matches!(&**rhs, Expr::UserPostfix { op, .. } if *op == "^+")
+    ));
+    assert!(matches!(
+        find_body("C"),
+        Expr::UserPostfix { expr: inner, op, .. }
+            if *op == "^+" && matches!(&**inner, Expr::FieldAccess { field, .. } if field == "a")
+    ));
+    assert!(matches!(
+        find_body("D"),
+        Expr::UserPostfix { expr: inner, op, .. }
+            if *op == "^+" && matches!(&**inner, Expr::FuncApp { .. })
+    ));
+    assert!(matches!(
+        find_body("E"),
+        Expr::UserPostfix { expr: inner, op, .. }
+            if *op == "^*" && matches!(&**inner, Expr::UserPostfix { op: op2, .. } if *op2 == "^+")
+    ));
+
+    // Invalid prefix / postfix / circled / real / temporal syntax (matching SANY rc=150).
+    for bad in [
+        "---- MODULE BadBareMinusDot ----\nA == -. 5\n====",
+        "---- MODULE BadInfixMinusDot ----\nA == 10 -. 5\n====",
+        "---- MODULE BadOpMinus ----\nA == Op(-)\n====",
+        "---- MODULE BadMulUnary ----\nA == 2 * - 3\n====",
+        "---- MODULE BadSlashNonAssoc ----\nA == 1 (/) 2 (/) 3\n====",
+        "---- MODULE BadPlusOplus ----\nA == 1 + 2 (+) 3\n====",
+        "---- MODULE BadMinusOminus ----\nA == 1 - 2 (-) 3\n====",
+        "---- MODULE BadMulOdot ----\nA == 1 * 2 (.) 3\n====",
+        "---- MODULE BadOdotOslash ----\nA == 1 (.) 2 (/) 3\n====",
+        "---- MODULE BadOdotOtimes ----\nA == 1 (.) 2 (\\X) 3\n====",
+        "---- MODULE BadSpacedPlus ----\nA == 1 ( + ) 2\n====",
+        "---- MODULE BadLowerOtimes ----\nA == 1 (\\x) 2\n====",
+        "---- MODULE BadBinDigit ----\nA == \\b2\n====",
+        "---- MODULE BadOctDigit ----\nA == \\o8\n====",
+        "---- MODULE BadHexDigit ----\nA == \\hG\n====",
+        "---- MODULE BadEmptyHex ----\nA == \\h\n====",
+        "---- MODULE BadEmptyBin ----\nA == \\b\n====",
+        "---- MODULE BadEmptyOct ----\nA == \\o\n====",
+        "---- MODULE BadLeadingDotReal ----\nA == .5\n====",
+        "---- MODULE BadTrailingDotReal ----\nA == 1.\n====",
+        "---- MODULE BadSubscriptReal ----\nA == [][x' = x]_1.5\n====",
+        "---- MODULE BadEnabledCdot ----\nA == ENABLED B \\cdot C\n====",
+        "---- MODULE BadWhilePlusNonAssoc ----\nA == P -+-> Q -+-> R\n====",
+        "---- MODULE BadTempExistsTuple ----\nA == \\EE <<x>> : x = 1\n====",
+        "---- MODULE BadTempForallTuple ----\nA == \\AA <<x>> : x = 1\n====",
+        "---- MODULE BadTempExistsBounded ----\nA == \\EE x \\in {1} : x = 1\n====",
+        "---- MODULE BadTempForallBounded ----\nA == \\AA x \\in {1} : x = 1\n====",
+    ] {
+        assert!(
+            parse_module(bad, ModuleId(0)).is_err(),
+            "SANY rejects this invalid module, so EisTLA must reject:\n{bad}"
+        );
+    }
+
+    // 2. Valid circled ops precedence/assoc, flat & empty tuple binders across all 7 constructs,
+    //    radix literals, Real literals vs `1..5`, and `\cdot` / `-+->` / `\AA` / `\EE`.
+    let m13_ok = "\
+---- MODULE M13AllOk ----
+a (-) b == a
+a (+) b == b
+CirOk == 1 (-) 2 (+) 3 /\\ 1 - 2 (+) 3 /\\ 1 + 2 (/) 3
+All7Binders(S) ==
+    /\\ \\A <<a, b>> \\in S, c \\in S : a = b
+    /\\ \\E <<a, b>> \\in S, <<>> \\in S, <<a>> \\in S : TRUE
+    /\\ (CHOOSE <<a, b>> \\in S : TRUE) = <<1, 2>>
+    /\\ {<<a, b>> \\in S : a = b} = {}
+    /\\ {a + b : <<a, b>> \\in S} = {}
+    /\\ [<<a, b>> \\in S |-> a + b] # <<>>
+f[<<a, b>> \\in S] == a + b
+g[<<>> \\in S] == 0
+Radix == \\b101 + \\B10 + \\o77 + \\O10 + \\hFF + \\H1aBc - \\hFF
+RealsAndRange == 1.5 = 1.5 /\\ 0.25 = 00.25 /\\ 1..5 = {1, 2, 3, 4, 5}
+TempAndAction(A, B, P, Q) ==
+    /\\ (A \\cdot B)
+    /\\ (P -+-> Q)
+    /\\ (\\EE x, y : x' = y)
+    /\\ (\\AA x : x = x)
+====
+";
+    let ok_pm = parse_module(m13_ok, ModuleId(0)).expect("valid M13 syntax must parse");
+    // Ensure `1..5` is Range(Int(1), Int(5)), NOT Real!
+    let reals_body = ok_pm
+        .items
+        .iter()
+        .find_map(|it| match it {
+            ModuleItem::OpDef(d) if d.name == "RealsAndRange" => Some(&d.body),
+            _ => None,
+        })
+        .unwrap();
+    let has_real_15 = matches!(
+        reals_body,
+        Expr::BinOp { op: BinOpAst::And, lhs, .. }
+            if matches!(&**lhs, Expr::BinOp { op: BinOpAst::And, lhs: eq1, .. }
+                if matches!(&**eq1, Expr::BinOp { op: BinOpAst::Eq, lhs: r1, .. }
+                    if matches!(&**r1, Expr::Real(s, _) if s == "1.5")))
+    );
+    assert!(
+        has_real_15,
+        "expected Expr::Real(\"1.5\") in {reals_body:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m1_3_iter2_sub_add_and_concat_precedence_parity() {
+    let src = "\
+---- MODULE M13Iter2Prec ----
+EXTENDS Integers, Sequences
+a (+) b == a + b
+a (-) b == a - b
+a ++ b == a + b
+a -- b == a - b
+AddThenSub == 1 + 2 - 3
+CircAddThenSub == 1 (+) 2 (-) 3
+CircAddThenSub2 == 1 (+) 2 - 3
+AddThenCircSub == 1 + 2 (-) 3
+PlusPlusMinusMinus == 1 ++ 2 -- 3
+SubThenAdd == 1 - 2 + 3
+CircSubThenAdd == 1 (-) 2 (+) 3
+CircSubChain == 1 (-) 2 (-) 3
+PlusConcat == 1 (+) <<2>> \\o <<3>>
+MinusConcat == 1 - <<2>> \\o <<3>>
+ConcatChain == <<1>> \\o <<2>> \\o <<3>>
+NegConcat == - <<1>> \\o <<2>>
+====
+";
+    let m = parse_module(src, ModuleId(0)).expect("valid precedence cases must parse");
+    let find_body = |name: &str| {
+        m.items
+            .iter()
+            .find_map(|item| match item {
+                ModuleItem::OpDef(d) if d.name == name => Some(&d.body),
+                _ => None,
+            })
+            .expect(name)
+    };
+
+    // `+`/`(+)`/`++` [10,10] is looser than `-`/`(-)`/`--` [11,11]: parses as `lhs + (mid - rhs)`.
+    assert!(matches!(
+        find_body("AddThenSub"),
+        Expr::BinOp { op: BinOpAst::Add, rhs, .. }
+            if matches!(rhs.as_ref(), Expr::BinOp { op: BinOpAst::Sub, .. })
+    ));
+    assert!(matches!(
+        find_body("CircAddThenSub"),
+        Expr::BinOp { op: BinOpAst::UserInfix("\\oplus"), rhs, .. }
+            if matches!(rhs.as_ref(), Expr::BinOp { op: BinOpAst::UserInfix("\\ominus"), .. })
+    ));
+    assert!(matches!(
+        find_body("CircAddThenSub2"),
+        Expr::BinOp { op: BinOpAst::UserInfix("\\oplus"), rhs, .. }
+            if matches!(rhs.as_ref(), Expr::BinOp { op: BinOpAst::Sub, .. })
+    ));
+    assert!(matches!(
+        find_body("AddThenCircSub"),
+        Expr::BinOp { op: BinOpAst::Add, rhs, .. }
+            if matches!(rhs.as_ref(), Expr::BinOp { op: BinOpAst::UserInfix("\\ominus"), .. })
+    ));
+    assert!(matches!(
+        find_body("PlusPlusMinusMinus"),
+        Expr::BinOp { op: BinOpAst::UserInfix("++"), rhs, .. }
+            if matches!(rhs.as_ref(), Expr::BinOp { op: BinOpAst::UserInfix("--"), .. })
+    ));
+
+    // `-`/`(-)` followed by `+`/`(+)` parses left-to-right: `(1 - 2) + 3`.
+    assert!(matches!(
+        find_body("SubThenAdd"),
+        Expr::BinOp { op: BinOpAst::Add, lhs, .. }
+            if matches!(lhs.as_ref(), Expr::BinOp { op: BinOpAst::Sub, .. })
+    ));
+    assert!(matches!(
+        find_body("CircSubThenAdd"),
+        Expr::BinOp { op: BinOpAst::UserInfix("\\oplus"), lhs, .. }
+            if matches!(lhs.as_ref(), Expr::BinOp { op: BinOpAst::UserInfix("\\ominus"), .. })
+    ));
+    assert!(matches!(
+        find_body("CircSubChain"),
+        Expr::BinOp { op: BinOpAst::UserInfix("\\ominus"), lhs, .. }
+            if matches!(lhs.as_ref(), Expr::BinOp { op: BinOpAst::UserInfix("\\ominus"), .. })
+    ));
+
+    // `\o` [13,13] binds tighter than `+`, `-`, and unary `-`: `1 (+) (<<2>> \o <<3>>)`, `-(<<1>> \o <<2>>)`.
+    assert!(matches!(
+        find_body("PlusConcat"),
+        Expr::BinOp { op: BinOpAst::UserInfix("\\oplus"), rhs, .. }
+            if matches!(rhs.as_ref(), Expr::BinOp { op: BinOpAst::Concat, .. })
+    ));
+    assert!(matches!(
+        find_body("MinusConcat"),
+        Expr::BinOp { op: BinOpAst::Sub, rhs, .. }
+            if matches!(rhs.as_ref(), Expr::BinOp { op: BinOpAst::Concat, .. })
+    ));
+    assert!(matches!(
+        find_body("ConcatChain"),
+        Expr::BinOp { op: BinOpAst::Concat, lhs, .. }
+            if matches!(lhs.as_ref(), Expr::BinOp { op: BinOpAst::Concat, .. })
+    ));
+    assert!(matches!(
+        find_body("NegConcat"),
+        Expr::Unary { op: UnaryOpAst::Neg, expr, .. }
+            if matches!(expr.as_ref(), Expr::BinOp { op: BinOpAst::Concat, .. })
+    ));
+
+    // Conflicts matching SANY rc=150:
+    // - `%` [10,11] conflicts with `+`, `(+)`, `-`, `(-)`, `%`
+    // - `\o` [13,13] conflicts with `*`, `(.)`, `\div`, `(\X)`
+    // - `-` conflicts with `(-)`, `--`
+    for bad in [
+        "---- MODULE M ----\nA == 7 % 4 + 1\n====",
+        "---- MODULE M ----\nA == 1 + 7 % 4\n====",
+        "---- MODULE M ----\nA == 7 % 4 - 1\n====",
+        "---- MODULE M ----\nA == 10 - 7 % 4\n====",
+        "---- MODULE M ----\nA == 10 - 7 * 2 % 4\n====",
+        "---- MODULE M ----\nA == 7 % 4 (+) 1\n====",
+        "---- MODULE M ----\nA == 7 % 4 (-) 1\n====",
+        "---- MODULE M ----\nA == 1 - 2 (-)\n====",
+        "---- MODULE M ----\nA == 1 - 2 (-) 3\n====",
+        "---- MODULE M ----\nA == 1 (-) 2 - 3\n====",
+        "---- MODULE M ----\nA == 1 * <<2>> \\o <<3>>\n====",
+        "---- MODULE M ----\nA == 1 (.) <<2>> \\o <<3>>\n====",
+        "---- MODULE M ----\nA == <<1>> \\o <<2>> * 3\n====",
+        "---- MODULE M ----\nA == 1 \\div <<2>> \\o <<3>>\n====",
+    ] {
+        assert!(
+            parse_module(bad, ModuleId(0)).is_err(),
+            "expected parse conflict for: {bad}"
+        );
+    }
+}
+
+#[test]
+fn m3_1_extract_embedded_cfg_handles_comments_offsets_and_errors() {
+    use crate::{extract_embedded_cfg, extract_embedded_cfg_for, parse_cfg};
+
+    let src = "\
+---- MODULE Spec ----
+(* ---- CONFIG IgnoredInsideModule ----
+INIT Bogus
+==== *)
+Init == TRUE
+====
+\\* ---- CONFIG CommentedOut ----
+---- CONFIG Spec ----
+INIT Init
+INVARIANT MissingInv
+====
+";
+    let cfg_txt = extract_embedded_cfg_for(src, Some("Spec"))
+        .expect("extract ok")
+        .expect("found CONFIG block");
+    let cfg = parse_cfg(&cfg_txt).expect("parse extracted cfg");
+    assert_eq!(cfg.init.as_deref(), Some("Init"));
+    assert_eq!(cfg.invariants, vec!["MissingInv"]);
+
+    // Preserve 1-based line offsets across leading lines before CONFIG header.
+    let err_src = "---- MODULE Spec ----\n====\n\n---- CONFIG Spec ----\nBOGUS_KEY foo\n====\n";
+    let extracted = extract_embedded_cfg(err_src)
+        .expect("extract ok")
+        .expect("found block");
+    let err = parse_cfg(&extracted).expect_err("unknown cfg key must error");
+    assert_eq!(err.line, 5);
+
+    // Unterminated CONFIG block must return CfgParseError.
+    let unterminated = "---- MODULE Spec ----\n====\n---- CONFIG Spec ----\nINIT Init\n";
+    let err = extract_embedded_cfg(unterminated).expect_err("unterminated block must error");
+    assert!(err.message.contains("Unterminated"));
+
+    // Multiline block comment closing on the `====` footer line (Bug 6) and on the `CONFIG` header line.
+    let same_line_close = "\
+---- MODULE SameLineClose ----
+VARIABLE x
+Init == x = 0
+Next == x' = x
+====
+(* header comment
+*) ---- CONFIG SameLineClose ----
+INIT Init
+(* multiline
+comment *) ====
+";
+    let extracted_same = extract_embedded_cfg_for(same_line_close, Some("SameLineClose"))
+        .expect("same-line comment close extract ok")
+        .expect("found block");
+    let cfg_same = parse_cfg(&extracted_same).expect("parse extracted same-line cfg");
+    assert_eq!(cfg_same.init.as_deref(), Some("Init"));
+
+    // Multiline block comment opening on the `====` footer line (D6_FooterMultilineTrailing)
+    // while still ignoring `(* ==== *)` inside CONFIG.
+    let footer_multiline = "\
+---- MODULE FooterMultiline ----
+VARIABLE x
+Init == x = 0
+Next == x' = x
+==== (* trailing
+module comment *)
+---- CONFIG FooterMultiline ----
+INIT Init
+(* ==== *)
+(*
+====
+*)
+NEXT Next
+==== (* trailing
+multiline *)
+";
+    let extracted_footer = extract_embedded_cfg_for(footer_multiline, Some("FooterMultiline"))
+        .expect("footer multiline trailing comment extract ok")
+        .expect("found block");
+    let cfg_footer = parse_cfg(&extracted_footer).expect("parse extracted footer-multiline cfg");
+    assert_eq!(cfg_footer.init.as_deref(), Some("Init"));
+    assert_eq!(cfg_footer.next.as_deref(), Some("Next"));
+}
+
+#[test]
+fn tier1_standalone_use_hide_and_op_def_disambiguation() {
+    use crate::ast::BinderPatAst;
+    let src = "\
+---- MODULE StandaloneUseHide ----
+VARIABLE x
+Init == x = 0
+Next == x' = x
+USE == 1
+HIDE(a) == a + 1
+LOCAL USE == 2
+LEMMA TRUE
+USE TRUE
+USE ONLY Init DEF Next
+HIDE DEF Init, HIDE
+THEOREM T == TRUE
+BY TRUE
+USE DEF Init
+Nested == \\E <<a, <<b, c>>>> \\in S : a = b
+====
+";
+    let parsed = parse_module(src, ModuleId(0)).expect("standalone USE/HIDE must parse");
+    assert!(
+        parsed
+            .items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::OpDef(d) if d.name == "USE" && !d.is_local)),
+        "USE == 1 must remain a normal OpDef"
+    );
+    assert!(
+        parsed.items.iter().any(
+            |it| matches!(it, ModuleItem::OpDef(d) if d.name == "HIDE" && d.params.len() == 1)
+        ),
+        "HIDE(a) == a + 1 must remain a normal OpDef"
+    );
+    assert!(
+        parsed
+            .items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::OpDef(d) if d.name == "USE" && d.is_local)),
+        "LOCAL USE == 2 must remain a normal local OpDef"
+    );
+    assert_eq!(
+        parsed
+            .items
+            .iter()
+            .filter(|it| matches!(it, ModuleItem::UseHide(_)))
+            .count(),
+        4,
+        "expected 4 standalone ModuleItem::UseHide declarations"
+    );
+    let nested_body = parsed
+        .items
+        .iter()
+        .find_map(|it| match it {
+            ModuleItem::OpDef(d) if d.name == "Nested" => Some(&d.body),
+            _ => None,
+        })
+        .expect("Nested op");
+    assert!(matches!(
+        nested_body,
+        Expr::Exists { binders, .. }
+            if matches!(
+                &binders[0].pattern,
+                BinderPatAst::Tuple(elems)
+                    if matches!(
+                        elems.as_slice(),
+                        [
+                            BinderPatAst::Single(a),
+                            BinderPatAst::Tuple(inner)
+                        ] if a == "a"
+                            && matches!(
+                                inner.as_slice(),
+                                [BinderPatAst::Single(b), BinderPatAst::Single(c)]
+                                    if b == "b" && c == "c"
+                            )
+                    )
+            )
+    ));
+
+    for bad in [
+        "---- MODULE BadLocalUse ----\nLOCAL USE TRUE\n====",
+        "---- MODULE BadLocalHide ----\nLOCAL HIDE DEF Foo\n====",
+    ] {
+        parse_module(bad, ModuleId(0)).expect_err("LOCAL USE/HIDE must be rejected");
+    }
+}
+
+#[test]
+fn tier1_nested_tuple_binders_all_constructs() {
+    for src in [
+        "---- MODULE N1 ----\nA == \\A <<a, <<b, c>>>> \\in S : TRUE\n====",
+        "---- MODULE N2 ----\nA == \\E <<a, <<b, <<c, d>>>>>> \\in S : TRUE\n====",
+        "---- MODULE N3 ----\nA == CHOOSE <<a, <<b, c>>>> \\in S : TRUE\n====",
+        "---- MODULE N4 ----\nA == {<<a, <<b, c>>>> \\in S : TRUE}\n====",
+        "---- MODULE N5 ----\nA == {a + b + c : <<a, <<b, c>>>> \\in S}\n====",
+        "---- MODULE N6 ----\nA == [<<a, <<b, c>>>> \\in S |-> a + b + c]\n====",
+        "---- MODULE N7 ----\nf[<<a, <<b, c>>>> \\in S] == a + b + c\n====",
+    ] {
+        parse_module(src, ModuleId(0)).unwrap_or_else(|e| panic!("failed on {src}: {e}"));
+    }
+}
+
+#[test]
+fn tier1_cfg_param_assign_and_mod_assign() {
+    let cfg = parse_cfg(
+        "CONSTANT\n\
+         F(1) = 99\n\
+         G(1, \"k\") = [a |-> 2]\n\
+         ScopedC = 8\n\
+         ScopedC = [f08_submod] 7\n\
+         R = [k |-> 1]\n\
+         (+) <- MyPlus\n",
+    )
+    .expect("cfg with param assign and mod assign must parse");
+    assert_eq!(
+        cfg.constants,
+        vec![
+            ConstBinding::ParamAssign {
+                lhs: "F".to_owned(),
+                args: vec![CfgValue::Int(1)],
+                value: CfgValue::Int(99),
+                line: 2,
+            },
+            ConstBinding::ParamAssign {
+                lhs: "G".to_owned(),
+                args: vec![CfgValue::Int(1), CfgValue::Str("k".to_owned())],
+                value: CfgValue::Record(vec![("a".to_owned(), CfgValue::Int(2))]),
+                line: 3,
+            },
+            ConstBinding::Assign {
+                lhs: "ScopedC".to_owned(),
+                value: CfgValue::Int(8),
+                line: 4,
+            },
+            ConstBinding::ModAssign {
+                lhs: "ScopedC".to_owned(),
+                module: "f08_submod".to_owned(),
+                value: CfgValue::Int(7),
+                line: 5,
+            },
+            ConstBinding::Assign {
+                lhs: "R".to_owned(),
+                value: CfgValue::Record(vec![("k".to_owned(), CfgValue::Int(1))]),
+                line: 6,
+            },
+            ConstBinding::Substitute {
+                lhs: "(+)".to_owned(),
+                rhs: "MyPlus".to_owned(),
+                line: 7,
+            },
+        ]
+    );
+
+    for bad in [
+        "CONSTANT F() = 1\n",
+        "CONSTANT F(1) <- G\n",
+        "CONSTANT ScopedC = [Mod]\n",
+    ] {
+        parse_cfg(bad).expect_err("invalid parameterized or mod-assign cfg must error");
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tier1_use_hide_bracket_and_rbracket_under_disambiguation() {
+    let standalone_cases = [
+        ("USE [a |-> 1].a = 1", 1usize),
+        ("HIDE [a |-> 1].a = 1", 1),
+        ("USE [y \\in {1} |-> y][1] = 1", 1),
+        ("USE [a \\in [1..2 -> 1..2] |-> a][1][1] = 1", 1),
+        ("USE f[1] = 1", 1),
+        ("USE f[[A]_v] = 1", 1),
+        ("USE <<1, 2>> = <<1, 2>>", 1),
+        ("USE (1 = 1)", 1),
+        ("USE 1 = 1", 1),
+        ("USE ONLY [a |-> 1].a = 1", 1),
+    ];
+    for (stmt, expected_use_hide) in standalone_cases {
+        let src = format!(
+            "---- MODULE UseHideBracket ----\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = x\n\
+             {stmt}\n\
+             ====\n"
+        );
+        let parsed = parse_module(&src, ModuleId(0))
+            .unwrap_or_else(|e| panic!("failed to parse `{stmt}`: {e}"));
+        assert_eq!(
+            parsed
+                .items
+                .iter()
+                .filter(|it| matches!(it, ModuleItem::UseHide(_)))
+                .count(),
+            expected_use_hide,
+            "expected standalone UseHide for `{stmt}`"
+        );
+    }
+
+    let theorem_by_src = "\
+---- MODULE TheoremByBracket ----
+THEOREM T == TRUE
+BY f[1] = 1
+====
+";
+    let parsed_thm = parse_module(theorem_by_src, ModuleId(0))
+        .expect("THEOREM T == TRUE BY f[1] = 1 must parse");
+    assert!(
+        parsed_thm
+            .items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::Theorem(_))),
+        "expected Theorem item"
+    );
+
+    let func_def_src = "\
+---- MODULE UseHideFuncDefs ----
+USE[x \\in {1}] == x
+HIDE[x \\in {1}] == x + 1
+LOCAL USE[x \\in {1}] == x
+f[x \\in [a |-> 1]] == x
+THEOREM T == TRUE
+<1>1. DEFINE g[x \\in {[A]_v}] == x
+      H(z) == z + 1
+<1> QED
+====
+";
+    let parsed_defs =
+        parse_module(func_def_src, ModuleId(0)).expect("USE/HIDE/DEFINE func defs must parse");
+    assert!(
+        parsed_defs
+            .items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::FuncDef(f) if f.name == "USE" && !f.is_local)),
+        "USE[x \\in {{1}}] == x must remain a non-local FuncDef"
+    );
+    assert!(
+        parsed_defs
+            .items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::FuncDef(f) if f.name == "HIDE" && !f.is_local)),
+        "HIDE[x \\in {{1}}] == x + 1 must remain a non-local FuncDef"
+    );
+    assert!(
+        parsed_defs
+            .items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::FuncDef(f) if f.name == "USE" && f.is_local)),
+        "LOCAL USE[x \\in {{1}}] == x must remain a local FuncDef"
+    );
+    assert!(
+        parsed_defs
+            .items
+            .iter()
+            .any(|it| matches!(it, ModuleItem::FuncDef(f) if f.name == "f")),
+        "f[x \\in [a |-> 1]] == x must remain a FuncDef"
+    );
+
+    for bad in [
+        "---- MODULE BadLocalUseBracket ----\nLOCAL USE [a |-> 1].a = 1\n====",
+        "---- MODULE BadLocalHideBracket ----\nLOCAL HIDE [a |-> 1].a = 1\n====",
+    ] {
+        let err = parse_module(bad, ModuleId(0)).expect_err("LOCAL USE/HIDE [...] must error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("`LOCAL` is not allowed before USE/HIDE"),
+            "unexpected error for `{bad}`: {msg}"
+        );
+    }
+
+    // INSTANCE ... WITH Op <- + followed by standalone USE / HIDE DEF / USE[...] == ...
+    for (tail, expect_use_hide) in [
+        ("USE [a |-> 1].a = 1", true),
+        ("USE TRUE", true),
+        ("HIDE DEF Foo", true),
+        ("USE[y \\in {1}] == y", false),
+        ("USE == 42", false),
+    ] {
+        let src = format!(
+            "---- MODULE WithOpFollowedByUseHide ----\n\
+             Foo == 1\n\
+             M == INSTANCE SubWith WITH a <- [x |-> 1], Op <- +\n\
+             {tail}\n\
+             VARIABLE x\n\
+             Init == x = M!Val\n\
+             Next == x' = x\n\
+             ====\n"
+        );
+        let parsed = parse_module(&src, ModuleId(0))
+            .unwrap_or_else(|e| panic!("failed to parse `Op <- +` followed by `{tail}`: {e}"));
+        assert!(
+            parsed.items.iter().any(
+                |it| matches!(it, ModuleItem::Instance(inst) if inst.alias.as_deref() == Some("M"))
+            ),
+            "expected INSTANCE M in `{tail}`"
+        );
+        assert_eq!(
+            parsed
+                .items
+                .iter()
+                .any(|it| matches!(it, ModuleItem::UseHide(_))),
+            expect_use_hide,
+            "unexpected UseHide presence for `{tail}`"
+        );
+    }
+
+    // WITH Op <- USE (where USE is a defined operator) must still parse cleanly.
+    let use_rhs_src = "\
+---- MODULE WithOpUseRhs ----
+USE(p, q) == p + q
+M == INSTANCE SubWith WITH a <- [x |-> 1], Op <- USE
+N == INSTANCE SubWith WITH Op <- USE, a <- [x |-> 1]
+VARIABLE x
+Init == x = M!Val + N!Val
+Next == x' = x
+====
+";
+    let parsed_use_rhs =
+        parse_module(use_rhs_src, ModuleId(0)).expect("WITH Op <- USE must parse cleanly");
+    assert_eq!(
+        parsed_use_rhs
+            .items
+            .iter()
+            .filter(|it| matches!(it, ModuleItem::Instance(_)))
+            .count(),
+        2
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tier2_proof_and_use_hide_ast_preserved() {
+    use crate::ast::{
+        ProofAst, ProofDefRefAst, ProofDefineItemAst, ProofFactAst, ProofStepBodyAst,
+    };
+    use crate::lexer::ProofStepKind;
+
+    let src = "\
+---- MODULE ProofAstPreserved ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x
+USE ONLY Init = 0 DEF Init, +
+THEOREM T == ASSUME NEW n \\in Nat PROVE n = n
+<1>a. TAKE k \\in {1, 2}
+<1>b. DEFINE H(z) == z + 1
+             f[m \\in 1..2] == m
+<1>c. PICK w \\in {1} : w = 1
+  OBVIOUS
+<1>d. SUFFICES ASSUME NEW y \\in Nat PROVE y = y
+  OBVIOUS
+<1>e. CASE k = 1
+  OBVIOUS
+<1>f. HAVE k \\in Nat
+<1>g. WITNESS 1, 2
+<1>h. USE DEF H
+<1>i. HIDE DEF f
+<1> QED
+  BY ONLY <1>a, <1>c!1 DEF H, f, ^+
+====
+";
+    let parsed = parse_module(src, ModuleId(0)).expect("proof AST must parse");
+    let uh = parsed
+        .items
+        .iter()
+        .find_map(|it| match it {
+            ModuleItem::UseHide(u) => Some(u),
+            _ => None,
+        })
+        .expect("top-level UseHide");
+    assert!(uh.is_use);
+    assert!(uh.only);
+    assert_eq!(uh.facts.len(), 1);
+    assert!(matches!(&uh.facts[0], ProofFactAst::Expr(_)));
+    assert_eq!(uh.defs.len(), 2);
+    assert!(matches!(&uh.defs[0], ProofDefRefAst::Expr(Expr::Ident(n, _)) if n == "Init"));
+    assert!(matches!(&uh.defs[1], ProofDefRefAst::Symbol(s, _) if s == "+"));
+
+    let thm = parsed
+        .items
+        .iter()
+        .find_map(|it| match it {
+            ModuleItem::Theorem(t) => Some(t),
+            _ => None,
+        })
+        .expect("theorem T");
+    let Some(ProofAst::Steps { steps, .. }) = &thm.proof else {
+        panic!("expected Steps proof, got {:?}", thm.proof);
+    };
+    assert_eq!(steps.len(), 10);
+    assert!(matches!(steps[0].kind, ProofStepKind::Level(1)));
+    assert_eq!(steps[0].name.as_deref(), Some("a"));
+    assert!(matches!(steps[0].body, ProofStepBodyAst::Take(_)));
+    assert!(matches!(
+        &steps[1].body,
+        ProofStepBodyAst::Define(items)
+            if matches!(items.as_slice(), [ProofDefineItemAst::OpDef(_), ProofDefineItemAst::FuncDef(_)])
+    ));
+    assert!(matches!(steps[2].body, ProofStepBodyAst::Pick { .. }));
+    assert!(steps[2].subproof.is_some());
+    assert!(matches!(steps[3].body, ProofStepBodyAst::Suffices(_)));
+    assert!(matches!(steps[4].body, ProofStepBodyAst::Case(_)));
+    assert!(matches!(steps[5].body, ProofStepBodyAst::Have(_)));
+    assert!(matches!(
+        &steps[6].body,
+        ProofStepBodyAst::Witness(exprs) if exprs.len() == 2
+    ));
+    assert!(matches!(steps[7].body, ProofStepBodyAst::Use(_)));
+    assert!(matches!(steps[8].body, ProofStepBodyAst::Hide(_)));
+    assert!(matches!(steps[9].body, ProofStepBodyAst::Qed));
+    let Some(ProofAst::By {
+        only, facts, defs, ..
+    }) = steps[9].subproof.as_deref()
+    else {
+        panic!("expected QED BY proof");
+    };
+    assert!(*only);
+    assert!(matches!(
+        facts.as_slice(),
+        [
+            ProofFactAst::StepRef {
+                kind: ProofStepKind::Level(1),
+                name: Some(a),
+                selectors: sel_a,
+                ..
+            },
+            ProofFactAst::StepRef {
+                kind: ProofStepKind::Level(1),
+                name: Some(c),
+                selectors: sel_c,
+                ..
+            }
+        ] if a == "a" && c == "c" && sel_a.is_empty() && sel_c.len() == 1 && sel_c[0].0 == "1"
+    ));
+    assert!(matches!(
+        defs.as_slice(),
+        [
+            ProofDefRefAst::Expr(Expr::Ident(h, _)),
+            ProofDefRefAst::Expr(Expr::Ident(f, _)),
+            ProofDefRefAst::Symbol(post, _),
+        ] if h == "H" && f == "f" && post == "^+"
+    ));
+}
+
+#[test]
+fn tier2_proof_syntax_rejects_by_obvious_and_empty_by_use_hide() {
+    use crate::ast::{ProofAst, ProofFactAst};
+
+    let bad_specs = [
+        "---- MODULE Bad ----\nTHEOREM T == TRUE BY OBVIOUS\n====",
+        "---- MODULE Bad ----\nTHEOREM T == TRUE BY OMITTED\n====",
+        "---- MODULE Bad ----\nOBVIOUS == TRUE\n====",
+        "---- MODULE Bad ----\nOMITTED == TRUE\n====",
+        "---- MODULE Bad ----\nTHEOREM T == TRUE BY\n====",
+        "---- MODULE Bad ----\nTHEOREM T == TRUE BY ONLY\n====",
+        "---- MODULE Bad ----\nUSE\n====",
+        "---- MODULE Bad ----\nUSE ONLY\n====",
+        "---- MODULE Bad ----\nHIDE\n====",
+    ];
+    for src in bad_specs {
+        assert!(
+            parse_module(src, ModuleId(0)).is_err(),
+            "expected syntax error for:\n{src}"
+        );
+    }
+
+    let sel_mod = parse_module(
+        "---- MODULE StepSel ----\nTHEOREM T == TRUE\n<1>1. 1 = 1\n<1> QED BY <1>1!1, <1>1!:\n====",
+        ModuleId(0),
+    )
+    .expect("step selectors must parse");
+    let ModuleItem::Theorem(thm) = &sel_mod.items[0] else {
+        panic!("expected theorem");
+    };
+    let Some(ProofAst::Steps { steps, .. }) = thm.proof.as_ref() else {
+        panic!("expected step proof");
+    };
+    let Some(ProofAst::By { facts, .. }) = steps[1].subproof.as_deref() else {
+        panic!("expected QED BY");
+    };
+    assert!(matches!(
+        facts.as_slice(),
+        [
+            ProofFactAst::StepRef { selectors: s1, .. },
+            ProofFactAst::StepRef { selectors: s2, .. },
+        ] if s1.len() == 1 && s1[0].0 == "1" && s2.len() == 1 && s2[0].0 == ":"
+    ));
+}
+
+#[test]
+fn tier3_proof_step_ref_in_expressions_positive_and_negative() {
+    use crate::ast::{ProofAst, ProofFactAst, ProofStepBodyAst, TheoremStmtAst};
+
+    let ok_src = "\
+---- MODULE StepRefExprOk ----
+THEOREM T == 1 = 1
+  <1>a. 1 = 1
+  <2>1. <1>a!1
+  <2>2. <1>a /\\ TRUE
+  <2>3. <1>a!1!2
+  <2>4. <1>a!:
+  <2> QED BY <1>a /\\ TRUE
+  <1> QED
+====";
+    let m = parse_module(ok_src, ModuleId(0)).expect("StepRef expressions in proof must parse");
+    let ModuleItem::Theorem(thm) = &m.items[0] else {
+        panic!("expected theorem");
+    };
+    let Some(ProofAst::Steps { steps, .. }) = thm.proof.as_ref() else {
+        panic!("expected step proof");
+    };
+    let Some(ProofAst::Steps {
+        steps: sub_steps, ..
+    }) = steps[0].subproof.as_deref()
+    else {
+        panic!("expected subproof");
+    };
+    assert!(matches!(
+        &sub_steps[0].body,
+        ProofStepBodyAst::Stmt(TheoremStmtAst::Expr(Expr::StepRef {
+            level: 1,
+            name,
+            selectors,
+            ..
+        })) if name == "a" && selectors.len() == 1 && selectors[0].0 == "1"
+    ));
+    assert!(matches!(
+        &sub_steps[1].body,
+        ProofStepBodyAst::Stmt(TheoremStmtAst::Expr(Expr::BinOp {
+            lhs,
+            ..
+        })) if matches!(lhs.as_ref(), Expr::StepRef { level: 1, name, selectors, .. } if name == "a" && selectors.is_empty())
+    ));
+    assert!(matches!(
+        &sub_steps[2].body,
+        ProofStepBodyAst::Stmt(TheoremStmtAst::Expr(Expr::StepRef {
+            level: 1,
+            name,
+            selectors,
+            ..
+        })) if name == "a" && selectors.len() == 2 && selectors[0].0 == "1" && selectors[1].0 == "2"
+    ));
+    assert!(matches!(
+        &sub_steps[3].body,
+        ProofStepBodyAst::Stmt(TheoremStmtAst::Expr(Expr::StepRef {
+            level: 1,
+            name,
+            selectors,
+            ..
+        })) if name == "a" && selectors.len() == 1 && selectors[0].0 == ":"
+    ));
+    let Some(ProofAst::By { facts, .. }) = sub_steps[4].subproof.as_deref() else {
+        panic!("expected QED BY");
+    };
+    assert!(matches!(
+        facts.as_slice(),
+        [ProofFactAst::Expr(Expr::BinOp { lhs, .. })]
+            if matches!(lhs.as_ref(), Expr::StepRef { level: 1, name, selectors, .. } if name == "a" && selectors.is_empty())
+    ));
+
+    let bad_specs = [
+        "---- MODULE Bad ----\nInv == <1>1\n====",
+        "---- MODULE Bad ----\nTHEOREM T == <1>1\n====",
+        "---- MODULE Bad ----\nTHEOREM T == TRUE\n<1>1. 1 = 1\n<1>2. <1>1. /\\ TRUE\n<1> QED\n====",
+        "---- MODULE Bad ----\nTHEOREM T == TRUE\n<1>1. 1 = 1\n<1>2. <*> /\\ TRUE\n<1> QED\n====",
+        "---- MODULE Bad ----\nTHEOREM T == TRUE\n<1>1. 1 = 1\n<1>2. <1>\n<1> QED\n====",
+        "---- MODULE Bad ----\nTHEOREM T == TRUE\n<1>1. 1 = 1\n<1>2. <1>1!\n<1> QED\n====",
+    ];
+    for src in bad_specs {
+        assert!(
+            parse_module(src, ModuleId(0)).is_err(),
+            "expected syntax error for:\n{src}"
+        );
+    }
+}
+
+#[test]
+fn cfg_accepts_digit_prefixed_identifiers() {
+    let cfg = parse_cfg(
+        "SPECIFICATION Spec\nINVARIANT 1Inv 2aInv 3_a\nPROPERTY 4Prop\nCONSTANT 1C <- 2C\n",
+    )
+    .expect("cfg with digit-prefixed identifiers should parse");
+    assert_eq!(cfg.invariants, vec!["1Inv", "2aInv", "3_a"]);
+    assert_eq!(cfg.properties, vec!["4Prop"]);
+    assert_eq!(
+        cfg.constants,
+        vec![ConstBinding::Substitute {
+            lhs: "1C".to_owned(),
+            rhs: "2C".to_owned(),
+            line: 4,
+        }]
+    );
+    assert!(parse_cfg("INVARIANT 1_2\n").is_err());
+}
+
+#[test]
+fn lexer_expands_tabs_to_four_space_stops() {
+    let src = "\
+---- MODULE TabStop ----
+VARIABLE x
+Inv == /\\ x = 1
+\t   /\\ \\/ x = 1
+\t   \t\t/\\ x' = x
+       \t\t/\\ TRUE
+\t\t\t\t\t\t/\\ x # 0
+====";
+    let m = parse_module(src, ModuleId(0)).expect("4-space tab stops align junctions");
+    assert_ne!(m.items.as_slice(), []);
+}
+
+#[test]
+fn parses_suite_op_params_lambdas_labels_and_tlaps_shorthands() {
+    let src = "\
+---- MODULE SyntaxSuiteAndTlaps ----
+CONSTANTS A, B
+H(_--_, -._) == 1 -- 2
+LeftPct == 1 %% 2 %% 3 = <<<<1, 2>>, 3>>
+CompTest == H(\\cdot, -.)
+TempOps(F(_)) == F([]) /\\ F(<>) /\\ F(ENABLED) /\\ F(UNCHANGED) /\\ F(') /\\ F(-+->)
+LabeledOp(x, y) == Lab(x, y) :: x = y
+QualAt(O) == O!(1)!@
+THEOREM T == ASSUME STATE P PROVE P = P
+<1> DEFINE D == 1
+<1> Q == 2
+<1>1. SUFFICES \\E v \\in {1} : v = 1
+  OBVIOUS
+<1>2. <1>1!1!(1)
+  OBVIOUS
+<1>3. QED
+  OBVIOUS
+====";
+    let m = parse_module(src, ModuleId(0)).expect("suite and TLAPS syntax must parse cleanly");
+    assert_ne!(m.items.as_slice(), []);
 }

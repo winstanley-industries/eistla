@@ -167,6 +167,8 @@ impl MockEvaluator {
         let spec = CompiledSpec {
             root_module: "MockSpec".to_owned(),
             module_names: vec!["MockSpec".to_owned()],
+            module_std_mods: Vec::new(),
+            module_visible_user_mods: Vec::new(),
             strings: Vec::new(),
             vars,
             constants: Vec::new(),
@@ -174,6 +176,7 @@ impl MockEvaluator {
             ops: Vec::new(),
             assumes: Vec::new(),
             extern_modules: Vec::new(),
+            theorem_ops: Vec::new(),
             default_init: None,
             default_next: None,
             default_spec: None,
@@ -213,6 +216,11 @@ impl MockEvaluator {
             ),
             body: OpBody::Expr(body),
             overridable: true,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
         });
         self.op_ids.insert(name.to_owned(), id);
         id
@@ -460,9 +468,13 @@ impl SpecEvaluator for MockEvaluator {
                     set,
                 ]))])
             }
-            MockKind::Counter { .. }
-            | MockKind::InfiniteNext { .. }
-            | MockKind::DeepUnencodableNext { .. } => Ok(vec![State(Box::new([Value::Int(0)]))]),
+            MockKind::Counter { .. } | MockKind::InfiniteNext { .. } => {
+                Ok(vec![State(Box::new([Value::Int(0)]))])
+            }
+            MockKind::DeepUnencodableNext { .. } => Ok(vec![State(Box::new([
+                Value::Int(0),
+                Value::Seq(Arc::from([])),
+            ]))]),
             MockKind::DeepOwnedNext { .. } => {
                 Ok(vec![State(Box::new([Value::Int(0), Value::Int(0)]))])
             }
@@ -868,7 +880,7 @@ fn next_deep_unencodable(state: &State, trigger_at: i64) -> Vec<Transition> {
         std::cmp::Ordering::Less => vec![Transition {
             action_name: Some("StepOk".to_owned()),
             span: None,
-            state: State(Box::new([Value::Int(x + 1)])),
+            state: State(Box::new([Value::Int(x + 1), Value::Seq(Arc::from([]))])),
         }],
         std::cmp::Ordering::Equal => {
             let mut v = Value::Int(0);
@@ -878,7 +890,7 @@ fn next_deep_unencodable(state: &State, trigger_at: i64) -> Vec<Transition> {
             vec![Transition {
                 action_name: Some("GoDeep".to_owned()),
                 span: None,
-                state: State(Box::new([v])),
+                state: State(Box::new([Value::Int(0), v])),
             }]
         }
         std::cmp::Ordering::Greater => Vec::new(),
@@ -935,6 +947,7 @@ fn base_run_cfg(nodes: Vec<String>, node_id: usize, batch_size: usize) -> RunCon
         work_dir: PathBuf::from("."),
         config_path: PathBuf::from("mock.cfg"),
         root_module: "MockSpec".to_owned(),
+        ..RunConfig::default()
     }
 }
 
@@ -1790,6 +1803,7 @@ fn vocab_hash_mismatch_fails_handshake_fast() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn run_cluster_direct_single_node_and_config_guards() {
     let intern = Arc::new(InternTable::new());
     let cfg = CfgFile {
@@ -1810,8 +1824,13 @@ fn run_cluster_direct_single_node_and_config_guards() {
         "EventuallyFive",
         OpLevel::Temporal,
         HirExpr::Eventually(
-            Box::new(HirExpr::StateVar {
-                var: VarId(0),
+            Box::new(HirExpr::BinOp {
+                op: BinOp::Eq,
+                lhs: Box::new(HirExpr::StateVar {
+                    var: VarId(0),
+                    span: Span::default(),
+                }),
+                rhs: Box::new(HirExpr::Int(5)),
                 span: Span::default(),
             }),
             Span::default(),
@@ -1826,15 +1845,15 @@ fn run_cluster_direct_single_node_and_config_guards() {
         CheckOutcome::Success(ref s) if s.distinct_states == 6
     ));
 
-    // Guard: Simulate mode rejected.
+    // Simulate mode now succeeds on cluster.
     let mut sim_cfg = run_cfg.clone();
     sim_cfg.mode = RunMode::Simulate {
-        traces: 1,
+        traces: 2,
         depth: 10,
     };
     assert!(matches!(
         run_cluster(&eval, &ctx, &sim_cfg),
-        CheckOutcome::ConfigError(_)
+        CheckOutcome::Success(ref s) if s.states_checked >= 2
     ));
 
     // Guard: out-of-range node_id rejected.
@@ -1844,7 +1863,52 @@ fn run_cluster_direct_single_node_and_config_guards() {
         CheckOutcome::ConfigError(_)
     ));
 
-    // Guard: liveness property rejected cleanly instead of silently skipped.
+    // Positive support: -dfid (multi-worker rejected cleanly, single-worker succeeds),
+    // -checkpoint (writes vars.chkpt on clean completion), and -recover (restores state).
+    let mut dfid_multi_cfg = run_cfg.clone();
+    dfid_multi_cfg.dfid_max = Some(6);
+    assert!(matches!(
+        run_cluster(&eval, &ctx, &dfid_multi_cfg),
+        CheckOutcome::Violated(Violation::EvalFailure { exit_code: 255, ref message, .. }, _)
+            if message.contains("-workers 1")
+    ));
+    let mut dfid_cfg = run_cfg.clone();
+    dfid_cfg.workers = 1;
+    dfid_cfg.dfid_max = Some(6);
+    let dfid_out = run_cluster(&eval, &ctx, &dfid_cfg);
+    assert!(
+        matches!(dfid_out, CheckOutcome::Success(ref s) if s.distinct_states == 6),
+        "unexpected dfid_out: {dfid_out:?}"
+    );
+    let chkpt_dir = std::env::temp_dir().join(format!(
+        "eistla_cluster_loopback_chkpt_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&chkpt_dir);
+    let mut chkpt_cfg = run_cfg.clone();
+    chkpt_cfg.checkpoint_mins = Some(0);
+    chkpt_cfg.metadir = Some(chkpt_dir.clone());
+    let chkpt_out = run_cluster(&eval, &ctx, &chkpt_cfg);
+    assert!(
+        matches!(chkpt_out, CheckOutcome::Success(ref s) if s.distinct_states == 6),
+        "unexpected chkpt_out: {chkpt_out:?}"
+    );
+    let actual_chkpt_dir = chkpt_dir.join(format!("chkpt_{}", std::process::id()));
+    assert!(
+        actual_chkpt_dir.join("vars.chkpt").is_file(),
+        "expected vars.chkpt in {}",
+        actual_chkpt_dir.display()
+    );
+    let mut rec_cfg = run_cfg.clone();
+    rec_cfg.recover_dir = Some(actual_chkpt_dir);
+    let rec_out = run_cluster(&eval, &ctx, &rec_cfg);
+    assert!(
+        matches!(rec_out, CheckOutcome::Success(ref s) if s.distinct_states == 6),
+        "unexpected rec_out: {rec_out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&chkpt_dir);
+
+    // Temporal liveness property now succeeds on cluster.
     let live_ctx = MockEvalContext::new(
         Arc::clone(&intern),
         CfgFile {
@@ -1855,7 +1919,7 @@ fn run_cluster_direct_single_node_and_config_guards() {
     );
     assert!(matches!(
         run_cluster(&eval, &live_ctx, &run_cfg),
-        CheckOutcome::ConfigError(ref msg) if msg.contains("EventuallyFive")
+        CheckOutcome::Success(ref s) if s.distinct_states == 6
     ));
 
     // Guard: SPECIFICATION + INIT conflict rejected.
@@ -1930,6 +1994,9 @@ impl eistla_cluster::proto::cluster_service_server::ClusterService for MockPeerA
                 aborted: true,
                 checked_count: 0,
                 fatal_error: self.fatal_error.clone(),
+                queue_left: 0,
+                graceful_exit: false,
+                ..Default::default()
             },
         ))
     }
@@ -1951,6 +2018,79 @@ impl eistla_cluster::proto::cluster_service_server::ClusterService for MockPeerA
                 ..eistla_cluster::proto::ParentResponse::default()
             },
         ))
+    }
+
+    async fn sync_registers(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::SyncRegistersRequest>,
+    ) -> Result<tonic::Response<eistla_cluster::proto::Empty>, tonic::Status> {
+        Ok(tonic::Response::new(eistla_cluster::proto::Empty {}))
+    }
+
+    async fn request_exit(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::Empty>,
+    ) -> Result<tonic::Response<eistla_cluster::proto::Empty>, tonic::Status> {
+        Ok(tonic::Response::new(eistla_cluster::proto::Empty {}))
+    }
+
+    async fn collect_node_end_data(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::Empty>,
+    ) -> Result<tonic::Response<eistla_cluster::proto::NodeEndData>, tonic::Status> {
+        Ok(tonic::Response::new(eistla_cluster::proto::NodeEndData {
+            node_id: self.node_id,
+            ..eistla_cluster::proto::NodeEndData::default()
+        }))
+    }
+
+    type StreamLivenessShardStream = tokio_stream::wrappers::ReceiverStream<
+        Result<eistla_cluster::proto::LivenessShardChunk, tonic::Status>,
+    >;
+
+    async fn stream_liveness_shard(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::LivenessShardRequest>,
+    ) -> Result<tonic::Response<Self::StreamLivenessShardStream>, tonic::Status> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        Ok(tonic::Response::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+    }
+
+    type StreamDumpShardStream = tokio_stream::wrappers::ReceiverStream<
+        Result<eistla_cluster::proto::DumpShardChunk, tonic::Status>,
+    >;
+
+    async fn stream_dump_shard(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::Empty>,
+    ) -> Result<tonic::Response<Self::StreamDumpShardStream>, tonic::Status> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        Ok(tonic::Response::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+    }
+
+    type StreamCheckpointShardStream = tokio_stream::wrappers::ReceiverStream<
+        Result<eistla_cluster::proto::CheckpointShardChunk, tonic::Status>,
+    >;
+
+    async fn stream_checkpoint_shard(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::Empty>,
+    ) -> Result<tonic::Response<Self::StreamCheckpointShardStream>, tonic::Status> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        Ok(tonic::Response::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+    }
+
+    async fn report_sim_summary(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::SimSummary>,
+    ) -> Result<tonic::Response<eistla_cluster::proto::Empty>, tonic::Status> {
+        Ok(tonic::Response::new(eistla_cluster::proto::Empty {}))
     }
 }
 
@@ -2012,6 +2152,78 @@ impl eistla_cluster::proto::cluster_service_server::ClusterService for MockCrash
     ) -> Result<tonic::Response<eistla_cluster::proto::ParentResponse>, tonic::Status> {
         Ok(tonic::Response::new(
             eistla_cluster::proto::ParentResponse::default(),
+        ))
+    }
+
+    async fn sync_registers(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::SyncRegistersRequest>,
+    ) -> Result<tonic::Response<eistla_cluster::proto::Empty>, tonic::Status> {
+        Ok(tonic::Response::new(eistla_cluster::proto::Empty {}))
+    }
+
+    async fn request_exit(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::Empty>,
+    ) -> Result<tonic::Response<eistla_cluster::proto::Empty>, tonic::Status> {
+        Ok(tonic::Response::new(eistla_cluster::proto::Empty {}))
+    }
+
+    async fn collect_node_end_data(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::Empty>,
+    ) -> Result<tonic::Response<eistla_cluster::proto::NodeEndData>, tonic::Status> {
+        Ok(tonic::Response::new(
+            eistla_cluster::proto::NodeEndData::default(),
+        ))
+    }
+
+    type StreamLivenessShardStream = tokio_stream::wrappers::ReceiverStream<
+        Result<eistla_cluster::proto::LivenessShardChunk, tonic::Status>,
+    >;
+
+    async fn stream_liveness_shard(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::LivenessShardRequest>,
+    ) -> Result<tonic::Response<Self::StreamLivenessShardStream>, tonic::Status> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        Ok(tonic::Response::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+    }
+
+    type StreamDumpShardStream = tokio_stream::wrappers::ReceiverStream<
+        Result<eistla_cluster::proto::DumpShardChunk, tonic::Status>,
+    >;
+
+    async fn stream_dump_shard(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::Empty>,
+    ) -> Result<tonic::Response<Self::StreamDumpShardStream>, tonic::Status> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        Ok(tonic::Response::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+    }
+
+    async fn report_sim_summary(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::SimSummary>,
+    ) -> Result<tonic::Response<eistla_cluster::proto::Empty>, tonic::Status> {
+        Ok(tonic::Response::new(eistla_cluster::proto::Empty {}))
+    }
+
+    type StreamCheckpointShardStream = tokio_stream::wrappers::ReceiverStream<
+        Result<eistla_cluster::proto::CheckpointShardChunk, tonic::Status>,
+    >;
+
+    async fn stream_checkpoint_shard(
+        &self,
+        _request: tonic::Request<eistla_cluster::proto::Empty>,
+    ) -> Result<tonic::Response<Self::StreamCheckpointShardStream>, tonic::Status> {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        Ok(tonic::Response::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
         ))
     }
 }
@@ -2415,9 +2627,10 @@ fn two_node_dynamic_lazy_sets_match_single_node_distinct_states() {
 
 #[test]
 fn two_node_infinite_next_with_action_property_reports_action_violation() {
-    // Under `[][MonotoneStep]_x`, transitioning from `Int(2)` to `Nat` fails `MonotoneStep`
-    // (`0 >= 2` is false) and evaluates `x' = x` (`Nat = 2`), yielding `EvalFailure(77)`. The
-    // origin node keeps the full 4-state local trace `[0, 1, 2, Nat]` while the remote peer
+    // Transitioning from `Int(2)` to `Nat` with `[][MonotoneStep]_x` fails state
+    // fingerprinting (`Nat` cannot be fingerprinted -> `EvalFailure(75)`) before
+    // `ACTION_PROPERTY` is evaluated, matching TLC, HIR, and AOT. The origin node
+    // keeps the full 4-state local trace `[0, 1, 2, Nat]` while the remote peer
     // receives the 3-state encodable wire prefix `[0, 1, 2]`.
     let inf_outcomes =
         run_n_node_cluster(2, 1, true, ClusterRunOptions::default(), &[0, 0], |_| {
@@ -2443,7 +2656,7 @@ fn two_node_infinite_next_with_action_property_reports_action_violation() {
                 },
                 _,
             ) => {
-                assert_eq!(*exit_code, 77, "node {idx} expected exit 77");
+                assert_eq!(*exit_code, 75, "node {idx} expected exit 75");
                 assert!(
                     message.contains("infinite set"),
                     "node {idx} unexpected message: {message}"
@@ -2457,7 +2670,7 @@ fn two_node_infinite_next_with_action_property_reports_action_violation() {
                 assert_eq!(trace[2].state.0[0], Value::Int(2));
                 inf_lens.push(trace.len());
             }
-            other => panic!("expected EvalFailure(77) on node {idx}, got {other:?}"),
+            other => panic!("expected EvalFailure(75) on node {idx}, got {other:?}"),
         }
     }
     inf_lens.sort_unstable();
@@ -2478,7 +2691,7 @@ fn two_node_infinite_next_with_action_property_reports_action_violation() {
                 properties: vec!["Monotone".to_owned()],
                 ..CfgFile::default()
             };
-            let mut eval = MockEvaluator::new(MockKind::DeepUnencodableNext { trigger_at: 2 }, 1);
+            let mut eval = MockEvaluator::new(MockKind::DeepUnencodableNext { trigger_at: 2 }, 2);
             eval.setup_standard_ops();
             let ctx = MockEvalContext::new(intern, cfg);
             (eval, ctx)
@@ -2868,16 +3081,11 @@ fn symmetry_shortcut_preserves_unpermuted_parent_chain() {
 }
 
 #[test]
-fn cluster_rejects_alias_directive() {
+fn cluster_supports_alias_and_rejects_temporal_alias() {
     let intern = Arc::new(InternTable::from_seeded(&[], &[]));
-    let cfg = CfgFile {
-        specification: Some("Spec".to_owned()),
-        alias: Some("Alias".to_owned()),
-        ..CfgFile::default()
-    };
     let mut eval = MockEvaluator::new(
         MockKind::Counter {
-            max_n: 2,
+            max_n: 3,
             wrap: false,
             shortcut_to: None,
             assert_at: None,
@@ -2885,28 +3093,74 @@ fn cluster_rejects_alias_directive() {
         1,
     );
     eval.setup_standard_ops();
-    let ctx = MockEvalContext::new(intern, cfg);
-    let run_cfg = RunConfig {
-        mode: eistla_ir::RunMode::Check,
-        workers: 1,
-        seed: 1,
-        fp_index: 0,
-        check_deadlock: false,
-        tool_mode: false,
-        lncheck: "default".to_owned(),
-        cluster: Some(eistla_ir::ClusterConfig {
-            nodes: vec!["127.0.0.1:0".to_owned()],
-            node_id: 0,
-            batch_size: 4,
-        }),
-        work_dir: std::path::PathBuf::from("."),
-        config_path: std::path::PathBuf::from("Alias.cfg"),
-        root_module: "Counter".to_owned(),
-    };
-    let out = eistla_cluster::run_cluster(&eval, &ctx, &run_cfg);
+    eval.add_op(
+        "Alias",
+        OpLevel::State,
+        HirExpr::StateVar {
+            var: VarId(0),
+            span: Span::default(),
+        },
+    );
+    eval.add_op(
+        "TemporalAlias",
+        OpLevel::Temporal,
+        HirExpr::Eventually(Box::new(HirExpr::Bool(true)), Span::default()),
+    );
+
+    // Valid state-level ALIAS succeeds across 2 cluster nodes.
+    let ok_outcomes =
+        run_n_node_cluster(2, 4, false, ClusterRunOptions::default(), &[0, 0], |_| {
+            let mut node_eval = MockEvaluator::new(
+                MockKind::Counter {
+                    max_n: 3,
+                    wrap: false,
+                    shortcut_to: None,
+                    assert_at: None,
+                },
+                1,
+            );
+            node_eval.setup_standard_ops();
+            node_eval.add_op(
+                "Alias",
+                OpLevel::State,
+                HirExpr::StateVar {
+                    var: VarId(0),
+                    span: Span::default(),
+                },
+            );
+            (
+                node_eval,
+                MockEvalContext::new(
+                    Arc::clone(&intern),
+                    CfgFile {
+                        specification: Some("Spec".to_owned()),
+                        alias: Some("Alias".to_owned()),
+                        ..CfgFile::default()
+                    },
+                ),
+            )
+        });
+    for out in ok_outcomes {
+        assert!(
+            matches!(out, CheckOutcome::Success(ref s) if s.distinct_states == 4),
+            "expected multi-node ALIAS success, got {out:?}"
+        );
+    }
+
+    // Temporal-level ALIAS is rejected cleanly with ConfigError (exit 151).
+    let bad_ctx = MockEvalContext::new(
+        intern,
+        CfgFile {
+            specification: Some("Spec".to_owned()),
+            alias: Some("TemporalAlias".to_owned()),
+            ..CfgFile::default()
+        },
+    );
+    let run_cfg = base_run_cfg(vec!["127.0.0.1:0".to_owned()], 0, 4);
+    let out = eistla_cluster::run_cluster(&eval, &bad_ctx, &run_cfg);
     assert!(
         matches!(out, CheckOutcome::ConfigError(ref message) if message.contains("ALIAS")),
-        "cluster must reject ALIAS with ConfigError, got {out:?}"
+        "cluster must reject temporal ALIAS with ConfigError, got {out:?}"
     );
 }
 
@@ -3108,4 +3362,278 @@ fn fatal_error_with_open_peer_streams_shuts_down_without_deadlock() {
             "node {node_id} expected ConfigError with peer fatal message, got {outcome:?}"
         );
     }
+}
+
+#[test]
+fn m4_2_config_hash_mismatch_rejects_handshake() {
+    let outcomes = run_n_node_cluster(
+        2,
+        4,
+        false,
+        ClusterRunOptions {
+            handshake_timeout: Duration::from_secs(3),
+            ..ClusterRunOptions::default()
+        },
+        &[0, 0],
+        |node_id| {
+            let intern = Arc::new(InternTable::new());
+            let mut eval = MockEvaluator::new(
+                MockKind::Counter {
+                    max_n: 4,
+                    wrap: true,
+                    shortcut_to: None,
+                    assert_at: None,
+                },
+                1,
+            );
+            eval.setup_standard_ops();
+            let cfg = CfgFile {
+                specification: Some("Spec".to_owned()),
+                invariants: if node_id == 0 {
+                    vec!["TypeOK".to_owned()]
+                } else {
+                    Vec::new()
+                },
+                ..CfgFile::default()
+            };
+            let ctx = MockEvalContext::new(intern, cfg);
+            (eval, ctx)
+        },
+    );
+
+    assert_eq!(outcomes.len(), 2);
+    for (node_id, outcome) in outcomes.into_iter().enumerate() {
+        assert!(
+            matches!(outcome, CheckOutcome::ConfigError(ref msg) if msg.contains("config_hash mismatch") || msg.contains("mismatch") || msg.contains("handshake")),
+            "node {node_id} expected ConfigError on config_hash mismatch, got {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn m4_2_mid_bfs_violation_returns_global_cluster_totals() {
+    let outcomes = run_n_node_cluster(
+        3,
+        2,
+        false,
+        ClusterRunOptions {
+            handshake_timeout: Duration::from_secs(3),
+            ..ClusterRunOptions::default()
+        },
+        &[0, 0, 0],
+        |_node_id| {
+            let intern = Arc::new(InternTable::new());
+            let tag_str = intern.intern_str("grid");
+            let mut eval = MockEvaluator::new(
+                MockKind::Grid {
+                    max_x: 6,
+                    max_y: 3,
+                    wrap: false,
+                    tag_str,
+                },
+                3,
+            );
+            eval.inv_limit = Some(5);
+            eval.setup_standard_ops();
+            let cfg = CfgFile {
+                specification: Some("Spec".to_owned()),
+                invariants: vec!["BelowLimit".to_owned()],
+                ..CfgFile::default()
+            };
+            let ctx = MockEvalContext::new(intern, cfg);
+            (eval, ctx)
+        },
+    );
+
+    assert_eq!(outcomes.len(), 3);
+    let mut observed_stats = Vec::new();
+    for (node_id, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
+            CheckOutcome::Violated(Violation::Invariant { name, .. }, stats) => {
+                assert_eq!(
+                    name, "BelowLimit",
+                    "node {node_id} expected BelowLimit violation"
+                );
+                assert!(
+                    stats.distinct_states >= 5,
+                    "node {node_id} expected global distinct_states >= 5 on mid-BFS violation, got {stats:?}"
+                );
+                assert!(
+                    stats.states_generated >= stats.distinct_states,
+                    "node {node_id} expected generated >= distinct, got {stats:?}"
+                );
+                observed_stats.push((stats.distinct_states, stats.states_generated));
+            }
+            other => panic!("node {node_id} expected Violated, got {other:?}"),
+        }
+    }
+    assert!(
+        observed_stats.windows(2).all(|w| w[0] == w[1]),
+        "all cluster nodes should agree on global ClusterTotals: {observed_stats:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter19c_handshake_abort_holds_server_open_for_checkpoint_and_dump() {
+    use eistla_cluster::proto::cluster_service_client::ClusterServiceClient;
+    use eistla_cluster::proto::{Empty, QuiescenceProbe, ViolationKind, ViolationNotice};
+    use eistla_ir::DumpConfig;
+
+    let (listeners, addrs) = bind_ephemeral_listeners(3);
+    let mut it = listeners.into_iter();
+    let coord_listener = it.next().unwrap();
+    let node1_listener = it.next().unwrap();
+    let stalled_listener2 = it.next().unwrap();
+    coord_listener.set_nonblocking(true).unwrap();
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("eistla_iter19c_hs_abort_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let addr1_url = format!("http://{}", addrs[1]);
+    let coord_handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let tokio_listener = tokio::net::TcpListener::from_std(coord_listener).unwrap();
+            let svc = eistla_cluster::proto::cluster_service_server::ClusterServiceServer::new(
+                MockPeerAbortServer {
+                    node_id: 0,
+                    num_nodes: 3,
+                    fatal_error: String::new(),
+                },
+            );
+            let server = tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(svc)
+                    .serve_with_incoming_shutdown(
+                        tokio_stream::wrappers::TcpListenerStream::new(tokio_listener),
+                        async move {
+                            let _ = stop_rx.await;
+                        },
+                    )
+                    .await;
+            });
+
+            // Connect to node 1 while node 1 is still stalled in handshake with node 2.
+            let mut client = loop {
+                if let Ok(c) = ClusterServiceClient::connect(addr1_url.clone()).await {
+                    break c;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+
+            // Give node 1 a moment to enter handshake_all_peers and wait on node 2.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            client
+                .report_violation(ViolationNotice {
+                    origin_node: 0,
+                    kind: ViolationKind::Invariant as i32,
+                    name_or_label: "EarlyInv".to_owned(),
+                    in_init: true,
+                    keep_running: false,
+                    ..ViolationNotice::default()
+                })
+                .await
+                .expect("report_violation to node 1 must succeed");
+
+            // Wait long enough for node 1's connect_and_handshake(2) to abort and enter
+            // run_with_runtime's handshake-abort teardown path.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+
+            // Node 1 must STILL keep its gRPC server open for checkpoint and dump barriers!
+            let mut chk_stream = client
+                .stream_checkpoint_shard(Empty {})
+                .await
+                .expect("stream_checkpoint_shard must not fail with Connection refused")
+                .into_inner();
+            while chk_stream
+                .message()
+                .await
+                .expect("checkpoint shard stream error")
+                .is_some()
+            {}
+
+            let mut dump_stream = client
+                .stream_dump_shard(Empty {})
+                .await
+                .expect("stream_dump_shard must not fail with Connection refused")
+                .into_inner();
+            while dump_stream
+                .message()
+                .await
+                .expect("dump shard stream error")
+                .is_some()
+            {}
+
+            // Now finalize node 1 so it closes server_task cleanly.
+            client
+                .query_quiescence(QuiescenceProbe {
+                    epoch: u64::MAX,
+                    finalize: true,
+                    ..QuiescenceProbe::default()
+                })
+                .await
+                .expect("finalize query_quiescence to node 1 must succeed");
+
+            let _ = stop_tx.send(());
+            let _ = server.await;
+        });
+    });
+
+    let intern = Arc::new(InternTable::new());
+    let cfg = CfgFile {
+        specification: Some("Spec".to_owned()),
+        ..CfgFile::default()
+    };
+    let mut eval = MockEvaluator::new(
+        MockKind::Counter {
+            max_n: 3,
+            wrap: true,
+            shortcut_to: None,
+            assert_at: None,
+        },
+        1,
+    );
+    eval.setup_standard_ops();
+    let ctx = MockEvalContext::new(intern, cfg);
+    let mut run_cfg = base_run_cfg(addrs, 1, 1);
+    run_cfg.check_deadlock = false;
+    run_cfg.checkpoint_mins = Some(0);
+    run_cfg.metadir = Some(tmp_dir.clone());
+    run_cfg.dump = Some(DumpConfig {
+        path: tmp_dir.join("dump.dot"),
+        is_dot: true,
+        action_labels: false,
+        colorize: false,
+        snapshot: false,
+    });
+
+    let outcome = run_cluster_with_listener(
+        &eval,
+        &ctx,
+        &run_cfg,
+        node1_listener,
+        ClusterRunOptions {
+            handshake_timeout: Duration::from_secs(5),
+            ..ClusterRunOptions::default()
+        },
+    );
+    drop(stalled_listener2);
+    coord_handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        matches!(
+            outcome,
+            CheckOutcome::Violated(Violation::Invariant { ref name, .. }, _) if name == "EarlyInv"
+        ),
+        "expected EarlyInv violation outcome, got {outcome:?}"
+    );
 }

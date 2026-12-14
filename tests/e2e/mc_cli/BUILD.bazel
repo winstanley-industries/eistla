@@ -1,0 +1,970 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tests/e2e:defs.bzl", "e2e_cli_test")
+
+# ---------------------------------------------------------------------------
+# Feature #12: ALIAS Directive Support (Tier 1 & Tier 2)
+# ---------------------------------------------------------------------------
+
+# Tier 1
+e2e_cli_test(
+    name = "f12_t1_alias_derived_vars",
+    config = "F12_AliasDerived.cfg",
+    expect_exit_codes = [12],
+    expect_output = [
+        "sum = 5",
+        "diff = 1",
+    ],
+    spec = "F12_AliasTrace.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f12_t1_alias_primed_vars",
+    config = "F12_AliasPrimed.cfg",
+    expect_exit_codes = [12],
+    expect_output = [
+        "curr = 0",
+        "nxt = 1",
+    ],
+    spec = "F12_AliasTrace.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f12_t1_alias_record_projection",
+    config = "F12_AliasRec.cfg",
+    expect_exit_codes = [12],
+    expect_output = ["tag = \"err\""],
+    spec = "F12_AliasTrace.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f12_t1_alias_deadlock_trace",
+    config = "F12_AliasDeadlock.cfg",
+    expect_exit_codes = [11],
+    expect_output = ["phase = \"halted\""],
+    spec = "F12_AliasDeadlock.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f12_t1_alias_liveness_lasso",
+    config = "F12_AliasLasso.cfg",
+    expect_exit_codes = [13],
+    expect_output = [
+        "pos =",
+        "doubled =",
+    ],
+    spec = "F12_AliasLasso.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f12_t1_alias_passing_spec",
+    config = "F12_AliasPass.cfg",
+    expect_exit_codes = [0],
+    spec = "F12_AliasTrace.tla",
+    tlc_compatible = False,
+)
+
+# Tier 2
+e2e_cli_test(
+    name = "f12_t2_alias_undefined_op",
+    config = "F12_AliasUndef.cfg",
+    expect_exit_codes = [151],
+    forbid_output = ["not supported"],
+    spec = "F12_AliasTrace.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f12_t2_alias_eval_error",
+    config = "F12_AliasEvalErr.cfg",
+    expect_exit_codes = [
+        75,
+        76,
+        255,
+    ],
+    spec = "F12_AliasTrace.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f12_t2_alias_duplicate_cfg",
+    config = "F12_AliasDup.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    spec = "F12_AliasTrace.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f12_t2_alias_missing_arg",
+    config = "F12_AliasMissingArg.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    spec = "F12_AliasTrace.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f12_t2_alias_nonzero_arity",
+    config = "F12_AliasArity.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    forbid_output = ["not supported"],
+    spec = "F12_AliasTrace.tla",
+    tlc_compatible = False,
+)
+
+# ---------------------------------------------------------------------------
+# Feature #13: TYPE / TYPE_CONSTRAINT / TERMINAL Checking (Tier 1 & Tier 2)
+# ---------------------------------------------------------------------------
+
+# Tier 1
+e2e_cli_test(
+    name = "f13_t1_type_satisfied",
+    check_distinct_states_match = True,
+    config = "F13_TypeOk.cfg",
+    expect_exit_codes = [0],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f13_t1_type_constraint_satisfied",
+    check_distinct_states_match = True,
+    config = "F13_TypeConstraintOk.cfg",
+    expect_exit_codes = [0],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f13_t1_type_and_type_constraint",
+    check_distinct_states_match = True,
+    config = "F13_TypeAndTc.cfg",
+    expect_exit_codes = [0],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f13_t1_terminal_stops_no_deadlock",
+    config = "F13_TerminalNoDeadlock.cfg",
+    expect_exit_codes = [0],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f13_t1_terminal_with_invariant",
+    config = "F13_TerminalWithInv.cfg",
+    expect_exit_codes = [0],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = False,
+)
+
+# Tier 2
+e2e_cli_test(
+    name = "f13_t2_type_duplicate_cfg",
+    config = "F13_DupType.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+e2e_cli_test(
+    name = "f13_t2_type_constraint_duplicate_cfg",
+    config = "F13_DupTypeConstraint.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+e2e_cli_test(
+    name = "f13_t2_type_runtime_violation",
+    config = "F13_TypeViol.cfg",
+    expect_exit_codes = [
+        12,
+        75,
+        76,
+    ],
+    spec = "F13_TypeViol.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f13_t2_terminal_nonterminal_deadlock",
+    config = "F13_TerminalDeadlock.cfg",
+    expect_exit_codes = [11],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f13_t2_terminal_duplicate_cfg",
+    config = "F13_DupTerminal.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f13_t2_terminal_undefined_op",
+    config = "F13_UndefTerminal.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    forbid_output = ["not supported"],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f13_t2_type_constraint_non_bool",
+    config = "F13_TypeConstraintNonBool.cfg",
+    expect_exit_codes = [
+        75,
+        76,
+        255,
+    ],
+    forbid_output = ["not supported"],
+    spec = "F13_TypeTerminal.tla",
+    tlc_compatible = False,
+)
+
+# ---------------------------------------------------------------------------
+# Feature #14: Temporal & Liveness Parity (Tier 1 & Tier 2)
+# ---------------------------------------------------------------------------
+
+# Tier 1
+e2e_cli_test(
+    name = "f14_t1_action_inf_often",
+    check_distinct_states_match = True,
+    config = "F14_ActionTemporal.cfg",
+    expect_exit_codes = [0],
+    spec = "F14_ActionTemporal.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t1_eventually_always_action",
+    check_distinct_states_match = True,
+    config = "F14_EventuallyAlwaysAct.cfg",
+    expect_exit_codes = [0],
+    spec = "F14_EventuallyAlwaysAct.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t1_nested_temporal_and_leadsto",
+    check_distinct_states_match = True,
+    config = "F14_NestedLeadsto.cfg",
+    expect_exit_codes = [0],
+    spec = "F14_NestedLeadsto.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t1_quantified_weak_fairness",
+    check_distinct_states_match = True,
+    config = "F14_QuantWeakFair.cfg",
+    expect_exit_codes = [0],
+    spec = "F14_QuantWeakFair.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t1_quantified_strong_fairness",
+    check_distinct_states_match = True,
+    config = "F14_QuantStrongFair.cfg",
+    expect_exit_codes = [0],
+    spec = "F14_QuantStrongFair.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t1_lasso_action_labels",
+    config = "F14_LassoLabels.cfg",
+    expect_exit_codes = [13],
+    expect_output = [
+        "Back to state",
+        "<Step1",
+        "<Loop",
+    ],
+    spec = "F14_LassoLabels.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t1_lncheck_default",
+    cli_args = [
+        "-lncheck",
+        "default",
+    ],
+    config = "F14_LassoLabels.cfg",
+    expect_exit_codes = [13],
+    spec = "F14_LassoLabels.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t1_lncheck_final",
+    cli_args = [
+        "-lncheck",
+        "final",
+    ],
+    config = "F14_LassoLabels.cfg",
+    expect_exit_codes = [13],
+    spec = "F14_LassoLabels.tla",
+    tlc_compatible = True,
+)
+
+# Tier 2
+e2e_cli_test(
+    name = "f14_t2_prop_always_safety_exit12",
+    config = "F14_PropAlwaysSafe.cfg",
+    expect_exit_codes = [12],
+    spec = "F14_PropErrors.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t2_prop_box_action_exit13",
+    config = "F14_PropBoxUp.cfg",
+    expect_exit_codes = [13],
+    spec = "F14_PropErrors.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t2_prop_init_state_pred_exit13",
+    config = "F14_PropInitOne.cfg",
+    expect_exit_codes = [13],
+    spec = "F14_PropErrors.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t2_unfair_stuttering_lasso",
+    config = "F14_UnfairStutter.cfg",
+    expect_exit_codes = [13],
+    expect_output = ["Stuttering"],
+    spec = "F14_UnfairStutter.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t2_vacuous_quantified_fairness",
+    config = "F14_VacuousFair.cfg",
+    expect_exit_codes = [13],
+    spec = "F14_UnfairStutter.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f14_t2_eistla_box_action_implies_eventually",
+    config = "F14_EistlaBoxImp.cfg",
+    expect_exit_codes = [0],
+    spec = "F14_EistlaExtended.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f14_t2_eistla_action_composition",
+    config = "F14_EistlaCdot.cfg",
+    expect_exit_codes = [0],
+    spec = "F14_EistlaCdot.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f14_t2_eistla_temporal_quant_leadsto_plus",
+    config = "F14_EistlaTempQuant.cfg",
+    expect_exit_codes = [0],
+    spec = "F14_EistlaExtended.tla",
+    tlc_compatible = False,
+)
+
+# ---------------------------------------------------------------------------
+# Feature #15: Full TLC CLI Flags (Tier 1 & Tier 2)
+# ---------------------------------------------------------------------------
+
+# Tier 1
+sh_test(
+    name = "f15_t1_difftrace",
+    size = "small",
+    srcs = ["difftrace_test.sh"],
+    args = select({
+        "//tla:engine_tlc": ["--engine=tlc"],
+        "//tla:engine_both": ["--engine=both"],
+        "//conditions:default": ["--engine=rust"],
+    }) + [
+        "--spec=$(rlocationpath F15_MultiVarViol.tla)",
+        "--config=$(rlocationpath F15_MultiVarViol.cfg)",
+    ] + select({
+        "//tla:engine_uses_rust": ["--rust-bin=$(rlocationpath //crates/cli:eistla)"],
+        "//conditions:default": [],
+    }) + select({
+        "//tla:engine_uses_tlc": [
+            "--java=$(JAVA_ROOTPATH)",
+            "--jar=$(rlocationpath @tla2tools//file)",
+        ],
+        "//conditions:default": [],
+    }),
+    data = [
+        "F15_MultiVarViol.cfg",
+        "F15_MultiVarViol.tla",
+    ] + select({
+        "//tla:engine_uses_rust": ["//crates/cli:eistla"],
+        "//conditions:default": [],
+    }) + select({
+        "//tla:engine_uses_tlc": [
+            "@rules_java//toolchains:remotejdk_21",
+            "@tla2tools//file",
+        ],
+        "//conditions:default": [],
+    }),
+    toolchains = ["@rules_java//toolchains:remotejdk_21"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+e2e_cli_test(
+    name = "f15_t1_continue",
+    check_distinct_states_match = True,
+    cli_args = ["-continue"],
+    config = "F15_Continue.cfg",
+    expect_exit_codes = [0],
+    expect_output = [
+        "Invariant Safe is violated",
+        "5 distinct states found",
+    ],
+    spec = "F15_Continue.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_coverage_1",
+    cli_args = [
+        "-coverage",
+        "1",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["coverage statistics"],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_dump_dot",
+    cli_args = [
+        "-dump",
+        "dot",
+        "out.dot",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["out.dot"],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_dump_plain",
+    cli_args = [
+        "-dump",
+        "out.dump",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["out.dump"],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_dfid_2",
+    cli_args = [
+        "-dfid",
+        "2",
+    ],
+    config = "F15_Depth4Viol.cfg",
+    expect_exit_codes = [0],
+    spec = "F15_Depth4Viol.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_fpmem_fpbits",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-fpmem",
+        "0.1",
+        "-fpbits",
+        "2",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [0],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_maxsetsize_lazy",
+    cli_args = [
+        "-maxSetSize",
+        "3",
+    ],
+    config = "F15_LazySet.cfg",
+    expect_exit_codes = [0],
+    spec = "F15_LazySet.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_userfile",
+    cli_args = [
+        "-userFile",
+        "user.txt",
+    ],
+    config = "F15_UserFile.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["user.txt"],
+    forbid_output = ["user_marker"],
+    spec = "F15_UserFile.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_view",
+    cli_args = ["-view"],
+    config = "F15_ViewViol.cfg",
+    expect_exit_codes = [12],
+    forbid_output = ["y = 20"],
+    spec = "F15_ViewViol.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_debug_modelcheck",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-debug",
+        "-modelcheck",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [0],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_generate_specte",
+    cli_args = ["-generateSpecTE"],
+    config = "F15_MultiVarViol.cfg",
+    expect_exit_codes = [12],
+    expect_files = [
+        "SpecTE.tla",
+        "SpecTE.cfg",
+    ],
+    spec = "F15_MultiVarViol.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_simulate_file_seed_aril",
+    cli_args = [
+        "-simulate",
+        "num=3,file=out.csv",
+        "-depth",
+        "3",
+        "-seed",
+        "1",
+        "-aril",
+        "42",
+        "-workers",
+        "1",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [0],
+    expect_files = [
+        "out.csv_0_0",
+        "out.csv_0_1",
+        "out.csv_0_2",
+    ],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f15_t1_workers_auto",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-workers",
+        "auto",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [0],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+)
+
+sh_test(
+    name = "f15_t1_checkpoint_recover",
+    size = "small",
+    srcs = ["checkpoint_recover_test.sh"],
+    args = select({
+        "//tla:engine_tlc": ["--engine=tlc"],
+        "//tla:engine_both": ["--engine=both"],
+        "//conditions:default": ["--engine=rust"],
+    }) + [
+        "--spec=$(rlocationpath F15_ChkptRecover.tla)",
+        "--config=$(rlocationpath F15_ChkptRecover.cfg)",
+    ] + select({
+        "//tla:engine_uses_rust": ["--rust-bin=$(rlocationpath //crates/cli:eistla)"],
+        "//conditions:default": [],
+    }) + select({
+        "//tla:engine_uses_tlc": [
+            "--java=$(JAVA_ROOTPATH)",
+            "--jar=$(rlocationpath @tla2tools//file)",
+        ],
+        "//conditions:default": [],
+    }),
+    data = [
+        "F15_ChkptRecover.cfg",
+        "F15_ChkptRecover.tla",
+    ] + select({
+        "//tla:engine_uses_rust": ["//crates/cli:eistla"],
+        "//conditions:default": [],
+    }) + select({
+        "//tla:engine_uses_tlc": [
+            "@rules_java//toolchains:remotejdk_21",
+            "@tla2tools//file",
+        ],
+        "//conditions:default": [],
+    }),
+    toolchains = ["@rules_java//toolchains:remotejdk_21"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+e2e_cli_test(
+    name = "f15_t1_no_generate_specte",
+    cli_args = ["-noGenerateSpecTE"],
+    config = "F15_MultiVarViol.cfg",
+    expect_exit_codes = [12],
+    forbid_output = ["SpecTE"],
+    spec = "F15_MultiVarViol.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f15_t1_wait_for_checkpoint",
+    cli_args = ["-waitForCheckpoint"],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [0],
+    spec = "F15_Ok.tla",
+    tlc_compatible = False,
+)
+
+# Tier 2
+e2e_cli_test(
+    name = "f15_t2_invalid_flag",
+    cli_args = ["-noSuchTlcFlag"],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [151],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [1],
+)
+
+e2e_cli_test(
+    name = "f15_t2_dfid_0",
+    cli_args = [
+        "-dfid",
+        "0",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    forbid_output = ["[Uu]nrecognized"],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+e2e_cli_test(
+    name = "f15_t2_dfid_1",
+    cli_args = [
+        "-dfid",
+        "1",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    forbid_output = ["[Uu]nrecognized"],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+e2e_cli_test(
+    name = "f15_t2_workers_negative",
+    cli_args = [
+        "-workers",
+        "-1",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [151],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [1],
+)
+
+e2e_cli_test(
+    name = "f15_t2_fpmem_negative",
+    cli_args = [
+        "-fpmem",
+        "-0.5",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [151],
+    forbid_output = ["[Uu]nrecognized"],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [1],
+)
+
+e2e_cli_test(
+    name = "f15_t2_recover_missing_dir",
+    cli_args = [
+        "-recover",
+        "missing_chkpt_dir",
+    ],
+    config = "F15_Ok.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    forbid_output = ["[Uu]nrecognized"],
+    spec = "F15_Ok.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+e2e_cli_test(
+    name = "f15_t2_maxsetsize_overflow",
+    cli_args = [
+        "-maxSetSize",
+        "17",
+    ],
+    config = "F15_MaxSetOverflow.cfg",
+    expect_exit_codes = [75],
+    spec = "F15_MaxSetOverflow.tla",
+    tlc_compatible = True,
+)
+
+# ---------------------------------------------------------------------------
+# Feature #16: TLC Output, Exit-Code, & Harness Parity (Tier 1 & Tier 2)
+# ---------------------------------------------------------------------------
+
+# Tier 1
+e2e_cli_test(
+    name = "f16_t1_exit_0_success",
+    check_distinct_states_match = True,
+    config = "F16_Success.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["Model checking completed\\. No error has been found\\."],
+    spec = "F16_Success.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t1_exit_10_assume",
+    config = "F16_AssumeFail.cfg",
+    expect_exit_codes = [10],
+    spec = "F16_AssumeFail.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t1_exit_11_deadlock",
+    config = "F16_DeadlockFail.cfg",
+    expect_exit_codes = [11],
+    spec = "F16_DeadlockFail.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t1_exit_12_invariant",
+    config = "F16_InvFail.cfg",
+    expect_exit_codes = [12],
+    spec = "F16_InvFail.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t1_exit_13_liveness",
+    config = "F16_LiveFail.cfg",
+    expect_exit_codes = [13],
+    spec = "F16_LiveFail.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t1_exit_14_assert_next",
+    config = "F16_AssertNext.cfg",
+    expect_exit_codes = [14],
+    spec = "F16_AssertNext.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t1_tool_output_framing",
+    cli_args = ["-tool"],
+    config = "F16_Success.cfg",
+    expect_exit_codes = [0],
+    expect_output = [
+        "@!@!@STARTMSG",
+        "@!@!@ENDMSG",
+    ],
+    spec = "F16_Success.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t1_terse_symbolic_set",
+    cli_args = ["-terse"],
+    config = "F16_Terse.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["SUBSET \\{1, 2\\}"],
+    forbid_output = ["\\{\\{\\}, \\{1\\}"],
+    spec = "F16_Terse.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t1_coverage_0",
+    cli_args = [
+        "-coverage",
+        "0",
+    ],
+    config = "F16_Success.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["coverage statistics"],
+    spec = "F16_Success.tla",
+    tlc_compatible = True,
+)
+
+# Tier 2
+e2e_cli_test(
+    name = "f16_t2_exit_75_init_eval_error",
+    config = "F16_Exit75Init.cfg",
+    expect_exit_codes = [75],
+    spec = "F16_Exit75Init.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t2_exit_76_state2_inv_eval_error",
+    config = "F16_Exit76InvState2.cfg",
+    expect_exit_codes = [76],
+    spec = "F16_Exit76InvState2.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t2_exit_77_temporal_tautology",
+    config = "F16_Exit77Tautology.cfg",
+    expect_exit_codes = [77],
+    expect_output = ["tautology"],
+    spec = "F16_Exit77Tautology.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t2_exit_150_parse_error",
+    config = "F16_Exit150ParseErr.cfg",
+    expect_exit_codes = [150],
+    spec = "F16_Exit150ParseErr.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t2_exit_151_undef_init",
+    config = "F16_Exit151UndefInit.cfg",
+    expect_exit_codes = [151],
+    spec = "F16_Success.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t2_exit_255_next_eval_error",
+    config = "F16_Exit255NextEval.cfg",
+    expect_exit_codes = [255],
+    spec = "F16_Exit255NextEval.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f16_t2_exit_255_unknown_cfg_keyword",
+    config = "F16_Exit255UnknownCfg.cfg",
+    expect_exit_codes = [
+        151,
+        255,
+    ],
+    spec = "F16_Success.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+sh_test(
+    name = "f6_checkpoint_recover_lazyset",
+    size = "small",
+    srcs = ["checkpoint_recover_test.sh"],
+    args = select({
+        "//tla:engine_tlc": ["--engine=tlc"],
+        "//tla:engine_both": ["--engine=both"],
+        "//conditions:default": ["--engine=rust"],
+    }) + [
+        "--checkpoint=0",
+        "--rust-only",
+        "--spec=$(rlocationpath F6_ChkptLazy.tla)",
+        "--config=$(rlocationpath F6_ChkptLazy.cfg)",
+    ] + select({
+        "//tla:engine_uses_rust": ["--rust-bin=$(rlocationpath //crates/cli:eistla)"],
+        "//conditions:default": [],
+    }),
+    data = [
+        "F6_ChkptLazy.cfg",
+        "F6_ChkptLazy.tla",
+    ] + select({
+        "//tla:engine_uses_rust": ["//crates/cli:eistla"],
+        "//conditions:default": [],
+    }),
+    deps = ["@rules_shell//shell/runfiles"],
+)

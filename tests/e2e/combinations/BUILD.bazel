@@ -1,0 +1,296 @@
+load("//tests/e2e:defs.bzl", "e2e_cli_test", "e2e_cluster_test", "e2e_tlc_test")
+load("//tla:defs.bzl", "tla_spec_binary")
+
+e2e_tlc_test(
+    name = "pair01_framing_theorem_proof",
+    size = "small",
+    config = "Pair01_FramingProof.cfg",
+    min_distinct_states = 4,
+    spec = "Pair01_FramingProof.tla",
+    with_aot = True,
+)
+
+e2e_tlc_test(
+    name = "pair02_funcdef_let_instance",
+    size = "small",
+    config = "Pair02_FuncLetInst.cfg",
+    min_distinct_states = 4,
+    modules = ["Pair02_Sub.tla"],
+    spec = "Pair02_FuncLetInst.tla",
+    with_aot = True,
+)
+
+e2e_tlc_test(
+    name = "pair03_ops_literals_action_lazy",
+    size = "small",
+    config = "Pair03_OpsActionLazy.cfg",
+    min_distinct_states = 3,
+    spec = "Pair03_OpsActionLazy.tla",
+    with_aot = True,
+)
+
+e2e_cli_test(
+    name = "pair03b_action_comp_plusarrow",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "Pair03b_ActionComp.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["Model checking completed\\. No error has been found\\."],
+    spec = "Pair03b_ActionComp.tla",
+    tlc_compatible = False,
+)
+
+e2e_tlc_test(
+    name = "pair04_extends_cfg_overrides",
+    size = "small",
+    config = "Pair04_ExtendsCfg.cfg",
+    min_distinct_states = 4,
+    modules = ["Pair04_Base.tla"],
+    spec = "Pair04_ExtendsCfg.tla",
+    with_aot = True,
+)
+
+e2e_cli_test(
+    name = "pair05_cfg_neg_type_const",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "Pair05_CfgNegType.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["Model checking completed\\. No error has been found\\."],
+    spec = "Pair05_CfgNegType.tla",
+    tlc_compatible = False,
+)
+
+e2e_tlc_test(
+    name = "pair06_tlc_ops_bags",
+    size = "small",
+    config = "Pair06_TlcOpsBags.cfg",
+    min_distinct_states = 4,
+    spec = "Pair06_TlcOpsBags.tla",
+    with_aot = True,
+)
+
+e2e_cli_test(
+    name = "pair07_randomization_simulate_cli",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-simulate",
+        "file=p07sim,num=4",
+        "-seed",
+        "9",
+        "-depth",
+        "5",
+        "-deadlock",
+    ],
+    config = "Pair07_RandSim.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["p07sim_0_0"],
+    expect_output = ["Progress:"],
+    spec = "Pair07_RandSim.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "pair08_community_alias",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "Pair08_CommAlias.cfg",
+    expect_exit_codes = [12],
+    expect_output = [
+        "rev",
+        "maxVal",
+    ],
+    spec = "Pair08_CommAlias.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "pair09_reals_type_constraint",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "Pair09_RealsType.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["Model checking completed\\. No error has been found\\."],
+    spec = "Pair09_RealsType.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "pair10_temporal_cli_flags",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-lncheck",
+        "default",
+        "-coverage",
+        "1",
+        "-dump",
+        "p10.dump",
+    ],
+    config = "Pair10_TempFlags.cfg",
+    expect_exit_codes = [13],
+    expect_files = ["p10.dump"],
+    expect_output = [
+        "Temporal properties were violated",
+        "coverage statistics",
+    ],
+    spec = "Pair10_TempFlags.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "pair10b_temporal_pass_dump_cli_flags",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-lncheck",
+        "default",
+        "-coverage",
+        "1",
+        "-dump",
+        "p10pass.dump",
+    ],
+    config = "Pair10_TempPass.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["p10pass.dump"],
+    expect_output = [
+        "Model checking completed\\. No error has been found\\.",
+        "coverage statistics",
+    ],
+    spec = "Pair10_TempFlags.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "pair11_difftrace_tool_exit12",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-difftrace",
+        "-tool",
+    ],
+    config = "Pair11_DiffTraceTool.cfg",
+    expect_exit_codes = [12],
+    expect_output = [
+        "@!@!@STARTMSG",
+        "Invariant SafeInv is violated",
+    ],
+    spec = "Pair11_DiffTraceTool.tla",
+    tlc_compatible = True,
+)
+
+e2e_tlc_test(
+    name = "pair12_aot_funcdef_instance",
+    size = "small",
+    config = "Pair12_AotFuncDef.cfg",
+    min_distinct_states = 7,
+    modules = ["Pair12_Helper.tla"],
+    spec = "Pair12_AotFuncDef.tla",
+    with_aot = True,
+)
+
+tla_spec_binary(
+    name = "pair13_aot_bin",
+    testonly = True,
+    spec = "Pair13_AotCommTerm.tla",
+)
+
+e2e_cli_test(
+    name = "pair13_aot_community_terminal",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    compiled = ":pair13_aot_bin",
+    config = "Pair13_AotCommTerm.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["Model checking completed\\. No error has been found\\."],
+    spec = "Pair13_AotCommTerm.tla",
+    tlc_compatible = False,
+)
+
+e2e_tlc_test(
+    name = "pair14_aot_65vars_temporal",
+    size = "small",
+    config = "Pair14_Aot65Temp.cfg",
+    min_distinct_states = 2,
+    spec = "Pair14_Aot65Temp.tla",
+    with_aot = True,
+)
+
+e2e_cluster_test(
+    name = "pair15_cluster_tlc_ops_symmetry",
+    size = "medium",
+    config = "Pair15_ClusterSym.cfg",
+    expect_output = ["Model checking completed\\. No error has been found\\."],
+    min_distinct_states = 4,
+    nodes = 3,
+    spec = "Pair15_ClusterSym.tla",
+    tlc_compatible = True,
+)
+
+e2e_cluster_test(
+    name = "pair16_cluster_instance_ops",
+    size = "medium",
+    config = "Pair16_ClusterOps.cfg",
+    expect_output = ["Model checking completed\\. No error has been found\\."],
+    min_distinct_states = 3,
+    modules = ["Pair16_Sub.tla"],
+    nodes = 3,
+    spec = "Pair16_ClusterOps.tla",
+    tlc_compatible = True,
+)
+
+e2e_cluster_test(
+    name = "pair17_cluster_view_liveness",
+    size = "medium",
+    config = "Pair17_ClusterViewLive.cfg",
+    expect_output = ["Model checking completed\\. No error has been found\\."],
+    min_distinct_states = 3,
+    nodes = 3,
+    spec = "Pair17_ClusterViewLive.tla",
+    tlc_compatible = True,
+)
+
+tla_spec_binary(
+    name = "pair18_aot_bin",
+    testonly = True,
+    spec = "Pair18_ClusterAotAlias.tla",
+)
+
+e2e_cluster_test(
+    name = "pair18_cluster_aot_alias_difftrace",
+    size = "medium",
+    cli_args = ["-difftrace"],
+    compiled = ":pair18_aot_bin",
+    config = "Pair18_ClusterAotAlias.cfg",
+    expect_exit_code = 12,
+    expect_output = [
+        "Invariant Inv is violated",
+        "summary",
+    ],
+    nodes = 3,
+    spec = "Pair18_ClusterAotAlias.tla",
+    tlc_compatible = False,
+)

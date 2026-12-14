@@ -1,0 +1,595 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tests/e2e:defs.bzl", "e2e_cli_test", "e2e_cluster_test", "e2e_tlc_test")
+load("//tla:defs.bzl", "tla_spec_binary")
+
+# ---------------------------------------------------------------------------
+# W01: Distributed KV Lease & Quorum Store
+# ---------------------------------------------------------------------------
+
+e2e_tlc_test(
+    name = "w01_quorum_lease",
+    size = "small",
+    config = "W01_QuorumLease.cfg",
+    min_distinct_states = 5,
+    modules = ["W01_LeaseCore.tla"],
+    spec = "W01_QuorumLease.tla",
+    with_aot = True,
+)
+
+e2e_cluster_test(
+    name = "w01_quorum_lease_cluster",
+    size = "medium",
+    config = "W01_QuorumLease.cfg",
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 5,
+    modules = ["W01_LeaseCore.tla"],
+    nodes = 3,
+    spec = "W01_QuorumLease.tla",
+    tlc_compatible = True,
+)
+
+# ---------------------------------------------------------------------------
+# W02: Bounded Task Scheduler with Priority Bags
+# ---------------------------------------------------------------------------
+
+e2e_tlc_test(
+    name = "w02_priority_bag_sched",
+    size = "small",
+    config = "W02_PriorityBagSched.cfg",
+    min_distinct_states = 4,
+    spec = "W02_PriorityBagSched.tla",
+    with_aot = True,
+)
+
+e2e_cluster_test(
+    name = "w02_priority_bag_sched_cluster",
+    size = "medium",
+    config = "W02_PriorityBagSched.cfg",
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 4,
+    nodes = 3,
+    spec = "W02_PriorityBagSched.tla",
+    tlc_compatible = True,
+)
+
+e2e_tlc_test(
+    name = "w02_priority_bag_sched_bad",
+    size = "small",
+    config = "W02_PriorityBagSchedBad.cfg",
+    expect = "invariant",
+    expect_violation_of = "StrictCapBroken",
+    spec = "W02_PriorityBagSched.tla",
+    with_aot = True,
+)
+
+e2e_cluster_test(
+    name = "w02_priority_bag_sched_bad_cluster",
+    size = "medium",
+    config = "W02_PriorityBagSchedBad.cfg",
+    expect_exit_code = 12,
+    expect_output = ["StrictCapBroken is violated"],
+    nodes = 3,
+    spec = "W02_PriorityBagSched.tla",
+    tlc_compatible = True,
+)
+
+# ---------------------------------------------------------------------------
+# W03: Leader Election with Ring Symmetry & TLCGet/TLCSet
+# ---------------------------------------------------------------------------
+
+e2e_tlc_test(
+    name = "w03_ring_leader_tlc_state",
+    size = "small",
+    config = "W03_RingLeaderTlcState.cfg",
+    min_distinct_states = 5,
+    spec = "W03_RingLeaderTlcState.tla",
+    with_aot = True,
+)
+
+e2e_cluster_test(
+    name = "w03_ring_leader_tlc_state_cluster",
+    size = "medium",
+    config = "W03_RingLeaderTlcState.cfg",
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 5,
+    nodes = 3,
+    spec = "W03_RingLeaderTlcState.tla",
+    tlc_compatible = True,
+)
+
+# ---------------------------------------------------------------------------
+# W04: Multi-Module State Machine with THEOREM/PROOF & LET INSTANCE
+# ---------------------------------------------------------------------------
+
+e2e_tlc_test(
+    name = "w04_proof_instance_ops",
+    size = "small",
+    config = "W04_ProofInstanceOps.cfg",
+    min_distinct_states = 4,
+    modules = ["W04_RingCounter.tla"],
+    spec = "W04_ProofInstanceOps.tla",
+    with_aot = True,
+)
+
+e2e_cluster_test(
+    name = "w04_proof_instance_ops_cluster",
+    size = "medium",
+    config = "W04_ProofInstanceOps.cfg",
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 4,
+    modules = ["W04_RingCounter.tla"],
+    nodes = 3,
+    spec = "W04_ProofInstanceOps.tla",
+    tlc_compatible = True,
+)
+
+# ---------------------------------------------------------------------------
+# W05: Faulty Mutual Exclusion Counterexample + ALIAS + -difftrace
+# ---------------------------------------------------------------------------
+
+tla_spec_binary(
+    name = "w05_aot_bin",
+    testonly = True,
+    spec = "W05_FaultyMutexAlias.tla",
+)
+
+e2e_cli_test(
+    name = "w05_base_hir",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-difftrace",
+    ],
+    config = "W05_FaultyMutexAlias_base.cfg",
+    expect_exit_codes = [12],
+    expect_output = ["MutualExclusion is violated"],
+    spec = "W05_FaultyMutexAlias.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "w05_base_aot",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-difftrace",
+    ],
+    compiled = ":w05_aot_bin",
+    config = "W05_FaultyMutexAlias_base.cfg",
+    expect_exit_codes = [12],
+    expect_output = ["MutualExclusion is violated"],
+    spec = "W05_FaultyMutexAlias.tla",
+    tlc_compatible = True,
+)
+
+e2e_cluster_test(
+    name = "w05_base_cluster",
+    size = "medium",
+    cli_args = ["-difftrace"],
+    config = "W05_FaultyMutexAlias_base.cfg",
+    expect_exit_code = 12,
+    expect_output = ["MutualExclusion is violated"],
+    nodes = 3,
+    spec = "W05_FaultyMutexAlias.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "w05_alias_hir",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-difftrace",
+    ],
+    config = "W05_FaultyMutexAlias_alias.cfg",
+    expect_exit_codes = [12],
+    expect_output = [
+        "MutualExclusion is violated",
+        "bothCrit",
+    ],
+    spec = "W05_FaultyMutexAlias.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "w05_alias_aot",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-difftrace",
+    ],
+    compiled = ":w05_aot_bin",
+    config = "W05_FaultyMutexAlias_alias.cfg",
+    expect_exit_codes = [12],
+    expect_output = [
+        "MutualExclusion is violated",
+        "bothCrit",
+    ],
+    spec = "W05_FaultyMutexAlias.tla",
+    tlc_compatible = False,
+)
+
+e2e_cluster_test(
+    name = "w05_alias_cluster",
+    size = "medium",
+    cli_args = ["-difftrace"],
+    config = "W05_FaultyMutexAlias_alias.cfg",
+    expect_exit_code = 12,
+    expect_output = [
+        "MutualExclusion is violated",
+        "bothCrit",
+    ],
+    nodes = 3,
+    spec = "W05_FaultyMutexAlias.tla",
+    tlc_compatible = False,
+)
+
+# ---------------------------------------------------------------------------
+# W06: Cache Coherence Protocol with Randomization & Simulation
+# ---------------------------------------------------------------------------
+
+tla_spec_binary(
+    name = "w06_aot_bin",
+    testonly = True,
+    spec = "W06_CacheCoherenceSim.tla",
+)
+
+e2e_cli_test(
+    name = "w06_hir_sim",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-simulate",
+        "file=w06sim,num=4",
+        "-depth",
+        "5",
+        "-seed",
+        "11",
+    ],
+    config = "W06_CacheCoherenceSim.cfg",
+    expect_exit_codes = [0],
+    expect_files = [
+        "w06sim_0_0",
+        "w06sim_0_1",
+        "w06sim_0_2",
+        "w06sim_0_3",
+    ],
+    expect_output = ["Progress:"],
+    spec = "W06_CacheCoherenceSim.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "w06_aot_sim",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-simulate",
+        "file=w06sim,num=4",
+        "-depth",
+        "5",
+        "-seed",
+        "11",
+    ],
+    compiled = ":w06_aot_bin",
+    config = "W06_CacheCoherenceSim.cfg",
+    expect_exit_codes = [0],
+    expect_files = [
+        "w06sim_0_0",
+        "w06sim_0_1",
+        "w06sim_0_2",
+        "w06sim_0_3",
+    ],
+    expect_output = ["Progress:"],
+    spec = "W06_CacheCoherenceSim.tla",
+    tlc_compatible = True,
+)
+
+e2e_cluster_test(
+    name = "w06_cluster_bfs",
+    size = "medium",
+    config = "W06_CacheCoherenceSim.cfg",
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 5,
+    nodes = 3,
+    spec = "W06_CacheCoherenceSim.tla",
+    tlc_compatible = True,
+)
+
+sh_test(
+    name = "w06_cluster_sim",
+    size = "medium",
+    srcs = ["w06_cluster_sim_runner.sh"],
+    args = select({
+        "//tla:engine_tlc": [
+            "--engine=tlc",
+            "--skip-reason=not-supported-in-tlc-v1.7.4",
+        ],
+        "//conditions:default": [
+            "--engine=rust",
+            "--spec=$(rlocationpath W06_CacheCoherenceSim.tla)",
+            "--config=$(rlocationpath W06_CacheCoherenceSim.cfg)",
+            "--rust-bin=$(rlocationpath //crates/cli:eistla)",
+        ],
+    }),
+    data = select({
+        "//tla:engine_tlc": [],
+        "//conditions:default": [
+            "W06_CacheCoherenceSim.cfg",
+            "W06_CacheCoherenceSim.tla",
+            "//crates/cli:eistla",
+        ],
+    }),
+    tags = ["cpu:2"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+# ---------------------------------------------------------------------------
+# W07: Workflow Pipeline with CommunityModules + TERMINAL/TYPE_CONSTRAINT
+# ---------------------------------------------------------------------------
+
+tla_spec_binary(
+    name = "w07_aot_bin",
+    testonly = True,
+    spec = "W07_WorkflowExtPipeline.tla",
+)
+
+e2e_cli_test(
+    name = "w07_hir",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "W07_WorkflowExtPipeline.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "W07_WorkflowExtPipeline.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "w07_aot",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    compiled = ":w07_aot_bin",
+    config = "W07_WorkflowExtPipeline.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "W07_WorkflowExtPipeline.tla",
+    tlc_compatible = False,
+)
+
+e2e_cluster_test(
+    name = "w07_cluster",
+    size = "medium",
+    check_deadlock = True,
+    config = "W07_WorkflowExtPipeline.cfg",
+    expect_exit_code = 0,
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 4,
+    nodes = 3,
+    spec = "W07_WorkflowExtPipeline.tla",
+    tlc_compatible = False,
+)
+
+# ---------------------------------------------------------------------------
+# W08: Transactional Lock Manager with CONSTRAINT, ACTION_CONSTRAINT, POSTCONDITION
+# ---------------------------------------------------------------------------
+
+e2e_tlc_test(
+    name = "w08_base",
+    size = "small",
+    config = "W08_LockMgrConstraints_base.cfg",
+    min_distinct_states = 4,
+    spec = "W08_LockMgrConstraints.tla",
+    with_aot = True,
+)
+
+e2e_cluster_test(
+    name = "w08_base_cluster",
+    size = "medium",
+    config = "W08_LockMgrConstraints_base.cfg",
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 4,
+    nodes = 3,
+    spec = "W08_LockMgrConstraints.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "w08_post_hir",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "W08_LockMgrConstraints_post.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "W08_LockMgrConstraints.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "w08_post_aot",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    compiled = ":w08_base_aot_bin",
+    config = "W08_LockMgrConstraints_post.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "W08_LockMgrConstraints.tla",
+    tlc_compatible = False,
+)
+
+e2e_cluster_test(
+    name = "w08_post_cluster",
+    size = "medium",
+    config = "W08_LockMgrConstraints_post.cfg",
+    expect_exit_code = 0,
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 4,
+    nodes = 3,
+    spec = "W08_LockMgrConstraints.tla",
+    tlc_compatible = False,
+)
+
+# ---------------------------------------------------------------------------
+# W09: Liveness & Fairness Protocol under -lncheck default, -coverage 1, -dump
+# ---------------------------------------------------------------------------
+
+tla_spec_binary(
+    name = "w09_aot_bin",
+    testonly = True,
+    spec = "W09_FairnessLassoReport.tla",
+)
+
+e2e_cli_test(
+    name = "w09_hir",
+    size = "small",
+    check_distinct_states_match = False,
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-lncheck",
+        "default",
+        "-coverage",
+        "1",
+        "-dump",
+        "w09.dump",
+    ],
+    config = "W09_FairnessLassoReport.cfg",
+    expect_exit_codes = [13],
+    expect_files = ["w09.dump"],
+    expect_output = [
+        "Temporal properties were violated",
+        "The coverage statistics",
+    ],
+    spec = "W09_FairnessLassoReport.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "w09_aot",
+    size = "small",
+    check_distinct_states_match = False,
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-lncheck",
+        "default",
+        "-coverage",
+        "1",
+        "-dump",
+        "w09.dump",
+    ],
+    compiled = ":w09_aot_bin",
+    config = "W09_FairnessLassoReport.cfg",
+    expect_exit_codes = [13],
+    expect_files = ["w09.dump"],
+    expect_output = [
+        "Temporal properties were violated",
+        "The coverage statistics",
+    ],
+    spec = "W09_FairnessLassoReport.tla",
+    tlc_compatible = True,
+)
+
+e2e_cluster_test(
+    name = "w09_cluster",
+    size = "medium",
+    cli_args = [
+        "-lncheck",
+        "default",
+    ],
+    config = "W09_FairnessLassoReport.cfg",
+    expect_exit_code = 13,
+    expect_output = ["Temporal properties were violated"],
+    nodes = 3,
+    spec = "W09_FairnessLassoReport.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "w09_whileplus_hir",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-lncheck",
+        "default",
+        "-coverage",
+        "1",
+        "-dump",
+        "w09_ok.dump",
+    ],
+    config = "W09_FairnessLassoReport_whileplus.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["w09_ok.dump"],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "W09_FairnessLassoReport.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "w09_whileplus_aot",
+    size = "small",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+        "-lncheck",
+        "default",
+        "-coverage",
+        "1",
+        "-dump",
+        "w09_ok.dump",
+    ],
+    compiled = ":w09_aot_bin",
+    config = "W09_FairnessLassoReport_whileplus.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["w09_ok.dump"],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "W09_FairnessLassoReport.tla",
+    tlc_compatible = False,
+)
+
+e2e_cluster_test(
+    name = "w09_whileplus_cluster",
+    size = "medium",
+    cli_args = [
+        "-lncheck",
+        "default",
+    ],
+    config = "W09_FairnessLassoReport_whileplus.cfg",
+    expect_exit_code = 0,
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 4,
+    nodes = 3,
+    spec = "W09_FairnessLassoReport.tla",
+    tlc_compatible = False,
+)

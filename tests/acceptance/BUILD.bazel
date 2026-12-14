@@ -1,0 +1,47 @@
+load(":defs.bzl", "acceptance_cli_test", "acceptance_tlc_test")
+
+exports_files(
+    [
+        "acceptance_cli_runner.sh",
+        "acceptance_cluster_runner.sh",
+        "defs.bzl",
+    ],
+    visibility = ["//tests/acceptance:__subpackages__"],
+)
+
+# Smoke tests verifying the acceptance harness against external http_archive repos.
+acceptance_tlc_test(
+    name = "smoke_examples_tcommit",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/transaction_commit/TCommit.cfg",
+    min_distinct_states = 34,
+    spec = "@tlaplus_examples//:specifications/transaction_commit/TCommit.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "smoke_examples_diehard",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/DieHard/DieHard.cfg",
+    expect = "invariant",
+    spec = "@tlaplus_examples//:specifications/DieHard/DieHard.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_cli_test(
+    name = "smoke_tlaplus_continue",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-continue",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Continue.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Continue.tla",
+    tlc_compatible = True,
+)

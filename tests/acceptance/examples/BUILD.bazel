@@ -1,0 +1,1463 @@
+load("//tests/acceptance:defs.bzl", "acceptance_cli_test", "acceptance_tlc_test")
+
+# ---------------------------------------------------------------------------
+# tlaplus/Examples (MIT / BSD-2-Clause / Apache-2.0) — @tlaplus_examples
+# Pure TLC v1.7.4 fast (<=30s) models: 104
+# CommunityModules / ALIAS fast (<=30s) models (tlc_compatible=False): 16
+# ---------------------------------------------------------------------------
+
+acceptance_tlc_test(
+    name = "cartalkpuzzle_cartalkpuzzle_model_1_mc",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg",
+    modules = [
+        "@tlaplus_examples//:specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/CarTalkPuzzle.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "cartalkpuzzle_cartalkpuzzle_model_2_mc",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg",
+    modules = [
+        "@tlaplus_examples//:specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/CarTalkPuzzle.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "chameneos_chameneos",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/Chameneos/Chameneos.cfg",
+    min_distinct_states = 34534,
+    spec = "@tlaplus_examples//:specifications/Chameneos/Chameneos.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "checkpointcoordination_mccheckpointcoordinationfailure",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/CheckpointCoordination/MCCheckpointCoordinationFailure.cfg",
+    expect = "invariant",
+    modules = [
+        "@tlaplus_examples//:specifications/CheckpointCoordination/CheckpointCoordination.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/CheckpointCoordination/MCCheckpointCoordination.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "cigarettesmokers_cigarettesmokers",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/CigaretteSmokers/CigaretteSmokers.cfg",
+    min_distinct_states = 6,
+    spec = "@tlaplus_examples//:specifications/CigaretteSmokers/CigaretteSmokers.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "coffeecan_coffeecan1000beans",
+    size = "medium",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/CoffeeCan/CoffeeCan1000Beans.cfg",
+    min_distinct_states = 501500,
+    spec = "@tlaplus_examples//:specifications/CoffeeCan/CoffeeCan.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "coffeecan_coffeecan100beans",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/CoffeeCan/CoffeeCan100Beans.cfg",
+    min_distinct_states = 5150,
+    spec = "@tlaplus_examples//:specifications/CoffeeCan/CoffeeCan.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "diehard_diehard",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/DieHard/DieHard.cfg",
+    expect = "invariant",
+    spec = "@tlaplus_examples//:specifications/DieHard/DieHard.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "diehard_mcdieharder",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/DieHard/MCDieHarder.cfg",
+    expect = "invariant",
+    modules = [
+        "@tlaplus_examples//:specifications/DieHard/DieHarder.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/DieHard/MCDieHarder.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "diningphilosophers_diningphilosophers",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/DiningPhilosophers/DiningPhilosophers.cfg",
+    min_distinct_states = 58,
+    spec = "@tlaplus_examples//:specifications/DiningPhilosophers/DiningPhilosophers.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "diningphilosophers_diningphilosopherspcal",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/DiningPhilosophers/DiningPhilosophersPCal.cfg",
+    min_distinct_states = 67,
+    spec = "@tlaplus_examples//:specifications/DiningPhilosophers/DiningPhilosophersPCal.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "disruptor_mcdisruptor_mpmc",
+    size = "medium",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/Disruptor/MCDisruptor_MPMC.cfg",
+    min_distinct_states = 112929,
+    modules = [
+        "@tlaplus_examples//:specifications/Disruptor/Disruptor_MPMC.tla",
+        "@tlaplus_examples//:specifications/Disruptor/RingBuffer.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/Disruptor/MCDisruptor_MPMC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "disruptor_mcdisruptor_mpmc_liveliness",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/Disruptor/MCDisruptor_MPMC_liveliness.cfg",
+    min_distinct_states = 14365,
+    modules = [
+        "@tlaplus_examples//:specifications/Disruptor/Disruptor_MPMC.tla",
+        "@tlaplus_examples//:specifications/Disruptor/RingBuffer.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/Disruptor/MCDisruptor_MPMC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "disruptor_mcdisruptor_spmc",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/Disruptor/MCDisruptor_SPMC.cfg",
+    min_distinct_states = 8496,
+    modules = [
+        "@tlaplus_examples//:specifications/Disruptor/Disruptor_SPMC.tla",
+        "@tlaplus_examples//:specifications/Disruptor/RingBuffer.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/Disruptor/MCDisruptor_SPMC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "flashprotocol_mcflashwithmutex",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/FlashProtocol/MCFlashWithMutex.cfg",
+    min_distinct_states = 2024,
+    modules = [
+        "@tlaplus_examples//:specifications/FlashProtocol/FlashWithMutex.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/FlashProtocol/MCFlashWithMutex.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "flashprotocol_mcflashwithmutexlive",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/FlashProtocol/MCFlashWithMutexLive.cfg",
+    min_distinct_states = 8096,
+    modules = [
+        "@tlaplus_examples//:specifications/FlashProtocol/FlashWithMutex.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/FlashProtocol/MCFlashWithMutexLive.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "gameoflife_gameoflife",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/GameOfLife/GameOfLife.cfg",
+    min_distinct_states = 65536,
+    spec = "@tlaplus_examples//:specifications/GameOfLife/GameOfLife.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "germanprotocol_mcgermancmpwithmutex",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/GermanProtocol/MCGermanCMPWithMutex.cfg",
+    min_distinct_states = 1107,
+    modules = [
+        "@tlaplus_examples//:specifications/GermanProtocol/GermanCMPWithMutex.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/GermanProtocol/MCGermanCMPWithMutex.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "germanprotocol_mcgermancontrol",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/GermanProtocol/MCGermanControl.cfg",
+    min_distinct_states = 735,
+    modules = [
+        "@tlaplus_examples//:specifications/GermanProtocol/GermanCMPWithMutex.tla",
+        "@tlaplus_examples//:specifications/GermanProtocol/GermanControl.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/GermanProtocol/MCGermanControl.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "germanprotocol_mcgermandata",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/GermanProtocol/MCGermanData.cfg",
+    min_distinct_states = 852,
+    modules = [
+        "@tlaplus_examples//:specifications/GermanProtocol/GermanControl.tla",
+        "@tlaplus_examples//:specifications/GermanProtocol/GermanData.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/GermanProtocol/MCGermanData.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "leastcircularsubstring_mcleastcircularsubstringsmall",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/LeastCircularSubstring/MCLeastCircularSubstringSmall.cfg",
+    min_distinct_states = 8554,
+    modules = [
+        "@tlaplus_examples//:specifications/LeastCircularSubstring/LeastCircularSubstring.tla",
+        "@tlaplus_examples//:specifications/LeastCircularSubstring/ZSequences.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/LeastCircularSubstring/MCLeastCircularSubstring.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "majority_mcmajority",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/Majority/MCMajority.cfg",
+    min_distinct_states = 2733,
+    modules = [
+        "@tlaplus_examples//:specifications/Majority/Majority.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/Majority/MCMajority.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "misrareachability_mcparreach",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/MisraReachability/MCParReach.cfg",
+    min_distinct_states = 393,
+    modules = [
+        "@tlaplus_examples//:specifications/MisraReachability/ParReach.tla",
+        "@tlaplus_examples//:specifications/MisraReachability/Reachability.tla",
+        "@tlaplus_examples//:specifications/MisraReachability/Reachable.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/MisraReachability/MCParReach.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "missionariesandcannibals_missionariesandcannibals",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/MissionariesAndCannibals/MissionariesAndCannibals.cfg",
+    expect = "invariant",
+    spec = "@tlaplus_examples//:specifications/MissionariesAndCannibals/MissionariesAndCannibals.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "moving_cat_puzzle_catevenboxes",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/Moving_Cat_Puzzle/CatEvenBoxes.cfg",
+    min_distinct_states = 48,
+    spec = "@tlaplus_examples//:specifications/Moving_Cat_Puzzle/Cat.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "moving_cat_puzzle_catoddboxes",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/Moving_Cat_Puzzle/CatOddBoxes.cfg",
+    min_distinct_states = 30,
+    spec = "@tlaplus_examples//:specifications/Moving_Cat_Puzzle/Cat.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "multicarelevator_elevatorlivenessmedium",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/MultiCarElevator/ElevatorLivenessMedium.cfg",
+    min_distinct_states = 4122,
+    spec = "@tlaplus_examples//:specifications/MultiCarElevator/Elevator.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "multicarelevator_elevatorsafetysmall",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/MultiCarElevator/ElevatorSafetySmall.cfg",
+    min_distinct_states = 4122,
+    spec = "@tlaplus_examples//:specifications/MultiCarElevator/Elevator.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "multipaxos_smr_multipaxos_mc_small",
+    size = "medium",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/MultiPaxos-SMR/MultiPaxos_MC_small.cfg",
+    min_distinct_states = 343796,
+    modules = [
+        "@tlaplus_examples//:specifications/MultiPaxos-SMR/MultiPaxos.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/MultiPaxos-SMR/MultiPaxos_MC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "n_queens_queens_fourqueens_mc",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/N-Queens/Queens.toolbox/FourQueens/MC.cfg",
+    expect = "invariant",
+    modules = [
+        "@tlaplus_examples//:specifications/N-Queens/Queens.toolbox/FourQueens/Queens.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/N-Queens/Queens.toolbox/FourQueens/MC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "n_queens_queenspluscal_fourqueens_mc",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.cfg",
+    expect = "invariant",
+    modules = [
+        "@tlaplus_examples//:specifications/N-Queens/QueensPluscal.toolbox/FourQueens/QueensPluscal.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "nanoblockchain_mcnanomedium",
+    size = "medium",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/NanoBlockchain/MCNanoMedium.cfg",
+    min_distinct_states = 530587,
+    modules = [
+        "@tlaplus_examples//:specifications/NanoBlockchain/Nano.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/NanoBlockchain/MCNano.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "nanoblockchain_mcnanosmall",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/NanoBlockchain/MCNanoSmall.cfg",
+    min_distinct_states = 3003,
+    modules = [
+        "@tlaplus_examples//:specifications/NanoBlockchain/Nano.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/NanoBlockchain/MCNano.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "prisoners_prisoners",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/Prisoners/Prisoners.cfg",
+    min_distinct_states = 214,
+    spec = "@tlaplus_examples//:specifications/Prisoners/Prisoners.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "prisoners_single_switch_prisoner",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/Prisoners_Single_Switch/Prisoner.cfg",
+    min_distinct_states = 16,
+    spec = "@tlaplus_examples//:specifications/Prisoners_Single_Switch/Prisoner.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "prisoners_single_switch_prisonerlightunknown",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/Prisoners_Single_Switch/PrisonerLightUnknown.cfg",
+    min_distinct_states = 62,
+    spec = "@tlaplus_examples//:specifications/Prisoners_Single_Switch/Prisoner.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "prisoners_single_switch_prisonersolo",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/Prisoners_Single_Switch/PrisonerSolo.cfg",
+    min_distinct_states = 2,
+    spec = "@tlaplus_examples//:specifications/Prisoners_Single_Switch/Prisoner.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "prisoners_single_switch_prisonersololightunknown",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg",
+    min_distinct_states = 4,
+    spec = "@tlaplus_examples//:specifications/Prisoners_Single_Switch/Prisoner.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "readerswriters_mc",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/ReadersWriters/MC.cfg",
+    min_distinct_states = 21527,
+    modules = [
+        "@tlaplus_examples//:specifications/ReadersWriters/ReadersWriters.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/ReadersWriters/MC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simplifiedfastpaxos_fastpaxos",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SimplifiedFastPaxos/FastPaxos.cfg",
+    min_distinct_states = 25617,
+    modules = [
+        "@tlaplus_examples//:specifications/SimplifiedFastPaxos/Paxos.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SimplifiedFastPaxos/FastPaxos.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simplifiedfastpaxos_paxos",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SimplifiedFastPaxos/Paxos.cfg",
+    min_distinct_states = 1207,
+    spec = "@tlaplus_examples//:specifications/SimplifiedFastPaxos/Paxos.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "singlelanebridge_mc",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SingleLaneBridge/MC.cfg",
+    min_distinct_states = 3605,
+    modules = [
+        "@tlaplus_examples//:specifications/SingleLaneBridge/SingleLaneBridge.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SingleLaneBridge/MC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "slidingpuzzles_slidingpuzzles",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SlidingPuzzles/SlidingPuzzles.cfg",
+    expect = "invariant",
+    spec = "@tlaplus_examples//:specifications/SlidingPuzzles/SlidingPuzzles.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "slushprotocol_slushsmall",
+    size = "medium",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SlushProtocol/SlushSmall.cfg",
+    min_distinct_states = 274678,
+    spec = "@tlaplus_examples//:specifications/SlushProtocol/Slush.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "spanningtree_spantree",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/SpanningTree/SpanTree.cfg",
+    min_distinct_states = 1236,
+    spec = "@tlaplus_examples//:specifications/SpanningTree/SpanTree.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "spanningtree_spantreerandom",
+    check_deadlock = False,
+    compare_distinct_states = False,
+    config = "@tlaplus_examples//:specifications/SpanningTree/SpanTreeRandom.cfg",
+    spec = "@tlaplus_examples//:specifications/SpanningTree/SpanTreeRandom.tla",
+    with_aot = True,
+    workers = 1,
+)
+
+acceptance_tlc_test(
+    name = "spanningtree_spantreetest4nodes",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/SpanningTree/SpanTreeTest4Nodes.cfg",
+    min_distinct_states = 3984,
+    spec = "@tlaplus_examples//:specifications/SpanningTree/SpanTreeTest.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specificationrefinement_abstract",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/SpecificationRefinement/abstract.cfg",
+    min_distinct_states = 4,
+    spec = "@tlaplus_examples//:specifications/SpecificationRefinement/abstract.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specificationrefinement_bad",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/SpecificationRefinement/bad.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus_examples//:specifications/SpecificationRefinement/abstract.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecificationRefinement/bad.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specificationrefinement_good",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/SpecificationRefinement/good.cfg",
+    min_distinct_states = 9,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecificationRefinement/abstract.tla",
+        "@tlaplus_examples//:specifications/SpecificationRefinement/bad.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecificationRefinement/good.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_advancedexamples_mcinnersequential",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg",
+    min_distinct_states = 3528,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/AdvancedExamples/InnerSequential.tla",
+        "@tlaplus_examples//:specifications/SpecifyingSystems/AdvancedExamples/RegisterInterface.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_asynchronousinterface_asynchinterface",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg",
+    min_distinct_states = 12,
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_asynchronousinterface_channel",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/AsynchronousInterface/Channel.cfg",
+    min_distinct_states = 12,
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/AsynchronousInterface/Channel.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_asynchronousinterface_printvalues",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/AsynchronousInterface/PrintValues.cfg",
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/AsynchronousInterface/PrintValues.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_cachingmemory_mcinternalmemory",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.cfg",
+    min_distinct_states = 4408,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/CachingMemory/InternalMemory.tla",
+        "@tlaplus_examples//:specifications/SpecifyingSystems/CachingMemory/MemoryInterface.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_cachingmemory_mcwritethroughcache",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg",
+    min_distinct_states = 5196,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/CachingMemory/MemoryInterface.tla",
+        "@tlaplus_examples//:specifications/SpecifyingSystems/CachingMemory/WriteThroughCacheInstanced.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_fifo_mcinnerfifo",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/FIFO/MCInnerFIFO.cfg",
+    min_distinct_states = 3864,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/FIFO/InnerFIFOInstanced.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/FIFO/MCInnerFIFO.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_hourclock_hourclock",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/HourClock/HourClock.cfg",
+    min_distinct_states = 12,
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/HourClock/HourClock.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_hourclock_hourclock2",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/HourClock/HourClock2.cfg",
+    min_distinct_states = 12,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/HourClock/HourClock.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/HourClock/HourClock2.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_liveness_livehourclock",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/LiveHourClock.cfg",
+    min_distinct_states = 12,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/HourClock.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/LiveHourClock.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_liveness_mcliveinternalmemory",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg",
+    min_distinct_states = 4408,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/InternalMemory.tla",
+        "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/LiveInternalMemory.tla",
+        "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/MemoryInterface.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_liveness_mclivewritethroughcache",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg",
+    min_distinct_states = 5196,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/LiveWriteThroughCache.tla",
+        "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/MemoryInterface.tla",
+        "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/WriteThroughCacheInstanced.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_realtime_mcrealtimehourclock",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/RealTime/HourClock.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_simplemath_simplemath",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/SimpleMath/SimpleMath.cfg",
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/SimpleMath/SimpleMath.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_tlc_abcorrectness",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/TLC/ABCorrectness.cfg",
+    min_distinct_states = 20,
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/TLC/ABCorrectness.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "specifyingsystems_tlc_mcalternatingbit",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/SpecifyingSystems/TLC/MCAlternatingBit.cfg",
+    min_distinct_states = 240,
+    modules = [
+        "@tlaplus_examples//:specifications/SpecifyingSystems/TLC/ABCorrectness.tla",
+        "@tlaplus_examples//:specifications/SpecifyingSystems/TLC/AlternatingBit.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SpecifyingSystems/TLC/MCAlternatingBit.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "staleviewshrink_staleshrink",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/StaleViewShrink/StaleShrink.cfg",
+    min_distinct_states = 16848,
+    spec = "@tlaplus_examples//:specifications/StaleViewShrink/StaleShrink.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "staleviewshrink_staleshrinkv6wait2x",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/StaleViewShrink/StaleShrinkV6Wait2x.cfg",
+    min_distinct_states = 43348,
+    spec = "@tlaplus_examples//:specifications/StaleViewShrink/StaleShrink.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "staleviewshrink_staleshrinkv3cascade",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/StaleViewShrink/StaleShrinkV3Cascade.cfg",
+    expect = "invariant",
+    spec = "@tlaplus_examples//:specifications/StaleViewShrink/StaleShrink.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "staleviewshrink_staleshrinkv6tooshort",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/StaleViewShrink/StaleShrinkV6TooShort.cfg",
+    expect = "invariant",
+    spec = "@tlaplus_examples//:specifications/StaleViewShrink/StaleShrink.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "stones_stones",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/Stones/Stones.cfg",
+    spec = "@tlaplus_examples//:specifications/Stones/Stones.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "transitiveclosure_transitiveclosure",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/TransitiveClosure/TransitiveClosure.cfg",
+    spec = "@tlaplus_examples//:specifications/TransitiveClosure/TransitiveClosure.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "acp_acp_nb_tlc",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/acp/ACP_NB_TLC.cfg",
+    min_distinct_states = 4284,
+    modules = [
+        "@tlaplus_examples//:specifications/acp/ACP_NB.tla",
+        "@tlaplus_examples//:specifications/acp/ACP_SB.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/acp/ACP_NB_TLC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "acp_acp_nb_wrong_tlc",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/acp/ACP_NB_WRONG_TLC.cfg",
+    expect = "invariant",
+    modules = [
+        "@tlaplus_examples//:specifications/acp/ACP_SB.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/acp/ACP_NB_WRONG_TLC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "acp_acp_sb_tlc",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/acp/ACP_SB_TLC.cfg",
+    min_distinct_states = 54944,
+    modules = [
+        "@tlaplus_examples//:specifications/acp/ACP_SB.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/acp/ACP_SB_TLC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "allocator_allocatorimplementation",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/allocator/AllocatorImplementation.cfg",
+    min_distinct_states = 17701,
+    modules = [
+        "@tlaplus_examples//:specifications/allocator/SchedulingAllocator.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/allocator/AllocatorImplementation.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "allocator_allocatorrefinement",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/allocator/AllocatorRefinement.cfg",
+    min_distinct_states = 1690,
+    modules = [
+        "@tlaplus_examples//:specifications/allocator/SchedulingAllocator.tla",
+        "@tlaplus_examples//:specifications/allocator/SimpleAllocator.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/allocator/AllocatorRefinement.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "allocator_schedulingallocator",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/allocator/SchedulingAllocator.cfg",
+    min_distinct_states = 1690,
+    spec = "@tlaplus_examples//:specifications/allocator/SchedulingAllocator.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "allocator_simpleallocator",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/allocator/SimpleAllocator.cfg",
+    min_distinct_states = 400,
+    spec = "@tlaplus_examples//:specifications/allocator/SimpleAllocator.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "barriers_barrier",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/barriers/Barrier.cfg",
+    min_distinct_states = 64,
+    spec = "@tlaplus_examples//:specifications/barriers/Barrier.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "btree_mcbtree",
+    size = "medium",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/btree/MCbtree.cfg",
+    min_distinct_states = 374727,
+    modules = [
+        "@tlaplus_examples//:specifications/btree/btree.tla",
+        "@tlaplus_examples//:specifications/btree/kvstore.tla",
+        "@community_modules//:modules/Relation.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/btree/MCbtree.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "btree_kvstore",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/btree/kvstore.cfg",
+    min_distinct_states = 2641,
+    spec = "@tlaplus_examples//:specifications/btree/kvstore.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "byihive_vouchercancel",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/byihive/VoucherCancel.cfg",
+    min_distinct_states = 4199,
+    modules = [
+        "@tlaplus_examples//:specifications/byihive/VoucherLifeCycle.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/byihive/VoucherCancel.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "byihive_voucherissue",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/byihive/VoucherIssue.cfg",
+    min_distinct_states = 4199,
+    modules = [
+        "@tlaplus_examples//:specifications/byihive/VoucherLifeCycle.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/byihive/VoucherIssue.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "byihive_voucherlifecycle",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/byihive/VoucherLifeCycle.cfg",
+    min_distinct_states = 64,
+    spec = "@tlaplus_examples//:specifications/byihive/VoucherLifeCycle.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "byihive_voucherredeem",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/byihive/VoucherRedeem.cfg",
+    min_distinct_states = 4199,
+    modules = [
+        "@tlaplus_examples//:specifications/byihive/VoucherLifeCycle.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/byihive/VoucherRedeem.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "byihive_vouchertransfer",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/byihive/VoucherTransfer.cfg",
+    min_distinct_states = 4197,
+    modules = [
+        "@tlaplus_examples//:specifications/byihive/VoucherLifeCycle.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/byihive/VoucherTransfer.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "chang_roberts_mcchangroberts",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/chang_roberts/MCChangRoberts.cfg",
+    min_distinct_states = 137,
+    modules = [
+        "@tlaplus_examples//:specifications/chang_roberts/ChangRoberts.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/chang_roberts/MCChangRoberts.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "dag_consensus_blockdagtest",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/dag-consensus/BlockDagTest.cfg",
+    modules = [
+        "@tlaplus_examples//:specifications/dag-consensus/BlockDag.tla",
+        "@tlaplus_examples//:specifications/dag-consensus/Digraph.tla",
+        "@tlaplus_examples//:specifications/dag-consensus/Utils.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/dag-consensus/BlockDagTest.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "dag_consensus_tlcsailfish1",
+    size = "medium",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/dag-consensus/TLCSailfish1.cfg",
+    min_distinct_states = 109604,
+    modules = [
+        "@tlaplus_examples//:specifications/dag-consensus/BlockDag.tla",
+        "@tlaplus_examples//:specifications/dag-consensus/Digraph.tla",
+        "@tlaplus_examples//:specifications/dag-consensus/Sailfish.tla",
+        "@tlaplus_examples//:specifications/dag-consensus/Utils.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/dag-consensus/TLCSailfish1.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "echo_mcecho",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/echo/MCEcho.cfg",
+    min_distinct_states = 75,
+    modules = [
+        "@tlaplus_examples//:specifications/echo/Echo.tla",
+        "@tlaplus_examples//:specifications/echo/Relation.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/echo/MCEcho.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "ewd840_syncterminationdetection",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/ewd840/SyncTerminationDetection.cfg",
+    min_distinct_states = 129,
+    spec = "@tlaplus_examples//:specifications/ewd840/SyncTerminationDetection.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "ewd998_asyncterminationdetection",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/ewd998/AsyncTerminationDetection.cfg",
+    min_distinct_states = 4097,
+    spec = "@tlaplus_examples//:specifications/ewd998/AsyncTerminationDetection.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "glowingraccoon_clean",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/glowingRaccoon/clean.cfg",
+    min_distinct_states = 63,
+    spec = "@tlaplus_examples//:specifications/glowingRaccoon/clean.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "glowingraccoon_product",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/glowingRaccoon/product.cfg",
+    min_distinct_states = 305,
+    modules = [
+        "@tlaplus_examples//:specifications/glowingRaccoon/clean.tla",
+        "@tlaplus_examples//:specifications/glowingRaccoon/stages.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/glowingRaccoon/product.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "glowingraccoon_stages",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/glowingRaccoon/stages.cfg",
+    min_distinct_states = 83,
+    modules = [
+        "@tlaplus_examples//:specifications/glowingRaccoon/clean.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/glowingRaccoon/stages.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "lamport_mutex_mclamportmutex",
+    size = "medium",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/lamport_mutex/MCLamportMutex.cfg",
+    min_distinct_states = 724274,
+    modules = [
+        "@tlaplus_examples//:specifications/lamport_mutex/LamportMutex.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/lamport_mutex/MCLamportMutex.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "nbacc_ray97_nbacc_ray97",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/nbacc_ray97/nbacc_ray97.cfg",
+    min_distinct_states = 3016,
+    spec = "@tlaplus_examples//:specifications/nbacc_ray97/nbacc_ray97.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "nbacg_guer01_nbacg_guer01",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/nbacg_guer01/nbacg_guer01.cfg",
+    min_distinct_states = 24922,
+    spec = "@tlaplus_examples//:specifications/nbacg_guer01/nbacg_guer01.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "spanning_mc_spanning",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/spanning/MC_spanning.cfg",
+    expect = "invariant",
+    modules = [
+        "@tlaplus_examples//:specifications/spanning/spanning.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/spanning/MC_spanning.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "tower_of_hanoi_hanoi_model_1_mc",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg",
+    expect = "invariant",
+    modules = [
+        "@tlaplus_examples//:specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/Bits.tla",
+        "@tlaplus_examples//:specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/Hanoi.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "transaction_commit_2pcwithbtm",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/transaction_commit/2PCwithBTM.cfg",
+    min_distinct_states = 1245,
+    spec = "@tlaplus_examples//:specifications/transaction_commit/2PCwithBTM.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "transaction_commit_tcommit",
+    check_deadlock = False,
+    config = "@tlaplus_examples//:specifications/transaction_commit/TCommit.cfg",
+    min_distinct_states = 34,
+    spec = "@tlaplus_examples//:specifications/transaction_commit/TCommit.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "transaction_commit_twophase",
+    check_deadlock = True,
+    config = "@tlaplus_examples//:specifications/transaction_commit/TwoPhase.cfg",
+    min_distinct_states = 288,
+    modules = [
+        "@tlaplus_examples//:specifications/transaction_commit/TCommit.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/transaction_commit/TwoPhase.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+# --- CommunityModules / ALIAS fast models (tlc_compatible = False for M2/M3 Rust) ---
+
+acceptance_cli_test(
+    name = "diehard_mcdiehardest",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/DieHard/MCDieHardest.cfg",
+    expect_exit_codes = [12],
+    modules = [
+        "@tlaplus_examples//:specifications/DieHard/DieHarder.tla",
+        "@tlaplus_examples//:specifications/DieHard/DieHardest.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/DieHard/MCDieHardest.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "diningphilosophers_diningphilosophers_anim",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@tlaplus_examples//:specifications/DiningPhilosophers/DiningPhilosophers.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/SVG.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/DiningPhilosophers/DiningPhilosophers_anim.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "finitemonotonic_mccrdt",
+    size = "medium",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/FiniteMonotonic/MCCRDT.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@tlaplus_examples//:specifications/FiniteMonotonic/CRDT.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/FiniteMonotonic/MCCRDT.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "finitemonotonic_mcdistributedreplicatedlog",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg",
+    expect_exit_codes = [13],
+    modules = [
+        "@tlaplus_examples//:specifications/FiniteMonotonic/DistributedReplicatedLog.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/FiniteMonotonic/MCDistributedReplicatedLog.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "finitemonotonic_mcreplicatedlog",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/FiniteMonotonic/MCReplicatedLog.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@tlaplus_examples//:specifications/FiniteMonotonic/ReplicatedLog.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/FiniteMonotonic/MCReplicatedLog.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "sdp_verification_sdp_attack_new_solution_spec_mc",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/SDP_Verification/SDP_Attack_New_Solution_Spec/MC.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@tlaplus_examples//:specifications/SDP_Verification/SDP_Attack_New_Solution_Spec/SPA_Attack_New.tla",
+        "@community_modules//:modules/Bitwise.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SDP_Verification/SDP_Attack_New_Solution_Spec/MC.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "sdp_verification_sdp_attack_spec_mc",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/SDP_Verification/SDP_Attack_Spec/MC.cfg",
+    expect_exit_codes = [12],
+    modules = [
+        "@tlaplus_examples//:specifications/SDP_Verification/SDP_Attack_Spec/SPA_Attack.tla",
+        "@community_modules//:modules/Bitwise.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SDP_Verification/SDP_Attack_Spec/MC.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "slidingpuzzles_slidingpuzzles_anim",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/SlidingPuzzles/SlidingPuzzles_anim.cfg",
+    expect_exit_codes = [12],
+    modules = [
+        "@tlaplus_examples//:specifications/SlidingPuzzles/SlidingPuzzles.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/SVG.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/SlidingPuzzles/SlidingPuzzles_anim.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "tlc_testgraphs",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/TLC/TestGraphs.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@tlaplus_examples//:specifications/TLC/MCReachability.tla",
+        "@tlaplus_examples//:specifications/TLC/StateGraphs.tla",
+        "@tlaplus_examples//:specifications/TLC/TLCMC.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/TLC/TestGraphs.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "yoyo_mcyoyonopruning",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/YoYo/MCYoYoNoPruning.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@tlaplus_examples//:specifications/YoYo/YoYoNoPruning.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+        "@community_modules//:modules/UndirectedGraphs.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/YoYo/MCYoYoNoPruning.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "yoyo_mcyoyopruning",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/YoYo/MCYoYoPruning.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@tlaplus_examples//:specifications/YoYo/YoYoPruning.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+        "@community_modules//:modules/UndirectedGraphs.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/YoYo/MCYoYoPruning.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "yoyo_yoyoallgraphs",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/YoYo/YoYoAllGraphs.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+        "@community_modules//:modules/UndirectedGraphs.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/YoYo/YoYoAllGraphs.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "ewd687a_ewd687a_anim",
+    cli_args = [
+        "-workers",
+        "1",
+        "-simulate",
+        "num=100",
+    ],
+    config = "@tlaplus_examples//:specifications/ewd687a/EWD687a_anim.cfg",
+    expect_exit_codes = [12],
+    modules = [
+        "@tlaplus_examples//:specifications/ewd687a/EWD687a.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/Graphs.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/Relation.tla",
+        "@community_modules//:modules/SVG.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/ewd687a/EWD687a_anim.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "tcp_mctcp",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/tcp/MCtcp.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@tlaplus_examples//:specifications/tcp/tcp.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/tcp/MCtcp.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "tower_of_hanoi_hanoi_anim",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/tower_of_hanoi/Hanoi_anim.cfg",
+    expect_exit_codes = [12],
+    modules = [
+        "@tlaplus_examples//:specifications/tower_of_hanoi/Bits.tla",
+        "@tlaplus_examples//:specifications/tower_of_hanoi/Hanoi.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/SVG.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@tlaplus_examples//:specifications/tower_of_hanoi/Hanoi_anim.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "ewd426_tokenring",
+    cli_args = [
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus_examples//:specifications/ewd426/TokenRing.cfg",
+    expect_exit_codes = [0],
+    spec = "@tlaplus_examples//:specifications/ewd426/TokenRing.tla",
+    tlc_compatible = False,
+)

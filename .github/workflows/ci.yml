@@ -18,7 +18,7 @@ jobs:
   bazel:
     name: bazel ci & parity
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -28,6 +28,7 @@ jobs:
           egress-policy: block
           allowed-endpoints: >
             github.com:443
+            codeload.github.com:443
             objects.githubusercontent.com:443
             release-assets.githubusercontent.com:443
             releases.bazel.build:443
@@ -67,8 +68,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
-            bazel ci --base=HEAD^1
-            bazel test --config=ci --//tla:engine=both //tla/testdata/... //examples/...
+            bazel ci --base=HEAD^1 --//tla:engine=both
+            bazel test --config=ci --//tla:engine=both //tla/testdata/... //examples/... //tests/e2e/... //tests/acceptance/...
           else
             bazel ci --//tla:engine=both
           fi
@@ -93,6 +94,7 @@ jobs:
           egress-policy: block
           allowed-endpoints: >
             github.com:443
+            codeload.github.com:443
             objects.githubusercontent.com:443
             crates.io:443
             index.crates.io:443

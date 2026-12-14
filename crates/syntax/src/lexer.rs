@@ -24,6 +24,22 @@ impl fmt::Display for LexError {
 
 impl std::error::Error for LexError {}
 
+/// Kind of TLAPS proof step prefix (`<1>`, `<*>`, `<+>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofStepKind {
+    Level(u32),
+    Star,
+    Plus,
+}
+
+/// Parsed TLAPS proof step label token (e.g. `<1>a.`, `<2>1`, `<*>.`, `<+>.`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofStepToken {
+    pub kind: ProofStepKind,
+    pub name: Option<String>,
+    pub has_dot: bool,
+}
+
 /// TLA+ lexical token kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -36,6 +52,12 @@ pub enum TokenKind {
     Variable,
     Recursive,
     Assume,
+    Axiom,
+    Theorem,
+    Lemma,
+    Corollary,
+    Proposition,
+    ProofStep(ProofStepToken),
     Local,
     Instance,
     With,
@@ -64,6 +86,7 @@ pub enum TokenKind {
     // Literals and identifiers
     Ident(String),
     Int(i64),
+    Real(String),
     Str(String),
     Underscore,
 
@@ -72,6 +95,7 @@ pub enum TokenKind {
     Implies,
     Iff,
     LeadsTo,
+    WhilePlus,
     Land,
     Lor,
     Not,
@@ -103,12 +127,16 @@ pub enum TokenKind {
     Diamond,
     Forall,
     Exists,
+    TempForall,
+    TempExists,
+    Cdot,
     Plus,
     Minus,
     Star,
     Percent,
     Caret,
     UserInfixOp(&'static str),
+    UserPostfixOp(&'static str),
 
     // Delimiters
     LAngle,
@@ -174,6 +202,8 @@ impl<'a> Lexer<'a> {
                 if b == b'\n' {
                     self.line += 1;
                     self.col = 1;
+                } else if b == b'\t' {
+                    self.col = ((self.col - 1) / 4 + 1) * 4 + 1;
                 } else if b != b'\r' {
                     self.col += 1;
                 }
@@ -187,6 +217,8 @@ impl<'a> Lexer<'a> {
         if ch == '\n' {
             self.line += 1;
             self.col = 1;
+        } else if ch == '\t' {
+            self.col = ((self.col - 1) / 4 + 1) * 4 + 1;
         } else if ch != '\r' {
             self.col += 1;
         }
@@ -317,6 +349,23 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        if self.peek_byte() == Some(b'.')
+            && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit)
+        {
+            self.advance_ascii(1); // '.'
+            while let Some(b) = self.peek_byte() {
+                if b.is_ascii_digit() {
+                    self.advance_ascii(1);
+                } else {
+                    break;
+                }
+            }
+            let text = self.src[start..self.pos].to_owned();
+            return Ok(Token {
+                kind: TokenKind::Real(text),
+                span: self.span_from(start_line, start_col),
+            });
+        }
         if let Some(b) = self.peek_byte()
             && (b.is_ascii_alphabetic() || b == b'_')
         {
@@ -391,7 +440,12 @@ impl<'a> Lexer<'a> {
             "CONSTANT" | "CONSTANTS" => TokenKind::Constant,
             "VARIABLE" | "VARIABLES" => TokenKind::Variable,
             "RECURSIVE" => TokenKind::Recursive,
-            "ASSUME" | "ASSUMPTION" | "AXIOM" => TokenKind::Assume,
+            "ASSUME" | "ASSUMPTION" => TokenKind::Assume,
+            "AXIOM" => TokenKind::Axiom,
+            "THEOREM" => TokenKind::Theorem,
+            "LEMMA" => TokenKind::Lemma,
+            "COROLLARY" => TokenKind::Corollary,
+            "PROPOSITION" => TokenKind::Proposition,
             "LOCAL" => TokenKind::Local,
             "INSTANCE" => TokenKind::Instance,
             "WITH" => TokenKind::With,
@@ -449,6 +503,9 @@ impl<'a> Lexer<'a> {
         let kind = match word {
             "A" | "forall" => TokenKind::Forall,
             "E" | "exists" => TokenKind::Exists,
+            "AA" => TokenKind::TempForall,
+            "EE" => TokenKind::TempExists,
+            "cdot" => TokenKind::Cdot,
             "X" | "times" => TokenKind::Cross,
             "in" => TokenKind::In,
             "notin" => TokenKind::NotIn,
@@ -499,6 +556,13 @@ impl<'a> Lexer<'a> {
             _ => {
                 if let Some(val) = parse_radix_literal(word) {
                     TokenKind::Int(val)
+                } else if word.starts_with(['b', 'B', 'h', 'H', 'O'])
+                    || (word.starts_with('o') && word.len() > 1)
+                {
+                    return Err(LexError {
+                        message: format!("Invalid non-decimal integer literal '\\{word}'"),
+                        span: self.span_from(start_line, start_col),
+                    });
                 } else {
                     return Err(LexError {
                         message: format!("Unknown backslash operator '\\{word}'"),
@@ -539,6 +603,7 @@ impl<'a> Lexer<'a> {
         self.lex_symbol(start_line, start_col, b)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lex_symbol(
         &mut self,
         start_line: u32,
@@ -576,6 +641,30 @@ impl<'a> Lexer<'a> {
                 message: "Unexpected '===' (module end requires at least four '=')".to_owned(),
                 span: self.span_from(start_line, start_col),
             });
+        }
+
+        if first == b'<'
+            && let Some(step) = self.try_lex_proof_step(start_line, start_col)?
+        {
+            return Ok(step);
+        }
+
+        if first == b'(' {
+            for (pat, sym) in [
+                (b"(+)" as &[u8], "\\oplus"),
+                (b"(-)", "\\ominus"),
+                (b"(.)", "\\odot"),
+                (b"(/)", "\\oslash"),
+                (b"(\\X)", "\\otimes"),
+            ] {
+                if self.starts_with(pat) {
+                    self.advance_ascii(pat.len());
+                    return Ok(Token {
+                        kind: TokenKind::UserInfixOp(sym),
+                        span: self.span_from(start_line, start_col),
+                    });
+                }
+            }
         }
 
         for (pat, kind) in MULTI_CHAR_TOKENS {
@@ -629,6 +718,129 @@ impl<'a> Lexer<'a> {
             span: self.span_from(start_line, start_col),
         })
     }
+
+    fn try_lex_proof_step(
+        &mut self,
+        start_line: u32,
+        start_col: u32,
+    ) -> Result<Option<Token>, LexError> {
+        let p = self.pos + 1;
+        let Some(&next) = self.bytes.get(p) else {
+            return Ok(None);
+        };
+        if next == b'*' || next == b'+' {
+            if self.bytes.get(p + 1).copied() != Some(b'>') {
+                return Ok(None);
+            }
+            let kind = if next == b'*' {
+                ProofStepKind::Star
+            } else {
+                ProofStepKind::Plus
+            };
+            let mut end = p + 2;
+            if self
+                .bytes
+                .get(end)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                while self
+                    .bytes
+                    .get(end)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                {
+                    end += 1;
+                }
+                self.advance_ascii(end - self.pos);
+                return Err(LexError {
+                    message: "<*> and <+> cannot be used for a named step".to_owned(),
+                    span: self.span_from(start_line, start_col),
+                });
+            }
+            let has_dot = self.bytes.get(end).copied() == Some(b'.')
+                && self.bytes.get(end + 1).copied() != Some(b'.');
+            if has_dot {
+                end += 1;
+            }
+            self.advance_ascii(end - self.pos);
+            return Ok(Some(Token {
+                kind: TokenKind::ProofStep(ProofStepToken {
+                    kind,
+                    name: None,
+                    has_dot,
+                }),
+                span: self.span_from(start_line, start_col),
+            }));
+        }
+        if !next.is_ascii_digit() {
+            return Ok(None);
+        }
+        let mut q = p;
+        while self.bytes.get(q).is_some_and(u8::is_ascii_digit) {
+            q += 1;
+        }
+        if self.bytes.get(q).copied() != Some(b'>') {
+            return Ok(None);
+        }
+        let level = self.src[p..q].parse::<u32>().map_err(|_| LexError {
+            message: format!("Proof step level out of range: {}", &self.src[p..q]),
+            span: self.span_from(start_line, start_col),
+        })?;
+        let mut end = q + 1;
+        let name_start = end;
+        while self
+            .bytes
+            .get(end)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            end += 1;
+        }
+        let name = if end > name_start {
+            Some(self.src[name_start..end].to_owned())
+        } else {
+            None
+        };
+        let has_dot = self.bytes.get(end).copied() == Some(b'.')
+            && self.bytes.get(end + 1).copied() != Some(b'.');
+        if has_dot {
+            end += 1;
+        }
+        self.advance_ascii(end - self.pos);
+        Ok(Some(Token {
+            kind: TokenKind::ProofStep(ProofStepToken {
+                kind: ProofStepKind::Level(level),
+                name,
+                has_dot,
+            }),
+            span: self.span_from(start_line, start_col),
+        }))
+    }
+}
+
+fn find_module_header_start(src: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        if bytes[i..].starts_with(b"----") && (i == 0 || bytes[i - 1] != b'-') {
+            let mut j = i + 4;
+            while j < len && bytes[j] == b'-' {
+                j += 1;
+            }
+            while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if bytes[j..].starts_with(b"MODULE") {
+                let after = j + 6;
+                if after == len || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_') {
+                    return Some(i);
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 fn parse_radix_literal(word: &str) -> Option<i64> {
@@ -647,6 +859,7 @@ fn parse_radix_literal(word: &str) -> Option<i64> {
 }
 
 const MULTI_CHAR_TOKENS: &[(&[u8], TokenKind)] = &[
+    (b"-+->", TokenKind::WhilePlus),
     (b"<=>", TokenKind::Iff),
     (b"|->", TokenKind::MapsTo),
     (b">>_", TokenKind::RAngleUnder),
@@ -672,6 +885,9 @@ const MULTI_CHAR_TOKENS: &[(&[u8], TokenKind)] = &[
     (b"~>", TokenKind::LeadsTo),
     (b"[]", TokenKind::Box),
     (b"]_", TokenKind::RBracketUnder),
+    (b"^+", TokenKind::UserPostfixOp("^+")),
+    (b"^*", TokenKind::UserPostfixOp("^*")),
+    (b"^#", TokenKind::UserPostfixOp("^#")),
     (b"++", TokenKind::UserInfixOp("++")),
     (b"--", TokenKind::UserInfixOp("--")),
     (b"**", TokenKind::UserInfixOp("**")),
@@ -697,10 +913,29 @@ const MULTI_CHAR_TOKENS: &[(&[u8], TokenKind)] = &[
 /// Returns [`LexError`] on unterminated comments/strings or invalid tokens.
 pub fn lex_tla(src: &str, module: ModuleId) -> Result<Vec<Token>, LexError> {
     let mut lexer = Lexer::new(src, module);
+    if let Some(start) = find_module_header_start(src) {
+        while lexer.pos < start {
+            if lexer.advance_char().is_none() {
+                break;
+            }
+        }
+    }
     let mut tokens = Vec::new();
+    let mut module_depth = 0usize;
+    let mut prev_was_dash_divider = false;
     loop {
         let tok = lexer.next_token()?;
-        let done = matches!(tok.kind, TokenKind::Eof | TokenKind::ModuleEnd);
+        if prev_was_dash_divider && matches!(tok.kind, TokenKind::Module) {
+            module_depth += 1;
+        }
+        prev_was_dash_divider = matches!(tok.kind, TokenKind::DashDivider);
+        let mut done = matches!(tok.kind, TokenKind::Eof);
+        if matches!(tok.kind, TokenKind::ModuleEnd) {
+            module_depth = module_depth.saturating_sub(1);
+            if module_depth == 0 {
+                done = true;
+            }
+        }
         tokens.push(tok);
         if done {
             if !matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Eof)) {

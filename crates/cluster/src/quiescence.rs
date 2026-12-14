@@ -20,6 +20,8 @@ pub struct NodeSnapshot {
     pub max_depth: u32,
     pub aborted: bool,
     pub checked_count: u64,
+    pub queue_left: u64,
+    pub graceful_exit: bool,
 }
 
 /// Global totals aggregated once two-phase quiescence confirms completion.
@@ -31,6 +33,7 @@ pub struct ClusterTotals {
     pub generated_count: u64,
     pub max_depth: u32,
     pub checked_count: u64,
+    pub queue_left: u64,
 }
 
 /// Outcome of running a two-phase quiescence check round.
@@ -53,6 +56,10 @@ pub enum QuiescenceDecision {
 /// remain in flight.
 pub fn evaluate_phase1(snapshots: &[NodeSnapshot]) -> Result<u64, QuiescenceDecision> {
     if snapshots.is_empty() {
+        return Err(QuiescenceDecision::NotReady);
+    }
+    let any_exit = snapshots.iter().any(|s| s.graceful_exit);
+    if any_exit && !snapshots.iter().all(|s| s.graceful_exit) {
         return Err(QuiescenceDecision::NotReady);
     }
     let mut total_sent = 0u128;
@@ -87,11 +94,17 @@ pub fn evaluate_phase2(
         return QuiescenceDecision::NotReady;
     }
 
+    let any_exit = phase2.iter().any(|s| s.graceful_exit);
+    if any_exit && !phase2.iter().all(|s| s.graceful_exit) {
+        return QuiescenceDecision::NotReady;
+    }
+
     let mut total_sent = 0u128;
     let mut total_recv = 0u128;
     let mut distinct_count = 0u64;
     let mut generated_count = 0u64;
     let mut checked_count = 0u64;
+    let mut queue_left = 0u64;
     let mut max_depth = 0u32;
 
     for (p1, p2) in phase1.iter().zip(phase2.iter()) {
@@ -104,6 +117,8 @@ pub fn evaluate_phase2(
         if p1.node_id != p2.node_id
             || p1.sent_count != p2.sent_count
             || p1.recv_count != p2.recv_count
+            || p1.graceful_exit != p2.graceful_exit
+            || p1.queue_left != p2.queue_left
         {
             return QuiescenceDecision::NotReady;
         }
@@ -112,6 +127,7 @@ pub fn evaluate_phase2(
         distinct_count = distinct_count.saturating_add(p2.distinct_count);
         generated_count = generated_count.saturating_add(p2.generated_count);
         checked_count = checked_count.saturating_add(p2.checked_count);
+        queue_left = queue_left.saturating_add(p2.queue_left);
         max_depth = max_depth.max(p2.max_depth);
     }
 
@@ -127,6 +143,7 @@ pub fn evaluate_phase2(
         generated_count,
         max_depth,
         checked_count,
+        queue_left,
     })
 }
 
@@ -171,6 +188,8 @@ mod tests {
             max_depth: u32::try_from(node_id + 1).unwrap_or(0),
             aborted: false,
             checked_count: 10,
+            queue_left: 0,
+            graceful_exit: false,
         }
     }
 
@@ -191,6 +210,7 @@ mod tests {
                 generated_count: phase1.iter().map(|s| s.generated_count).sum(),
                 max_depth: phase1.iter().map(|s| s.max_depth).max().unwrap_or(0),
                 checked_count: phase1.iter().map(|s| s.checked_count).sum(),
+                queue_left: phase1.iter().map(|s| s.queue_left).sum(),
             }),
             Err(d) => d,
         }
@@ -219,6 +239,7 @@ mod tests {
                 generated_count: 40,
                 max_depth: 2,
                 checked_count: 20,
+                queue_left: 0,
             })
         );
     }
@@ -268,6 +289,7 @@ mod tests {
                 generated_count: 40,
                 max_depth: 2,
                 checked_count: 20,
+                queue_left: 0,
             })
         );
 

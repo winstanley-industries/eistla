@@ -1,0 +1,413 @@
+load("//tests/acceptance:defs.bzl", "acceptance_cli_test", "acceptance_tlc_test")
+
+# ---------------------------------------------------------------------------
+# tlaplus/CommunityModules (MIT) — @community_modules
+#
+# 4 tests are compatible with bare tla2tools.jar v1.7.4 (without TLCExt or
+# CommunityModules.jar Java overrides), and 20 tests require TLCExt / Java
+# overrides and are gated with tlc_compatible = False for M2 Rust parity.
+# ---------------------------------------------------------------------------
+
+# --- TLC v1.7.4 compatible (4 targets) ---
+
+acceptance_tlc_test(
+    name = "dyadic_rationals",
+    config = "@community_modules//:tests/AllTests.cfg",
+    modules = [
+        "@community_modules//:modules/DyadicRationals.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "@community_modules//:tests/DyadicRationalsTests.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "relation",
+    config = "@community_modules//:tests/AllTests.cfg",
+    modules = ["@community_modules//:modules/Relation.tla"],
+    spec = "@community_modules//:tests/RelationTests.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "shiviz",
+    config = "@community_modules//:tests/GH037/ShiVizTests.cfg",
+    expect = "property",
+    modules = [
+        "@community_modules//:modules/Json.tla",
+        "@community_modules//:modules/ShiViz.tla",
+    ],
+    spec = "@community_modules//:tests/GH037/ShiVizTests.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "nested_counter",
+    config = "@community_modules//:tests/nested/Counter.cfg",
+    min_distinct_states = 10,
+    spec = "@community_modules//:tests/nested/Counter.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+# --- CommunityModules requiring TLCExt or Java overrides (20 targets, M2 Rust) ---
+
+acceptance_cli_test(
+    name = "bags_ext",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/BagsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+    ],
+    spec = "@community_modules//:tests/BagsExtTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "bitwise",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = ["@community_modules//:modules/Bitwise.tla"],
+    spec = "@community_modules//:tests/BitwiseTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "cbor",
+    config = "@community_modules//:tests/AllTests.cfg",
+    data_files = {
+        "tests/CBORTests/empty-object.json": "@community_modules//:tests/CBORTests/empty-object.json",
+    },
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/CBOR.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/Json.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@community_modules//:tests/CBORTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "csv",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/CSV.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@community_modules//:tests/CSVTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "combinatorics",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = ["@community_modules//:modules/Combinatorics.tla"],
+    spec = "@community_modules//:tests/CombinatoricsTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "finite_sets_ext",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "@community_modules//:tests/FiniteSetsExtTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "folds",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "@community_modules//:tests/FoldsTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "functions",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "@community_modules//:tests/FunctionsTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "graph_viz",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = ["@community_modules//:modules/GraphViz.tla"],
+    spec = "@community_modules//:tests/GraphVizTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "graphs",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/Graphs.tla",
+        "@community_modules//:modules/Relation.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@community_modules//:tests/GraphsTests.tla",
+    tlc_compatible = False,
+)
+
+genrule(
+    name = "io_utils_v174_classes",
+    srcs = [
+        "@tla2tools//file",
+        "java_overrides/tlc2/overrides/IOUtils.java",
+        "java_overrides/tlc2/overrides/TLCOverrides.java",
+    ],
+    outs = [
+        "build/modules/tlc2/overrides/IOUtils.class",
+        "build/modules/tlc2/overrides/TLCOverrides.class",
+    ],
+    cmd = "$(JAVABASE)/bin/javac -d $(RULEDIR)/build/modules -cp $(execpath @tla2tools//file) $(execpath java_overrides/tlc2/overrides/IOUtils.java) $(execpath java_overrides/tlc2/overrides/TLCOverrides.java)",
+    toolchains = ["@rules_java//toolchains:remotejdk_21"],
+)
+
+acceptance_cli_test(
+    name = "io_utils",
+    config = "@community_modules//:tests/AllTests.cfg",
+    data_files = {
+        "tests/Hippopotomonstrosesquippedaliophobia.vos": "@community_modules//:tests/Hippopotomonstrosesquippedaliophobia.vos",
+    },
+    env_vars = {
+        "SOME-TEST-ENV-VAR": "TLCFTW",
+        "SOME_TEST_ENV_VAR": "TLCFTW",
+        "SOME_TEST_ENV_VAR_N23": "23",
+    },
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@community_modules//:tests/IOUtilsTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "io_utils_unix",
+    config = "@community_modules//:tests/AllTests.cfg",
+    data_files = {
+        "Counter.cfg": "@community_modules//:tests/nested/Counter.cfg",
+        "build/modules/tlc2/overrides/IOUtils.class": ":build/modules/tlc2/overrides/IOUtils.class",
+        "build/modules/tlc2/overrides/TLCOverrides.class": ":build/modules/tlc2/overrides/TLCOverrides.class",
+        "modules/FiniteSetsExt.tla": "@community_modules//:modules/FiniteSetsExt.tla",
+        "modules/Folds.tla": "@community_modules//:modules/Folds.tla",
+        "modules/Functions.tla": "@community_modules//:modules/Functions.tla",
+        "modules/IOUtils.tla": "@community_modules//:modules/IOUtils.tla",
+        "modules/SequencesExt.tla": "@community_modules//:modules/SequencesExt.tla",
+        "tests/nested/Counter.cfg": "@community_modules//:tests/nested/Counter.cfg",
+        "tests/nested/Counter.tla": "@community_modules//:tests/nested/Counter.tla",
+        "tests/nested/CounterCM.tla": "@community_modules//:tests/nested/CounterCM.tla",
+        "tlc/tla2tools.jar": "@tla2tools//file",
+    },
+    env_vars = {
+        "SOME_TEST_ENV_VAR": "TLCFTW",
+    },
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    needs_java = True,
+    spec = "@community_modules//:tests/IOUtilsUnixTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "incomplete_states",
+    config = "@community_modules//:tests/IncompleteStates.cfg",
+    expect_exit_codes = [75],
+    spec = "@community_modules//:tests/IncompleteStates.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "json",
+    config = "@community_modules//:tests/AllTests.cfg",
+    data_files = {
+        "tests/JsonTests.ndjson": "@community_modules//:tests/JsonTests.ndjson",
+    },
+    expect_exit_codes = [0],
+    modules = ["@community_modules//:modules/Json.tla"],
+    spec = "@community_modules//:tests/JsonTests.tla",
+    tlc_compatible = False,
+)
+
+# Upstream CommunityModules runs SVGTests via AllTests.tla (Relation -> SVGTests -> SVG);
+# standalone SVGTests.tla fails both line 121 and line 186 even under tla2tools.jar due to
+# SANY UniqueString ordering requiring `x, y < fill < x1..y2 < stroke_dasharray < id`.
+acceptance_cli_test(
+    name = "svg",
+    config = "@community_modules//:tests/AllTests.cfg",
+    data_files = {
+        "tests/CBORTests/empty-object.json": "@community_modules//:tests/CBORTests/empty-object.json",
+        "tests/Hippopotomonstrosesquippedaliophobia.vos": "@community_modules//:tests/Hippopotomonstrosesquippedaliophobia.vos",
+        "tests/JsonTests.ndjson": "@community_modules//:tests/JsonTests.ndjson",
+        "tests/VectorClocksTests.ndjson": "@community_modules//:tests/VectorClocksTests.ndjson",
+    },
+    env_vars = {
+        "SOME-TEST-ENV-VAR": "TLCFTW",
+        "SOME_TEST_ENV_VAR": "TLCFTW",
+        "SOME_TEST_ENV_VAR_N23": "23",
+    },
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/BagsExt.tla",
+        "@community_modules//:modules/Bitwise.tla",
+        "@community_modules//:modules/CBOR.tla",
+        "@community_modules//:modules/CSV.tla",
+        "@community_modules//:modules/Combinatorics.tla",
+        "@community_modules//:modules/DyadicRationals.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/GraphViz.tla",
+        "@community_modules//:modules/Graphs.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/Json.tla",
+        "@community_modules//:modules/Relation.tla",
+        "@community_modules//:modules/SVG.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+        "@community_modules//:modules/Statistics.tla",
+        "@community_modules//:modules/UndirectedGraphs.tla",
+        "@community_modules//:modules/VectorClocks.tla",
+        "@community_modules//:tests/BagsExtTests.tla",
+        "@community_modules//:tests/BitwiseTests.tla",
+        "@community_modules//:tests/CBORTests.tla",
+        "@community_modules//:tests/CSVTests.tla",
+        "@community_modules//:tests/CombinatoricsTests.tla",
+        "@community_modules//:tests/DyadicRationalsTests.tla",
+        "@community_modules//:tests/FiniteSetsExtTests.tla",
+        "@community_modules//:tests/FoldsTests.tla",
+        "@community_modules//:tests/FunctionsTests.tla",
+        "@community_modules//:tests/GraphVizTests.tla",
+        "@community_modules//:tests/GraphsTests.tla",
+        "@community_modules//:tests/IOUtilsTests.tla",
+        "@community_modules//:tests/JsonTests.tla",
+        "@community_modules//:tests/RelationTests.tla",
+        "@community_modules//:tests/SVGTests.tla",
+        "@community_modules//:tests/SequencesExtTests.tla",
+        "@community_modules//:tests/StatisticsTests.tla",
+        "@community_modules//:tests/UndirectedGraphsTests.tla",
+        "@community_modules//:tests/VectorClocksTests.tla",
+    ],
+    spec = "@community_modules//:tests/AllTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "sequences_ext",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "@community_modules//:tests/SequencesExtTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "statistics",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = ["@community_modules//:modules/Statistics.tla"],
+    spec = "@community_modules//:tests/StatisticsTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "undirected_graphs",
+    config = "@community_modules//:tests/AllTests.cfg",
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+        "@community_modules//:modules/UndirectedGraphs.tla",
+    ],
+    spec = "@community_modules//:tests/UndirectedGraphsTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "vector_clocks",
+    config = "@community_modules//:tests/AllTests.cfg",
+    data_files = {
+        "tests/VectorClocksTests.ndjson": "@community_modules//:tests/VectorClocksTests.ndjson",
+    },
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/Json.tla",
+        "@community_modules//:modules/VectorClocks.tla",
+    ],
+    spec = "@community_modules//:tests/VectorClocksTests.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "nested_counter_cm",
+    config = "@community_modules//:tests/nested/Counter.cfg",
+    env_vars = {
+        "B": "23",
+        "SOME_NESTED_VAR": "SOME_VAL",
+        "SOME_TEST_ENV_VAR": "TLCFTW",
+    },
+    expect_exit_codes = [0],
+    modules = [
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+        "@community_modules//:tests/nested/Counter.tla",
+    ],
+    spec = "@community_modules//:tests/nested/CounterCM.tla",
+    tlc_compatible = False,
+)

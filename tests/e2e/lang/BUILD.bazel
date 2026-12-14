@@ -1,0 +1,1048 @@
+load("//tests/e2e:defs.bzl", "e2e_cli_test", "e2e_tlc_test")
+
+# Feature #1: Module framing & multi-module files (13 tests)
+
+e2e_tlc_test(
+    name = "f01_prose_before_header",
+    config = "f01_prose_before_header.cfg",
+    min_distinct_states = 3,
+    spec = "f01_prose_before_header.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f01_text_after_footer",
+    config = "f01_text_after_footer.cfg",
+    min_distinct_states = 2,
+    spec = "f01_text_after_footer.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f01_inner_rules",
+    config = "f01_inner_rules.cfg",
+    min_distinct_states = 3,
+    spec = "f01_inner_rules.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f01_nested_submodule",
+    config = "f01_nested_submodule.cfg",
+    min_distinct_states = 3,
+    spec = "f01_nested_submodule.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f01_nested_lexical_scope",
+    config = "f01_nested_lexical_scope.cfg",
+    min_distinct_states = 2,
+    spec = "f01_nested_lexical_scope.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f01_long_delimiters",
+    config = "f01_long_delimiters.cfg",
+    min_distinct_states = 2,
+    spec = "f01_long_delimiters.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f01_empty_module",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f01_empty_module.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f01_empty_module.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f01_missing_footer",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f01_missing_footer.cfg",
+    expect_exit_codes = [150],
+    spec = "f01_missing_footer.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f01_malformed_header",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f01_malformed_header.cfg",
+    expect_exit_codes = [150],
+    spec = "f01_malformed_header.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f01_missing_module_name",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f01_missing_module_name.cfg",
+    expect_exit_codes = [150],
+    spec = "f01_missing_module_name.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f01_duplicate_submodule",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f01_duplicate_submodule.cfg",
+    expect_exit_codes = [150],
+    spec = "f01_duplicate_submodule.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f01_submodule_visibility",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f01_submodule_visibility.cfg",
+    expect_exit_codes = [150],
+    spec = "f01_submodule_visibility.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f01_name_mismatch",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f01_name_mismatch.cfg",
+    expect_exit_codes = [150],
+    spec = "f01_name_mismatch.tla",
+    tlc_compatible = True,
+)
+
+# Feature #2: THEOREM/LEMMA/PROOF & TLAPS blocks (11 tests)
+
+e2e_tlc_test(
+    name = "f02_theorem_obvious",
+    config = "f02_theorem_obvious.cfg",
+    min_distinct_states = 3,
+    spec = "f02_theorem_obvious.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f02_lemma_corollary_prop",
+    config = "f02_lemma_corollary_prop.cfg",
+    min_distinct_states = 3,
+    spec = "f02_lemma_corollary_prop.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f02_by_use_hide",
+    config = "f02_by_use_hide.cfg",
+    min_distinct_states = 2,
+    spec = "f02_by_use_hide.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f02_structured_proof",
+    config = "f02_structured_proof.cfg",
+    min_distinct_states = 2,
+    spec = "f02_structured_proof.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f02_bare_statements",
+    config = "f02_bare_statements.cfg",
+    min_distinct_states = 2,
+    spec = "f02_bare_statements.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f02_named_sequent",
+    config = "f02_named_sequent.cfg",
+    min_distinct_states = 2,
+    spec = "f02_named_sequent.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f02_nested_steps",
+    config = "f02_nested_steps.cfg",
+    min_distinct_states = 2,
+    spec = "f02_nested_steps.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f02_take_define_witness",
+    config = "f02_take_define_witness.cfg",
+    min_distinct_states = 2,
+    spec = "f02_take_define_witness.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f02_use_hide_only",
+    config = "f02_use_hide_only.cfg",
+    min_distinct_states = 2,
+    spec = "f02_use_hide_only.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f02_proof_missing_qed",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f02_proof_missing_qed.cfg",
+    expect_exit_codes = [150],
+    spec = "f02_proof_missing_qed.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f02_proof_bad_step",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f02_proof_bad_step.cfg",
+    expect_exit_codes = [150],
+    spec = "f02_proof_bad_step.tla",
+    tlc_compatible = True,
+)
+
+# Feature #3: Module & LET function def sugar (13 tests)
+
+e2e_tlc_test(
+    name = "f03_mod_func_single",
+    config = "f03_mod_func_single.cfg",
+    min_distinct_states = 4,
+    spec = "f03_mod_func_single.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f03_mod_func_recursive",
+    config = "f03_mod_func_recursive.cfg",
+    min_distinct_states = 5,
+    spec = "f03_mod_func_recursive.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f03_let_func_single",
+    config = "f03_let_func_single.cfg",
+    min_distinct_states = 4,
+    spec = "f03_let_func_single.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f03_let_func_recursive",
+    config = "f03_let_func_recursive.cfg",
+    min_distinct_states = 5,
+    spec = "f03_let_func_recursive.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f03_func_except_domain",
+    config = "f03_func_except_domain.cfg",
+    min_distinct_states = 4,
+    spec = "f03_func_except_domain.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f03_empty_domain",
+    config = "f03_empty_domain.cfg",
+    min_distinct_states = 2,
+    spec = "f03_empty_domain.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f03_multi_arg",
+    config = "f03_multi_arg.cfg",
+    min_distinct_states = 3,
+    spec = "f03_multi_arg.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f03_tuple_pattern",
+    config = "f03_tuple_pattern.cfg",
+    min_distinct_states = 2,
+    spec = "f03_tuple_pattern.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f03_recursive_base_case",
+    config = "f03_recursive_base_case.cfg",
+    min_distinct_states = 6,
+    spec = "f03_recursive_base_case.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f03_tuple_arity_mismatch",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f03_tuple_arity_mismatch.cfg",
+    expect_exit_codes = [150],
+    spec = "f03_tuple_arity_mismatch.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f03_out_of_domain_init",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f03_out_of_domain_init.cfg",
+    expect_exit_codes = [75],
+    spec = "f03_out_of_domain_init.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f03_out_of_domain_next",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f03_out_of_domain_next.cfg",
+    expect_exit_codes = [75],
+    spec = "f03_out_of_domain_next.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f03_out_of_domain_inv2",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f03_out_of_domain_inv2.cfg",
+    expect_exit_codes = [76],
+    spec = "f03_out_of_domain_inv2.tla",
+    tlc_compatible = True,
+)
+
+# Feature #4: LET ... INSTANCE & aliased stdlib INSTANCE (11 tests)
+
+e2e_tlc_test(
+    name = "f04_let_instance_with",
+    config = "f04_let_instance_with.cfg",
+    min_distinct_states = 3,
+    modules = ["f04_helper_counter.tla"],
+    spec = "f04_let_instance_with.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f04_alias_stdlib_instance",
+    config = "f04_alias_stdlib_instance.cfg",
+    min_distinct_states = 2,
+    spec = "f04_alias_stdlib_instance.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f04_local_alias_stdlib",
+    config = "f04_local_alias_stdlib.cfg",
+    min_distinct_states = 2,
+    spec = "f04_local_alias_stdlib.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f04_module_instance_with",
+    config = "f04_module_instance_with.cfg",
+    min_distinct_states = 3,
+    modules = ["f04_helper_counter.tla"],
+    spec = "f04_module_instance_with.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f04_let_instance_stdlib",
+    config = "f04_let_instance_stdlib.cfg",
+    min_distinct_states = 2,
+    spec = "f04_let_instance_stdlib.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f04_shadowed_defs",
+    config = "f04_shadowed_defs.cfg",
+    min_distinct_states = 6,
+    modules = ["f04_helper_param.tla"],
+    spec = "f04_shadowed_defs.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f04_parameterized_instance",
+    config = "f04_parameterized_instance.cfg",
+    min_distinct_states = 5,
+    modules = ["f04_helper_param.tla"],
+    spec = "f04_parameterized_instance.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f04_implicit_substitution",
+    config = "f04_implicit_substitution.cfg",
+    min_distinct_states = 5,
+    modules = ["f04_helper_param.tla"],
+    spec = "f04_implicit_substitution.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f04_local_instance_ok",
+    config = "f04_local_instance_ok.cfg",
+    min_distinct_states = 2,
+    modules = ["f04_helper_exporter.tla"],
+    spec = "f04_local_instance_ok.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f04_local_instance_hidden",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f04_local_instance_hidden.cfg",
+    expect_exit_codes = [150],
+    modules = ["f04_helper_exporter.tla"],
+    spec = "f04_local_instance_hidden.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f04_missing_substitution",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "f04_missing_substitution.cfg",
+    expect_exit_codes = [150],
+    modules = ["f04_helper_param.tla"],
+    spec = "f04_missing_substitution.tla",
+    tlc_compatible = True,
+)
+
+# Feature #5: Prefix/postfix/circled ops & binder/literal edge cases (15 tests)
+
+e2e_tlc_test(
+    name = "f05_t1_prefix_postfix",
+    config = "f05_t1_prefix_postfix.cfg",
+    min_distinct_states = 1,
+    spec = "f05_t1_prefix_postfix.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f05_t1_circled_ops",
+    config = "f05_t1_circled_ops.cfg",
+    min_distinct_states = 1,
+    spec = "f05_t1_circled_ops.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f05_t1_tuple_binders_flat",
+    config = "f05_t1_tuple_binders_flat.cfg",
+    min_distinct_states = 1,
+    spec = "f05_t1_tuple_binders_flat.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f05_t1_nested_tuple_binders",
+    cli_args = ["-deadlock"],
+    config = "f05_t1_nested_tuple_binders.cfg",
+    expect_exit_codes = [0],
+    spec = "f05_t1_nested_tuple_binders.tla",
+    tlc_compatible = False,
+)
+
+e2e_tlc_test(
+    name = "f05_t1_nondec_literals",
+    config = "f05_t1_nondec_literals.cfg",
+    min_distinct_states = 1,
+    spec = "f05_t1_nondec_literals.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f05_t1_higher_order_ops",
+    config = "f05_t1_higher_order_ops.cfg",
+    min_distinct_states = 1,
+    spec = "f05_t1_higher_order_ops.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f05_t2_zero_and_max_literals",
+    config = "f05_t2_zero_and_max_literals.cfg",
+    min_distinct_states = 1,
+    spec = "f05_t2_zero_and_max_literals.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f05_t2_malformed_bin",
+    cli_args = ["-deadlock"],
+    config = "f05_t2_malformed_bin.cfg",
+    expect_exit_codes = [150],
+    spec = "f05_t2_malformed_bin.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f05_t2_malformed_oct",
+    cli_args = ["-deadlock"],
+    config = "f05_t2_malformed_oct.cfg",
+    expect_exit_codes = [150],
+    spec = "f05_t2_malformed_oct.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f05_t2_malformed_hex",
+    cli_args = ["-deadlock"],
+    config = "f05_t2_malformed_hex.cfg",
+    expect_exit_codes = [150],
+    spec = "f05_t2_malformed_hex.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f05_t2_deep_nested_tuple_binder",
+    cli_args = ["-deadlock"],
+    config = "f05_t2_deep_nested_tuple_binder.cfg",
+    expect_exit_codes = [0],
+    spec = "f05_t2_deep_nested_tuple_binder.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f05_t2_tuple_binder_arity_mismatch",
+    cli_args = ["-deadlock"],
+    config = "f05_t2_tuple_binder_arity_mismatch.cfg",
+    expect_exit_codes = [75],
+    spec = "f05_t2_tuple_binder_arity_mismatch.tla",
+    tlc_compatible = True,
+)
+
+e2e_tlc_test(
+    name = "f05_t2_op_precedence",
+    config = "f05_t2_op_precedence.cfg",
+    min_distinct_states = 1,
+    spec = "f05_t2_op_precedence.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f05_t2_ho_arity_mismatch",
+    cli_args = ["-deadlock"],
+    config = "f05_t2_ho_arity_mismatch.cfg",
+    expect_exit_codes = [150],
+    spec = "f05_t2_ho_arity_mismatch.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f05_t2_duplicate_circled_op",
+    cli_args = ["-deadlock"],
+    config = "f05_t2_duplicate_circled_op.cfg",
+    expect_exit_codes = [150],
+    spec = "f05_t2_duplicate_circled_op.tla",
+    tlc_compatible = True,
+)
+
+# Feature #6: Action/temporal syntax & lazy unbounded defs (12 tests)
+
+e2e_tlc_test(
+    name = "f06_t1_cdot_syntax",
+    config = "f06_t1_cdot_syntax.cfg",
+    min_distinct_states = 2,
+    spec = "f06_t1_cdot_syntax.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f06_t1_ee_syntax",
+    config = "f06_t1_ee_syntax.cfg",
+    min_distinct_states = 2,
+    spec = "f06_t1_ee_syntax.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f06_t1_aa_syntax",
+    config = "f06_t1_aa_syntax.cfg",
+    min_distinct_states = 2,
+    spec = "f06_t1_aa_syntax.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f06_t1_while_plus_syntax",
+    config = "f06_t1_while_plus_syntax.cfg",
+    min_distinct_states = 2,
+    spec = "f06_t1_while_plus_syntax.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f06_t1_lazy_unbounded_defs",
+    config = "f06_t1_lazy_unbounded_defs.cfg",
+    min_distinct_states = 2,
+    spec = "f06_t1_lazy_unbounded_defs.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f06_t2_unbounded_choose_init",
+    cli_args = ["-deadlock"],
+    config = "f06_t2_unbounded_choose_init.cfg",
+    expect_exit_codes = [75],
+    spec = "f06_t2_unbounded_choose_init.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f06_t2_unbounded_choose_next",
+    cli_args = ["-deadlock"],
+    config = "f06_t2_unbounded_choose_next.cfg",
+    expect_exit_codes = [75],
+    spec = "f06_t2_unbounded_choose_next.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f06_t2_unbounded_choose_inv2",
+    cli_args = ["-deadlock"],
+    config = "f06_t2_unbounded_choose_inv2.cfg",
+    expect_exit_codes = [76],
+    spec = "f06_t2_unbounded_choose_inv2.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f06_t2_unbounded_quant_init",
+    cli_args = ["-deadlock"],
+    config = "f06_t2_unbounded_quant_init.cfg",
+    expect_exit_codes = [75],
+    spec = "f06_t2_unbounded_quant_init.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f06_t2_unbounded_quant_next",
+    cli_args = ["-deadlock"],
+    config = "f06_t2_unbounded_quant_next.cfg",
+    expect_exit_codes = [75],
+    spec = "f06_t2_unbounded_quant_next.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f06_t2_cdot_in_invariant",
+    cli_args = ["-deadlock"],
+    config = "f06_t2_cdot_in_invariant.cfg",
+    expect_exit_codes = [76],
+    spec = "f06_t2_cdot_in_invariant.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f06_t2_ee_bounded_syntax_err",
+    cli_args = ["-deadlock"],
+    config = "f06_t2_ee_bounded_syntax_err.cfg",
+    expect_exit_codes = [150],
+    spec = "f06_t2_ee_bounded_syntax_err.tla",
+    tlc_compatible = True,
+)
+
+# Feature #7: EXTENDS enforcement & TLC transitive imports (13 tests)
+
+e2e_tlc_test(
+    name = "f07_t1_naturals_ops",
+    config = "f07_t1_naturals_ops.cfg",
+    min_distinct_states = 3,
+    spec = "f07_t1_naturals_ops.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f07_t1_integers_ops",
+    config = "f07_t1_integers_ops.cfg",
+    min_distinct_states = 3,
+    spec = "f07_t1_integers_ops.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f07_t1_bags_exports_tlc",
+    config = "f07_t1_bags_exports_tlc.cfg",
+    min_distinct_states = 1,
+    spec = "f07_t1_bags_exports_tlc.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f07_t1_reals_exports_integers",
+    config = "f07_t1_reals_exports_integers.cfg",
+    min_distinct_states = 3,
+    spec = "f07_t1_reals_exports_integers.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f07_t1_explicit_stdlib_set",
+    config = "f07_t1_explicit_stdlib_set.cfg",
+    min_distinct_states = 1,
+    spec = "f07_t1_explicit_stdlib_set.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f07_t2_no_extends_arith",
+    cli_args = ["-deadlock"],
+    config = "f07_t2_no_extends_arith.cfg",
+    expect_exit_codes = [150],
+    spec = "f07_t2_no_extends_arith.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f07_t2_tlc_no_nat",
+    cli_args = ["-deadlock"],
+    config = "f07_t2_tlc_no_nat.cfg",
+    expect_exit_codes = [150],
+    spec = "f07_t2_tlc_no_nat.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f07_t2_tlc_no_seq",
+    cli_args = ["-deadlock"],
+    config = "f07_t2_tlc_no_seq.cfg",
+    expect_exit_codes = [150],
+    spec = "f07_t2_tlc_no_seq.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f07_t2_tlc_no_fset",
+    cli_args = ["-deadlock"],
+    config = "f07_t2_tlc_no_fset.cfg",
+    expect_exit_codes = [150],
+    spec = "f07_t2_tlc_no_fset.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f07_t2_naturals_no_uminus",
+    cli_args = ["-deadlock"],
+    config = "f07_t2_naturals_no_uminus.cfg",
+    expect_exit_codes = [150],
+    spec = "f07_t2_naturals_no_uminus.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f07_t2_naturals_no_int",
+    cli_args = ["-deadlock"],
+    config = "f07_t2_naturals_no_int.cfg",
+    expect_exit_codes = [150],
+    spec = "f07_t2_naturals_no_int.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f07_t2_missing_module",
+    cli_args = ["-deadlock"],
+    config = "f07_t2_missing_module.cfg",
+    expect_exit_codes = [150],
+    spec = "f07_t2_missing_module.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f07_t2_bags_no_nat",
+    cli_args = ["-deadlock"],
+    config = "f07_t2_bags_no_nat.cfg",
+    expect_exit_codes = [150],
+    spec = "f07_t2_bags_no_nat.tla",
+    tlc_compatible = True,
+)
+
+# Feature #8: .cfg parser parity (18 tests)
+
+e2e_tlc_test(
+    name = "f08_t1_cfg_constants_basic",
+    config = "f08_t1_cfg_constants_basic.cfg",
+    min_distinct_states = 1,
+    modules = ["f08_submod.tla"],
+    spec = "f08_t1_cfg_constants_basic.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f08_t1_cfg_op_overrides",
+    config = "f08_t1_cfg_op_overrides.cfg",
+    min_distinct_states = 1,
+    modules = ["f08_helper.tla"],
+    spec = "f08_t1_cfg_op_overrides.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f08_t1_cfg_check_deadlock_false",
+    config = "f08_t1_cfg_check_deadlock_false.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["Model checking completed\\. No error has been found\\."],
+    spec = "f08_t1_cfg_check_deadlock_false.tla",
+    tlc_compatible = True,
+)
+
+e2e_tlc_test(
+    name = "f08_t1_cfg_view_symmetry",
+    config = "f08_t1_cfg_view_symmetry.cfg",
+    expect_output = ["1 distinct states found"],
+    min_distinct_states = 1,
+    spec = "f08_t1_cfg_view_symmetry.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f08_t1_cfg_constraints_and_type",
+    config = "f08_t1_cfg_constraints_and_type.cfg",
+    expect_output = ["2 distinct states found"],
+    min_distinct_states = 2,
+    spec = "f08_t1_cfg_constraints_and_type.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f08_t2_cfg_circled_override_err",
+    cli_args = ["-deadlock"],
+    config = "f08_t2_cfg_circled_override_err.cfg",
+    expect_exit_codes = [151],
+    spec = "f08_t2_cfg_circled_override_err.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f08_t2_cfg_missing_eq",
+    cli_args = ["-deadlock"],
+    config = "f08_t2_cfg_missing_eq.cfg",
+    expect_exit_codes = [151],
+    spec = "f08_t2_cfg_missing_eq.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+e2e_cli_test(
+    name = "f08_t2_cfg_unknown_keyword",
+    cli_args = ["-deadlock"],
+    config = "f08_t2_cfg_unknown_keyword.cfg",
+    expect_exit_codes = [151],
+    spec = "f08_t2_cfg_unknown_keyword.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+e2e_cli_test(
+    name = "f08_t2_cfg_duplicate_init",
+    cli_args = ["-deadlock"],
+    config = "f08_t2_cfg_duplicate_init.cfg",
+    expect_exit_codes = [151],
+    spec = "f08_t2_cfg_duplicate_init.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+e2e_cli_test(
+    name = "f08_t2_cfg_duplicate_type",
+    cli_args = ["-deadlock"],
+    config = "f08_t2_cfg_duplicate_type.cfg",
+    expect_exit_codes = [151],
+    spec = "f08_t2_cfg_duplicate_type.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+e2e_cli_test(
+    name = "f08_t2_cfg_undef_init",
+    cli_args = ["-deadlock"],
+    config = "f08_t2_cfg_undef_init.cfg",
+    expect_exit_codes = [151],
+    spec = "f08_t2_cfg_undef_init.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f08_t2_cfg_spec_and_init_conflict",
+    cli_args = ["-deadlock"],
+    config = "f08_t2_cfg_spec_and_init_conflict.cfg",
+    expect_exit_codes = [151],
+    spec = "f08_t2_cfg_spec_and_init_conflict.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f08_eistla_cfg_neg_int",
+    cli_args = ["-deadlock"],
+    config = "f08_eistla_cfg_neg_int.cfg",
+    expect_exit_codes = [0],
+    spec = "f08_eistla_cfg_neg_int.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f08_eistla_cfg_tuple_record",
+    cli_args = ["-deadlock"],
+    config = "f08_eistla_cfg_tuple_record.cfg",
+    expect_exit_codes = [0],
+    spec = "f08_eistla_cfg_tuple_record.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f08_eistla_cfg_param_const",
+    cli_args = ["-deadlock"],
+    config = "f08_eistla_cfg_param_const.cfg",
+    expect_exit_codes = [0],
+    spec = "f08_eistla_cfg_param_const.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f08_eistla_cfg_terminal",
+    config = "f08_eistla_cfg_terminal.cfg",
+    expect_exit_codes = [0],
+    spec = "f08_eistla_cfg_terminal.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f08_eistla_cfg_alias",
+    cli_args = ["-deadlock"],
+    config = "f08_eistla_cfg_alias.cfg",
+    expect_exit_codes = [0],
+    spec = "f08_eistla_cfg_alias.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f08_eistla_cfg_postcondition",
+    cli_args = ["-deadlock"],
+    config = "f08_eistla_cfg_postcondition.cfg",
+    expect_exit_codes = [0],
+    spec = "f08_eistla_cfg_postcondition.tla",
+    tlc_compatible = False,
+)

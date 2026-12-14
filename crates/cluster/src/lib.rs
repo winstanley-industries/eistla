@@ -6,11 +6,15 @@
 //! reconstruction.
 
 pub mod codec;
+pub mod fast_node;
 pub mod node;
 pub mod proto;
 pub mod quiescence;
 
 pub use codec::{CodecError, decode_state, decode_value, encode_state, encode_value};
+pub use fast_node::{
+    run_fast_cluster, run_fast_cluster_with_listener, run_fast_cluster_with_options,
+};
 pub use node::{
     ClusterRunOptions, owner_for_fp, run_cluster, run_cluster_with_listener,
     run_cluster_with_options,

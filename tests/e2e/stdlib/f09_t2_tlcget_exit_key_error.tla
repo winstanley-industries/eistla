@@ -1,0 +1,11 @@
+---- MODULE f09_t2_tlcget_exit_key_error ----
+EXTENDS TLC
+
+VARIABLE x
+
+Init == x = TLCGet("exit")
+
+Next == UNCHANGED x
+
+Inv == TRUE
+====

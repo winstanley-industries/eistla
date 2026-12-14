@@ -1,5 +1,6 @@
 //! Identifier types, source spans, and deterministic string/model-value interning.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -83,6 +84,8 @@ impl Span {
 struct InternInner {
     strings: Vec<String>,
     str_map: HashMap<String, StrId>,
+    utf16_raw: HashMap<StrId, Vec<u16>>,
+    utf16_raw_rev: HashMap<Vec<u16>, StrId>,
     atoms: Vec<String>,
     atom_map: HashMap<String, AtomId>,
 }
@@ -236,6 +239,93 @@ impl InternTable {
         guard.strings.len()
     }
 
+    /// Returns the number of currently interned model value atoms.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal lock is poisoned.
+    #[must_use]
+    pub fn atom_count(&self) -> usize {
+        let guard = self.inner.read().expect("intern table lock poisoned");
+        guard.atoms.len()
+    }
+
+    /// Interns a raw sequence of UTF-16 code units, preserving unpaired surrogates
+    /// without polluting the standard UTF-8 string map.
+    ///
+    /// Valid UTF-16 sequences are normalized directly via [`Self::intern_str`] with
+    /// zero extra overhead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u16::MAX` distinct strings are interned or if the
+    /// internal lock is poisoned.
+    #[must_use]
+    pub fn intern_utf16_raw(&self, units: &[u16]) -> StrId {
+        if let Ok(valid) = String::from_utf16(units) {
+            return self.intern_str(&valid);
+        }
+        {
+            let guard = self.inner.read().expect("intern table lock poisoned");
+            if let Some(&id) = guard.utf16_raw_rev.get(units) {
+                return id;
+            }
+        }
+        let mut guard = self.inner.write().expect("intern table lock poisoned");
+        if let Some(&id) = guard.utf16_raw_rev.get(units) {
+            return id;
+        }
+        let idx = u16::try_from(guard.strings.len()).expect("string table overflow");
+        let id = StrId(idx);
+        let lossy = String::from_utf16_lossy(units);
+        let key = units.to_vec();
+        guard.strings.push(lossy);
+        guard.utf16_raw.insert(id, key.clone());
+        guard.utf16_raw_rev.insert(key, id);
+        id
+    }
+
+    /// Returns the UTF-16 code-unit length of `id` (including unpaired surrogates).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is out of range or if the internal lock is poisoned.
+    #[must_use]
+    pub fn str_utf16_len(&self, id: StrId) -> usize {
+        let guard = self.inner.read().expect("intern table lock poisoned");
+        if let Some(raw) = guard.utf16_raw.get(&id) {
+            raw.len()
+        } else {
+            guard.strings[usize::from(id.0)].encode_utf16().count()
+        }
+    }
+
+    /// Returns the UTF-16 code units of `id` (preserving any unpaired surrogates).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is out of range or if the internal lock is poisoned.
+    #[must_use]
+    pub fn get_str_utf16(&self, id: StrId) -> Vec<u16> {
+        let guard = self.inner.read().expect("intern table lock poisoned");
+        if let Some(raw) = guard.utf16_raw.get(&id) {
+            raw.clone()
+        } else {
+            guard.strings[usize::from(id.0)].encode_utf16().collect()
+        }
+    }
+
+    /// Returns `true` if `id` contains an unpaired UTF-16 surrogate code unit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal lock is poisoned.
+    #[must_use]
+    pub fn has_unpaired_surrogate(&self, id: StrId) -> bool {
+        let guard = self.inner.read().expect("intern table lock poisoned");
+        guard.utf16_raw.contains_key(&id)
+    }
+
     /// Snapshots all interned model value names in ID order.
     ///
     /// # Panics
@@ -286,5 +376,56 @@ impl fmt::Display for AtomId {
 impl fmt::Display for StrId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "str#{}", self.0)
+    }
+}
+
+thread_local! {
+    static ACTIVE_INTERN_TABLE: RefCell<Option<InternTable>> = const { RefCell::new(None) };
+}
+
+/// Invokes `f` with the active thread-local [`InternTable`], if one is installed.
+pub fn with_active_intern<R>(f: impl FnOnce(&InternTable) -> R) -> Option<R> {
+    ACTIVE_INTERN_TABLE.with(|cell| {
+        let opt = cell.borrow().clone();
+        opt.as_ref().map(f)
+    })
+}
+
+/// RAII guard installing an [`InternTable`] on the current thread for `Str` character
+/// decomposition in `LazySet::Cross` membership checks, restoring the prior binding on drop.
+pub struct InternTableGuard {
+    prev: Option<InternTable>,
+}
+
+impl InternTableGuard {
+    /// Installs `intern` on the current thread, restoring the previous table on drop.
+    #[must_use]
+    pub fn push(intern: &InternTable) -> Self {
+        let prev = ACTIVE_INTERN_TABLE.with(|cell| cell.borrow_mut().replace(intern.clone()));
+        Self { prev }
+    }
+
+    /// Installs `intern` only if the current thread does not already share its backing storage.
+    #[must_use]
+    pub fn ensure(intern: &InternTable) -> Option<Self> {
+        let already = ACTIVE_INTERN_TABLE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|cur| cur.same_backing(intern))
+        });
+        if already {
+            None
+        } else {
+            Some(Self::push(intern))
+        }
+    }
+}
+
+impl Drop for InternTableGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_INTERN_TABLE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
     }
 }

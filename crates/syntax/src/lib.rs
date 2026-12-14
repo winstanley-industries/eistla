@@ -12,8 +12,8 @@ use std::fmt;
 use eistla_ir::ModuleId;
 
 pub use ast::Module;
-pub use cfg::{CfgParseError, parse_cfg};
-pub use lexer::{LexError, Token, TokenKind, lex_tla};
+pub use cfg::{CfgParseError, extract_embedded_cfg, extract_embedded_cfg_for, parse_cfg};
+pub use lexer::{LexError, ProofStepKind, ProofStepToken, Token, TokenKind, lex_tla};
 pub use parser::{ParseError, parse_tokens};
 
 /// Combined lex or parse error for a TLA+ source file.

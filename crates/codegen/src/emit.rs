@@ -80,9 +80,11 @@ impl Emitter<'_> {
         self.out.push_str(
             "#![allow(\n\
              \x20   clippy::all,\n\
+             \x20   clippy::pedantic,\n\
              \x20   dead_code,\n\
              \x20   non_snake_case,\n\
              \x20   unused_imports,\n\
+             \x20   unused_labels,\n\
              \x20   unused_mut,\n\
              \x20   unused_parens,\n\
              \x20   unused_variables,\n\
@@ -146,6 +148,7 @@ impl Emitter<'_> {
         self.out.push_str("];\n\n");
     }
 
+    #[allow(clippy::too_many_lines)]
     fn write_fast_only_spec_struct_and_trait(&mut self) {
         let sname = &self.struct_name;
         let _ = write!(
@@ -153,6 +156,7 @@ impl Emitter<'_> {
             r"/// Compiled TLA+ [`SpecEvaluator`] for `{root}` (fast arena backend).
 pub struct {sname} {{
     spec: Arc<CompiledSpec>,
+    fast_bridge: eistla_runtime::FastEvaluatorBridge,
     fallback: HirEvaluator,
 }}
 
@@ -160,8 +164,9 @@ impl {sname} {{
     /// Constructs a new compiled evaluator for `{root}`.
     pub fn new() -> Self {{
         let spec = Arc::new(build_compiled_spec());
+        let fast_bridge = eistla_runtime::FastEvaluatorBridge::new();
         let fallback = HirEvaluator::new(Arc::clone(&spec));
-        Self {{ spec, fallback }}
+        Self {{ spec, fast_bridge, fallback }}
     }}
 
     /// Returns a cloned [`Arc<CompiledSpec>`] for constructing [`eistla_runtime::RuntimeContext`].
@@ -190,6 +195,11 @@ impl SpecEvaluator for {sname} {{
         in_prime: bool,
         args: &[Value],
     ) -> EvalResult<Value> {{
+        if let Some(res) = self.fast_bridge.try_eval_op(
+            self, &self.spec, ctx, op, state, next_state, in_prime, args,
+        ) {{
+            return res;
+        }}
         self.fallback.eval_op(ctx, op, state, next_state, in_prime, args)
     }}
 
@@ -201,18 +211,32 @@ impl SpecEvaluator for {sname} {{
         next_state: Option<&[Option<Value>]>,
         in_prime: bool,
     ) -> EvalResult<Value> {{
+        if let Some(res) = self.fast_bridge.try_eval_hir(
+            self, &self.spec, ctx, expr, state, next_state, in_prime,
+        ) {{
+            return res;
+        }}
         self.fallback.eval_hir(ctx, expr, state, next_state, in_prime)
     }}
 
     fn eval_assume(&self, ctx: &dyn EvalContext, idx: usize) -> EvalResult<bool> {{
+        if let Some(res) = self.fast_bridge.try_eval_assume(self, &self.spec, ctx, idx) {{
+            return res;
+        }}
         self.fallback.eval_assume(ctx, idx)
     }}
 
     fn generate_init(&self, ctx: &dyn EvalContext, init_op: OpId) -> EvalResult<Vec<State>> {{
+        if let Some(res) = self.fast_bridge.try_generate_init(self, &self.spec, ctx, init_op) {{
+            return res;
+        }}
         self.fallback.generate_init(ctx, init_op)
     }}
 
     fn generate_init_expr(&self, ctx: &dyn EvalContext, expr: &HirExpr) -> EvalResult<Vec<State>> {{
+        if let Some(res) = self.fast_bridge.try_generate_init_expr(self, &self.spec, ctx, expr) {{
+            return res;
+        }}
         self.fallback.generate_init_expr(ctx, expr)
     }}
 
@@ -222,6 +246,20 @@ impl SpecEvaluator for {sname} {{
         next_op: OpId,
         state: &State,
     ) -> EvalResult<Vec<Transition>> {{
+        let mut out = Vec::new();
+        if let Some(res) = self.fast_bridge.try_generate_next_with(
+            self,
+            &self.spec,
+            ctx,
+            next_op,
+            state,
+            &mut |tr| {{
+                out.push(tr);
+                Ok(true)
+            }},
+        ) {{
+            return res.map(|()| out);
+        }}
         self.fallback.generate_next(ctx, next_op, state)
     }}
 
@@ -231,7 +269,51 @@ impl SpecEvaluator for {sname} {{
         expr: &HirExpr,
         state: &State,
     ) -> EvalResult<Vec<Transition>> {{
+        let mut out = Vec::new();
+        if let Some(res) = self.fast_bridge.try_generate_next_expr_with(
+            self,
+            &self.spec,
+            ctx,
+            expr,
+            state,
+            &mut |tr| {{
+                out.push(tr);
+                Ok(true)
+            }},
+        ) {{
+            return res.map(|()| out);
+        }}
         self.fallback.generate_next_expr(ctx, expr, state)
+    }}
+
+    fn generate_next_with(
+        &self,
+        ctx: &dyn EvalContext,
+        next_op: OpId,
+        state: &State,
+        sink: &mut dyn FnMut(Transition) -> EvalResult<bool>,
+    ) -> EvalResult<()> {{
+        if let Some(res) = self.fast_bridge.try_generate_next_with(
+            self, &self.spec, ctx, next_op, state, sink,
+        ) {{
+            return res;
+        }}
+        self.fallback.generate_next_with(ctx, next_op, state, sink)
+    }}
+
+    fn generate_next_expr_with(
+        &self,
+        ctx: &dyn EvalContext,
+        expr: &HirExpr,
+        state: &State,
+        sink: &mut dyn FnMut(Transition) -> EvalResult<bool>,
+    ) -> EvalResult<()> {{
+        if let Some(res) = self.fast_bridge.try_generate_next_expr_with(
+            self, &self.spec, ctx, expr, state, sink,
+        ) {{
+            return res;
+        }}
+        self.fallback.generate_next_expr_with(ctx, expr, state, sink)
     }}
 
     fn check_enabled(
@@ -240,6 +322,9 @@ impl SpecEvaluator for {sname} {{
         expr: &HirExpr,
         state: &State,
     ) -> EvalResult<bool> {{
+        if let Some(res) = self.fast_bridge.try_check_enabled(self, &self.spec, ctx, expr, state) {{
+            return res;
+        }}
         self.fallback.check_enabled(ctx, expr, state)
     }}
 
@@ -250,6 +335,11 @@ impl SpecEvaluator for {sname} {{
         state: &State,
         next_state: &State,
     ) -> EvalResult<bool> {{
+        if let Some(res) = self.fast_bridge.try_eval_action_bool(
+            self, &self.spec, ctx, expr, state, next_state,
+        ) {{
+            return res;
+        }}
         self.fallback.eval_action_bool(ctx, expr, state, next_state)
     }}
 }}

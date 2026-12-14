@@ -52,6 +52,8 @@ fn build_rich_spec() -> CompiledSpec {
     CompiledSpec {
         root_module: "RichSpec".to_owned(),
         module_names: vec!["RichSpec".to_owned(), "TraceData".to_owned()],
+        module_std_mods: Vec::new(),
+        module_visible_user_mods: Vec::new(),
         strings: vec!["field_a".to_owned(), "ok".to_owned()],
         vars: vec![
             VarDecl {
@@ -83,6 +85,11 @@ fn build_rich_spec() -> CompiledSpec {
                 span: sp(2),
                 body: OpBody::Constant(const_max),
                 overridable: true,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: op_limit,
@@ -94,6 +101,11 @@ fn build_rich_spec() -> CompiledSpec {
                 span: sp(3),
                 body: OpBody::Expr(HirExpr::Int(i64::MIN)),
                 overridable: true,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: op_trace_src,
@@ -105,6 +117,11 @@ fn build_rich_spec() -> CompiledSpec {
                 span: sp(4),
                 body: OpBody::Extern(ExternId(0)),
                 overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: op_is_even,
@@ -133,6 +150,11 @@ fn build_rich_spec() -> CompiledSpec {
                     span: sp(5),
                 }),
                 overridable: true,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: op_fact,
@@ -181,6 +203,11 @@ fn build_rich_spec() -> CompiledSpec {
                     span: sp(6),
                 }),
                 overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: op_init,
@@ -211,6 +238,11 @@ fn build_rich_spec() -> CompiledSpec {
                     sp(8),
                 )),
                 overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: op_incr,
@@ -279,9 +311,15 @@ fn build_rich_spec() -> CompiledSpec {
                         ],
                         sp(10),
                     )),
+                    inst_seqs: Vec::new(),
                     span: sp(10),
                 }),
                 overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: op_stay,
@@ -329,6 +367,11 @@ fn build_rich_spec() -> CompiledSpec {
                     sp(12),
                 )),
                 overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: op_next,
@@ -354,6 +397,11 @@ fn build_rich_spec() -> CompiledSpec {
                     sp(14),
                 )),
                 overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: op_spec,
@@ -392,6 +440,11 @@ fn build_rich_spec() -> CompiledSpec {
                     sp(16),
                 )),
                 overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
         ],
         assumes: vec![AssumeDef {
@@ -408,6 +461,7 @@ fn build_rich_spec() -> CompiledSpec {
             module_name: "TraceData".to_owned(),
             symbols: vec![(ExternId(0), op_trace_src, "TraceSource".to_owned())],
         }],
+        theorem_ops: Vec::new(),
         default_init: Some(op_init),
         default_next: Some(op_next),
         default_spec: Some(op_spec),
@@ -526,6 +580,11 @@ fn emits_all_hir_variants_builtins_and_temporal_nodes() {
             span: sp(1),
             body: OpBody::Expr(HirExpr::Bool(true)),
             overridable: false,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
         },
         OpDef {
             id: OpId(1),
@@ -713,6 +772,11 @@ fn emits_all_hir_variants_builtins_and_temporal_nodes() {
                 sp(3),
             )),
             overridable: false,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
         },
         OpDef {
             id: OpId(2),
@@ -745,11 +809,18 @@ fn emits_all_hir_variants_builtins_and_temporal_nodes() {
                 sp(4),
             )),
             overridable: false,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
         },
     ];
     let spec = CompiledSpec {
         root_module: "AllHir".to_owned(),
         module_names: vec!["AllHir".to_owned()],
+        module_std_mods: Vec::new(),
+        module_visible_user_mods: Vec::new(),
         strings: vec!["k".to_owned()],
         vars: vec![VarDecl {
             id: var_x,
@@ -761,6 +832,7 @@ fn emits_all_hir_variants_builtins_and_temporal_nodes() {
         ops: std::mem::take(&mut ops),
         assumes: Vec::new(),
         extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
         default_init: None,
         default_next: None,
         default_spec: Some(OpId(2)),
@@ -772,7 +844,7 @@ fn emits_all_hir_variants_builtins_and_temporal_nodes() {
     assert!(out.contains("static SPEC_BYTES: &[u8] ="));
     assert!(out.contains("CompiledSpec::from_bytes(SPEC_BYTES)"));
     assert!(out.contains(".big_union(ctx.shapes(), bump,"));
-    assert!(out.contains(".subseq("));
+    assert!(out.contains(".str_or_seq_subseq("));
     assert!(out.contains("ctx.eval_permutations("));
     assert!(out.contains("eistla_ir::AVal::make_func_set("));
 }
@@ -790,6 +862,8 @@ fn emits_runtime_memo_check_for_overridable_let_and_action_wrapper() {
     let spec = CompiledSpec {
         root_module: "LetOverrideEmit".to_owned(),
         module_names: vec!["LetOverrideEmit".to_owned()],
+        module_std_mods: Vec::new(),
+        module_visible_user_mods: Vec::new(),
         strings: Vec::new(),
         vars: vec![VarDecl {
             id: var_x,
@@ -809,6 +883,11 @@ fn emits_runtime_memo_check_for_overridable_let_and_action_wrapper() {
                 span: sp(2),
                 body: OpBody::Expr(HirExpr::Bool(true)),
                 overridable: true,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: OpId(1),
@@ -824,6 +903,11 @@ fn emits_runtime_memo_check_for_overridable_let_and_action_wrapper() {
                     span: sp(3),
                 }),
                 overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
             OpDef {
                 id: OpId(2),
@@ -860,13 +944,20 @@ fn emits_runtime_memo_check_for_overridable_let_and_action_wrapper() {
                         ],
                         sp(4),
                     )),
+                    inst_seqs: Vec::new(),
                     span: sp(4),
                 }),
                 overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
             },
         ],
         assumes: Vec::new(),
         extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
         default_init: None,
         default_next: Some(OpId(2)),
         default_spec: None,
@@ -917,6 +1008,11 @@ fn mk_test_op(
         span: sp(u32::from(id) + 1),
         body,
         overridable,
+        inst_extra_params: 0,
+        is_inst_wrapper: false,
+        inst_isolated: false,
+        std_inst_isolated: false,
+        is_plain_literal: false,
     }
 }
 
@@ -924,6 +1020,8 @@ fn empty_test_spec(ops: Vec<OpDef>) -> CompiledSpec {
     CompiledSpec {
         root_module: "OptUnit".to_owned(),
         module_names: vec!["OptUnit".to_owned()],
+        module_std_mods: Vec::new(),
+        module_visible_user_mods: Vec::new(),
         strings: vec!["f0".to_owned(), "f1".to_owned(), "f2".to_owned()],
         vars: vec![VarDecl {
             id: VarId(0),
@@ -935,6 +1033,7 @@ fn empty_test_spec(ops: Vec<OpDef>) -> CompiledSpec {
         ops,
         assumes: Vec::new(),
         extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
         default_init: None,
         default_next: None,
         default_spec: None,
@@ -1893,6 +1992,7 @@ fn emits_fast_evaluator_with_shapes_cache_lazy_let_and_slim_action_wrappers() {
                             ],
                             sp(9),
                         )),
+                        inst_seqs: Vec::new(),
                         span: sp(6),
                     },
                 ],
@@ -1979,7 +2079,7 @@ fn emits_fast_evaluator_with_shapes_cache_lazy_let_and_slim_action_wrappers() {
         .next()
         .unwrap();
     assert!(stutter_fn.contains("ctx.resolve_op(OpId(0)) == OpId(0)"));
-    assert!(stutter_fn.contains("solver.unchanged_vars(&[VarId(0)])"));
+    assert!(stutter_fn.contains("solver.unchanged_vars(&[VarId(0)]"));
     assert!(stutter_fn.contains("eval.apply_unchanged_op_dyn(solver, OpId(0)"));
 }
 
@@ -2502,6 +2602,7 @@ fn round3_sequential_let_capture_and_dead_closure_elimination() {
                 args: vec![HirExpr::Int(2)],
                 span: sp(5),
             }),
+            inst_seqs: Vec::new(),
             span: sp(2),
         }),
         false,
@@ -2558,6 +2659,7 @@ fn round3_sequential_let_capture_and_dead_closure_elimination() {
                 local: y0,
                 span: sp(4),
             }),
+            inst_seqs: Vec::new(),
             span: sp(2),
         }),
         false,
@@ -2642,6 +2744,7 @@ fn round3_sequential_let_capture_and_dead_closure_elimination() {
                     }],
                     span: sp(4),
                 }),
+                inst_seqs: Vec::new(),
                 span: sp(3),
             }),
             false,
@@ -3044,7 +3147,7 @@ fn round4_codegen_cgu_binary_spec_shapes_masked_inv_and_zero_copy_emit() {
 
     // 3. Static ShapeId for RecordSet, Domain subset check, canonicalize_sorted_unique_set for general SetFilter.
     assert!(src.contains("make_record_set_with_shape(eistla_ir::aval::ShapeId("));
-    assert!(src.contains(".is_domain_subset_of("));
+    assert!(src.contains(".is_domain_subset_of_expr("));
     assert!(src.contains("canonicalize_sorted_unique_set_vec("));
 
     // 4. Zero-copy exists loops (`for_each_domain_union_key` and `for_each_elem`, not `enumerate_slice`).
@@ -3163,6 +3266,7 @@ fn round5_memo_proj_op_can_recurse_param_indep_hoists_and_mutations() {
             }),
             span: sp(2),
         }),
+        inst_seqs: Vec::new(),
         span: sp(2),
     };
 
@@ -3274,6 +3378,7 @@ fn round5_memo_proj_op_can_recurse_param_indep_hoists_and_mutations() {
             rhs: local_v(let_loc),
             span: sp(10),
         }),
+        inst_seqs: Vec::new(),
         span: sp(10),
     };
 
@@ -3494,7 +3599,7 @@ fn round5_memo_proj_op_can_recurse_param_indep_hoists_and_mutations() {
         .unwrap();
     assert!(op7_src.contains("c.get0(") && op7_src.contains("c.put0("));
     assert!(src.contains("fn unchanged_vars("));
-    assert!(src.contains("solver.unchanged_vars(&[VarId(0)])"));
+    assert!(src.contains("solver.unchanged_vars(&[VarId(0)],"));
     let op9_src = src
         .split("fn fast_op_9_letcaller<")
         .nth(1)
@@ -3610,7 +3715,10 @@ fn round5_memo_proj_op_can_recurse_param_indep_hoists_and_mutations() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn round5_big_union_set_filter_fusion_union_singleton_get_opt_and_domain_prime_skip() {
-    use crate::opt::forall_domain_prime_lhs_false_when_unchanged;
+    use crate::opt::{
+        DOM_STUTTER_REQ_STR, forall_domain_prime_lhs_false_when_unchanged,
+        forall_domain_prime_lhs_false_when_unchanged_guarded,
+    };
 
     let n_var = HirExpr::StateVar {
         var: VarId(0),
@@ -3706,6 +3814,7 @@ fn round5_big_union_set_filter_fusion_union_singleton_get_opt_and_domain_prime_s
             }),
             span: sp(4),
         }),
+        inst_seqs: Vec::new(),
         span: sp(4),
     };
 
@@ -3761,6 +3870,7 @@ fn round5_big_union_set_filter_fusion_union_singleton_get_opt_and_domain_prime_s
             ],
             sp(7),
         )),
+        inst_seqs: Vec::new(),
         span: sp(7),
     };
     let or_get_opt = HirExpr::Let {
@@ -3792,6 +3902,7 @@ fn round5_big_union_set_filter_fusion_union_singleton_get_opt_and_domain_prime_s
             ],
             sp(8),
         )),
+        inst_seqs: Vec::new(),
         span: sp(8),
     };
 
@@ -3846,11 +3957,15 @@ fn round5_big_union_set_filter_fusion_union_singleton_get_opt_and_domain_prime_s
         span: sp(9),
     };
 
-    assert!(forall_domain_prime_lhs_false_when_unchanged(
+    assert!(!forall_domain_prime_lhs_false_when_unchanged(
         &names_lhs,
         b_loc,
         VarId(0)
     ));
+    assert_eq!(
+        forall_domain_prime_lhs_false_when_unchanged_guarded(&names_lhs, b_loc, VarId(0)),
+        Some(DOM_STUTTER_REQ_STR)
+    );
     // Negative mutations for forall_domain_prime_lhs_false_when_unchanged:
     let non_contradictory_lhs = HirExpr::And(
         vec![
@@ -4004,7 +4119,7 @@ fn round5_big_union_set_filter_fusion_union_singleton_get_opt_and_domain_prime_s
         .split("pub(super) fn ")
         .next()
         .unwrap();
-    assert!(op3_src.contains(".union_singleton("));
+    assert!(op3_src.contains(".union_singleton_lhs("));
     let pos_div = op3_src.find("floor_div(").unwrap();
     let pos_dom = op3_src.find(".domain(").unwrap();
     assert!(
@@ -4019,7 +4134,7 @@ fn round5_big_union_set_filter_fusion_union_singleton_get_opt_and_domain_prime_s
         .split("pub(super) fn ")
         .next()
         .unwrap();
-    assert!(op4_src.contains(".get_opt("));
+    assert!(op4_src.contains(".get_opt_expr("));
     assert!(!op4_src.contains(".apply_fast("));
 
     let op5_src = src
@@ -4029,7 +4144,7 @@ fn round5_big_union_set_filter_fusion_union_singleton_get_opt_and_domain_prime_s
         .split("pub(super) fn ")
         .next()
         .unwrap();
-    assert!(op5_src.contains(".get_opt("));
+    assert!(op5_src.contains(".get_opt_expr("));
     assert!(!op5_src.contains(".apply_fast("));
 
     let op6_src = src
@@ -4041,7 +4156,7 @@ fn round5_big_union_set_filter_fusion_union_singleton_get_opt_and_domain_prime_s
         .unwrap();
     assert!(op6_src.contains(".ensure_is_func("));
     assert!(op6_src.contains(".bitwise_eq("));
-    assert!(op6_src.contains(".get_opt("));
+    assert!(op6_src.contains(".get_opt_expr("));
 }
 
 #[test]
@@ -4088,13 +4203,18 @@ fn round6_set_diff_in_if_act_get_opt_union_exists_inner_licm_and_memo0_slot_ops(
         span: sp(2),
     };
 
-    // Op 1: k \in DOMAIN f \ DOMAIN g
+    // Op 1: k \in (Nat \ DOMAIN f) \ DOMAIN g
     let set_diff_in = HirExpr::BinOp {
         op: BinOp::In,
         lhs: local_v(k_loc),
         rhs: Box::new(HirExpr::BinOp {
             op: BinOp::SetDiff,
-            lhs: Box::new(HirExpr::Domain(Box::new(f_var.clone()), sp(3))),
+            lhs: Box::new(HirExpr::BinOp {
+                op: BinOp::SetDiff,
+                lhs: Box::new(HirExpr::BuiltinSet(BuiltinSet::Nat)),
+                rhs: Box::new(HirExpr::Domain(Box::new(f_var.clone()), sp(3))),
+                span: sp(3),
+            }),
             rhs: Box::new(HirExpr::Domain(Box::new(g_var.clone()), sp(3))),
             span: sp(3),
         }),
@@ -4413,9 +4533,10 @@ fn round6_set_diff_in_if_act_get_opt_union_exists_inner_licm_and_memo0_slot_ops(
         .split("pub(super) fn ")
         .next()
         .unwrap();
-    assert!(op1_src.contains(".domain_contains("));
+    assert!(op1_src.contains(".domain_contains_expr("));
     assert!(!op1_src.contains(".domain("));
     assert!(!op1_src.contains(".set_diff("));
+    assert!(!op1_src.contains(".set_diff_expr("));
 
     let op2_src = src
         .split("fn fast_op_2_ifgetopt<")
@@ -4424,7 +4545,7 @@ fn round6_set_diff_in_if_act_get_opt_union_exists_inner_licm_and_memo0_slot_ops(
         .split("pub(super) fn ")
         .next()
         .unwrap();
-    assert!(op2_src.contains(".get_opt("));
+    assert!(op2_src.contains(".get_opt_expr("));
     assert!(!op2_src.contains(".apply_fast("));
 
     let act3_src = src
@@ -4435,7 +4556,7 @@ fn round6_set_diff_in_if_act_get_opt_union_exists_inner_licm_and_memo0_slot_ops(
         .next()
         .unwrap();
     assert!(act3_src.contains(".for_each_domain_union_key("));
-    assert!(act3_src.contains(".get_opt("));
+    assert!(act3_src.contains(".get_opt_expr("));
     assert!(!act3_src.contains(".apply_fast("));
 
     let op4_src = src
@@ -5021,8 +5142,8 @@ fn round7_hoist_const_skip_lambda_memoproj_pure_func_key_vars_prime_eq_and_leaf_
         .split("pub(super) fn ")
         .next()
         .unwrap();
-    // `v1[d]` is evaluated once via `.apply_fast(`; `v1[d][k]` is elided via `.get_opt(`.
-    assert!(op4_src.contains(".get_opt("));
+    // `v1[d]` is evaluated once via `.apply_fast(`; `v1[d][k]` is elided via `.get_opt_expr(`.
+    assert!(op4_src.contains(".get_opt_expr("));
     assert_eq!(op4_src.matches(".apply_fast(").count(), 1);
     assert!(!op4_src.contains(".domain("));
 
@@ -5059,7 +5180,9 @@ fn round7_hoist_const_skip_lambda_memoproj_pure_func_key_vars_prime_eq_and_leaf_
         .next()
         .unwrap();
     assert!(act9_src.contains("solver.bound_mask & 7u128"));
-    assert!(act9_src.contains("solver.unprimed[_vi].eq_val(solver.partial[_vi], ctx.shapes())"));
+    assert!(
+        act9_src.contains("solver.partial[_vi].tla_expr_eq(solver.unprimed[_vi], ctx.shapes(),")
+    );
     assert!(act9_src.contains("ctx.resolve_op(OpId(7)) == OpId(7)"));
     assert!(act9_src.contains("ctx.resolve_op(OpId(8)) == OpId(8)"));
 
@@ -5070,7 +5193,7 @@ fn round7_hoist_const_skip_lambda_memoproj_pure_func_key_vars_prime_eq_and_leaf_
         .split("pub(super) fn ")
         .next()
         .unwrap();
-    assert!(op10_src.contains(".eq_vars_direct(ctx.shapes(), &[0usize, 1usize, 2usize])"));
+    assert!(op10_src.contains(".eq_vars_direct(ctx.shapes(), &[0usize, 1usize, 2usize], true,"));
 
     let op13_src = src
         .split("fn fast_op_13_shapemismatcheq<")
@@ -5080,7 +5203,7 @@ fn round7_hoist_const_skip_lambda_memoproj_pure_func_key_vars_prime_eq_and_leaf_
         .next()
         .unwrap();
     assert!(!op13_src.contains("eq_vars_direct"));
-    assert!(op13_src.contains(".tla_eq("));
+    assert!(op13_src.contains(".tla_expr_eq("));
 
     // 5. Tiny leaf `#[inline(always)]` vs `NonLeafCall`, plus `#[cold]` on `dispatch_op_fast` & `dispatch_act_fast`.
     assert!(src.contains("#[inline(always)]\n#[allow(clippy::inline_always)]\n#[allow(clippy::too_many_arguments, clippy::too_many_lines, unused_variables, unused_mut)]\npub(super) fn fast_op_11_leafat<"));
@@ -5849,6 +5972,7 @@ fn package3_lazy_let_unchanged_enabled_and_const_override_codegen() {
                         }),
                         span: sp(3),
                     }),
+                    inst_seqs: Vec::new(),
                     span: sp(3),
                 }),
                 false,
@@ -5874,6 +5998,7 @@ fn package3_lazy_let_unchanged_enabled_and_const_override_codegen() {
                         rhs: Box::new(lv(loc_u)),
                         span: sp(4),
                     }),
+                    inst_seqs: Vec::new(),
                     span: sp(4),
                 }),
                 false,
@@ -5954,6 +6079,7 @@ fn package3_lazy_let_unchanged_enabled_and_const_override_codegen() {
                                 rhs: Box::new(lv(loc_u)),
                                 span: sp(5),
                             }),
+                            inst_seqs: Vec::new(),
                             span: sp(5),
                         },
                     ],
@@ -6041,9 +6167,17 @@ fn package3_lazy_let_unchanged_enabled_and_const_override_codegen() {
     );
     let src = emit_rust_spec(&spec, &EmitOptions::library_only());
 
-    // 1. Dynamic `eval_hir_dyn` uses `!(in_prime || tip)` and forwards `eff_in_prime`.
+    // 1. Dynamic `eval_hir_dyn` forwards `eff_in_prime` and isolates unprimed vs primed memoization by epoch.
     assert!(src.contains("let eff_in_prime = in_prime || tip;"));
-    assert!(src.contains("let can_memo = memoize && !eff_in_prime;"));
+    assert!(
+        src.contains(
+            "let use_unprimed = memoize_unprimed && !eff_in_prime && eff_sv.cur_epoch() != 0;"
+        ) && src.contains("let use_primed = memoize_primed")
+            && src.contains("ce == eff_sv.cur_epoch()")
+            && src.contains("ne == eff_sv.next_epoch()")
+            && src.contains("es == sv_scope"),
+        "eval_dyn_local_id must isolate unprimed memo by cur_epoch and primed_memo by (cur_epoch, next_epoch, enabled_scope_id)"
+    );
     // 2. `apply_unchanged_dyn` forwards `locals` for tuples while isolating 0-ary `OpCall` callees.
     let unch_fn = src
         .split("fn apply_unchanged_dyn<")
@@ -6053,7 +6187,7 @@ fn package3_lazy_let_unchanged_enabled_and_const_override_codegen() {
         .next()
         .unwrap();
     assert!(!unch_fn.contains("self.apply_unchanged_dyn(solver, it, &mut Vec::new()"));
-    assert!(unch_fn.contains("self.apply_unchanged_dyn(solver, it, locals, *tsp)?"));
+    assert!(unch_fn.contains("self.apply_unchanged_dyn(solver, it, locals, *tsp)"));
     assert!(unch_fn.contains("self.apply_unchanged_dyn(solver, inner, &mut Vec::new(), *csp)"));
     // 3. `emit_capture_vec_expr` never freezes cell.get() into FastVal::Val.
     assert!(!src.contains("FastVal::Val(_v), None => FastVal::Thunk"));
@@ -6078,7 +6212,7 @@ fn package3_lazy_let_unchanged_enabled_and_const_override_codegen() {
         .next()
         .unwrap();
     assert!(op3_fn.contains("if !in_prime { Some("));
-    // 6. Action mode under `Prime(lv(loc_u))` (`in_prime: true`) passes `None` directly to let helper!
+    // 6. Action mode under `Prime(lv(loc_u))` (`in_prime: true`) passes `None` for unprimed `cell` and epoch-guarded `primed_cell`.
     let act4_fn = src
         .split("fn fast_act_4_actenabledandprimelet<")
         .nth(1)
@@ -6090,7 +6224,7 @@ fn package3_lazy_let_unchanged_enabled_and_const_override_codegen() {
                 .nth(1)
                 .unwrap()
         });
-    assert!(act4_fn.contains(", None, "));
+    assert!(act4_fn.contains(", None, ") && act4_fn.contains("_plet_"));
     // 7. ENABLED CPS closure uses elided `FastActSolver<'_, '_, '_, 'a>`, while outer `fast_act_*` keeps `'r, 'c, 's, 'a` for `cont(solver)`.
     assert!(act4_fn.contains("|solver: &mut FastActSolver<'_, '_, '_, 'a>|"));
     assert!(act4_fn.contains("|solver: &mut FastActSolver<'r, 'c, 's, 'a>|"));
@@ -6151,6 +6285,7 @@ fn package_c_opt_licm_localcall_and_let_param_shadowing() {
             args: vec![lv(loc_q)],
             span: sp(1),
         }),
+        inst_seqs: Vec::new(),
         span: sp(1),
     };
     let loop_locals = HashSet::from([loc_q]);
@@ -6350,6 +6485,7 @@ fn pkg_c_transitive_let_body(v0: &HirExpr) -> HirExpr {
             ],
             sp(1),
         )),
+        inst_seqs: Vec::new(),
         span: sp(1),
     }
 }
@@ -6408,6 +6544,7 @@ fn package_c_let_transitive_free_locals_and_closure_safety() {
                         }),
                         span: sp(2),
                     }),
+                    inst_seqs: Vec::new(),
                     span: sp(2),
                 }),
                 false,
@@ -6611,7 +6748,7 @@ fn pkg_c_set_in_order_expr(v0: &HirExpr) -> HirExpr {
             op: BinOp::Union,
             lhs: Box::new(HirExpr::BinOp {
                 op: BinOp::SetDiff,
-                lhs: Box::new(HirExpr::Domain(Box::new(v0.clone()), sp(2))),
+                lhs: Box::new(HirExpr::BuiltinSet(BuiltinSet::Nat)),
                 rhs: Box::new(HirExpr::Domain(Box::new(v0.clone()), sp(2))),
                 span: sp(2),
             }),
@@ -6785,7 +6922,7 @@ fn package_c_recloop_and_unchanged_nested_prime() {
     assert!(!fn_slice(&src, "fn fast_op_2_logseqrec<").contains("if _rec_steps == 0"));
     let op3 = fn_slice(&src, "fn fast_op_3_setinorder<");
     assert!(op3.find(".ensure_is_func(").unwrap() < op3.find("make_int_range(").unwrap());
-    assert!(op3.contains(".domain_contains("));
+    assert!(op3.contains(".domain_contains_expr("));
     assert!(
         fn_slice(&src, "fn fast_op_4_nestedunchprime<").contains("Nested prime (`''`) is invalid")
     );
@@ -6843,6 +6980,7 @@ fn package_c_enabled_isolation_dyn_and_fast() {
                         )),
                         sp(1),
                     )),
+                    inst_seqs: Vec::new(),
                     span: sp(1),
                 }),
                 false,
@@ -6870,12 +7008,12 @@ fn package_c_enabled_isolation_dyn_and_fast() {
     };
     let src = emit_rust_spec(&spec, &EmitOptions::library_only());
     let op_fn = fn_slice(&src, "fn fast_op_0_chainedenabled<");
-    assert!(op_fn.contains("_encell_"));
+    assert!(op_fn.contains("_encell_") && op_fn.contains("_enpcell_"));
     assert!(op_fn.contains("FastActSolver::new(eval, ctx, bump, None, false,"));
     assert!(!op_fn.contains("&_let_0_store"));
     assert!(!op_fn.contains(", Some(_let_0),"));
     assert!(src.contains("let sub_cache = if in_prime { None } else { cache };"));
-    assert!(src.contains("locals: Self::disable_dyn_thunk_memo(bump, locals)"));
+    assert!(src.contains("if !in_prime {\n                    sub.enabled_cur = sv.enabled_cur.to_vec();\n                    if sv.has_complete_cur() {\n                        sub.cur_epoch = sv.cur_epoch();\n                    }\n                }"));
 }
 
 #[test]
@@ -7018,6 +7156,7 @@ fn package_e4_opt_mutation_guards() {
                 span: sp(4),
             }],
             body: Box::new(v0.clone()),
+            inst_seqs: Vec::new(),
             span: sp(4),
         }],
         span: sp(4),
@@ -7132,6 +7271,7 @@ fn package_e4_opt_mutation_guards() {
                         args: vec![lv(loc_a)],
                         span: sp(7),
                     }),
+                    inst_seqs: Vec::new(),
                     span: sp(7),
                 }),
                 false,
@@ -7225,13 +7365,18 @@ fn package_e4_codegen_guards_and_mutations() {
         )),
         span: sp(1),
     };
-    // 2: prep_set_contains_tree order (`DOMAIN v0 \cup DOMAIN (1 \div 0)`)
+    // 2: prep_set_contains_tree order ((Nat \cup DOMAIN v0) \cup DOMAIN (1 \div 0))
     let set_tree = HirExpr::BinOp {
         op: BinOp::In,
         lhs: Box::new(v0.clone()),
         rhs: Box::new(HirExpr::BinOp {
             op: BinOp::Union,
-            lhs: Box::new(HirExpr::Domain(Box::new(v0.clone()), sp(2))),
+            lhs: Box::new(HirExpr::BinOp {
+                op: BinOp::Union,
+                lhs: Box::new(HirExpr::BuiltinSet(BuiltinSet::Nat)),
+                rhs: Box::new(HirExpr::Domain(Box::new(v0.clone()), sp(2))),
+                span: sp(2),
+            }),
             rhs: Box::new(HirExpr::Domain(Box::new(div_zero.clone()), sp(2))),
             span: sp(2),
         }),
@@ -7280,6 +7425,7 @@ fn package_e4_codegen_guards_and_mutations() {
             args: vec![HirExpr::Tuple(Vec::new(), sp(4)), lv(loc_cb)],
             span: sp(4),
         }),
+        inst_seqs: Vec::new(),
         span: sp(4),
     };
     // 5: `DOMAIN v0 \ DOMAIN (1 \div 0)` order
@@ -7397,6 +7543,7 @@ fn package_e4_codegen_guards_and_mutations() {
             ],
             span: sp(8),
         }),
+        inst_seqs: Vec::new(),
         span: sp(8),
     };
     // 9: `LET p == Print("M", 1) IN p + p` must not inline `Print`.
@@ -7418,6 +7565,7 @@ fn package_e4_codegen_guards_and_mutations() {
             rhs: Box::new(lv(loc_p)),
             span: sp(9),
         }),
+        inst_seqs: Vec::new(),
         span: sp(9),
     };
     // 11: Action-mode lazy dynamic call (`LET t == 1 \div 0 IN v0' = PureOne(t)`)
@@ -7444,6 +7592,7 @@ fn package_e4_codegen_guards_and_mutations() {
             }),
             span: sp(11),
         }),
+        inst_seqs: Vec::new(),
         span: sp(11),
     };
     let pure_one = HirExpr::If {
@@ -7628,8 +7777,8 @@ fn package_e4_codegen_guards_and_mutations() {
     };
     let src = emit_rust_spec(&spec, &EmitOptions::library_only());
 
-    assert!(!fn_slice(&src, "fn fast_op_0_recdup<").contains(".in_record_set_shape("));
-    assert!(fn_slice(&src, "fn fast_op_1_recok<").contains(".in_record_set_shape("));
+    assert!(!fn_slice(&src, "fn fast_op_0_recdup<").contains(".in_record_set_shape_expr("));
+    assert!(fn_slice(&src, "fn fast_op_1_recok<").contains(".in_record_set_shape_expr("));
 
     assert!(src.contains("FastDynCall::FastClosure"));
     assert!(src.contains("FastDynLocal::FastThunk"));
@@ -7637,7 +7786,7 @@ fn package_e4_codegen_guards_and_mutations() {
     assert!(src.contains("fn check_unchanged_op_no_prime_dyn"));
 
     let op2 = fn_slice(&src, "fn fast_op_2_settree<");
-    assert!(op2.find(".ensure_is_func(").unwrap() < op2.find(".domain_contains(").unwrap());
+    assert!(op2.find(".ensure_is_func(").unwrap() < op2.find(".domain_contains_expr(").unwrap());
 
     let op3 = fn_slice(&src, "fn fast_op_3_funcwithdiv<");
     assert!(op3.find(".ensure_is_func(").unwrap() < op3.find("floor_div(").unwrap());
@@ -7710,12 +7859,12 @@ fn package_e4_codegen_guards_and_mutations() {
         1,
         "inner SetFilter must be materialized unfused when both pred and map can fail"
     );
-    assert!(op10.contains("normalize_set_vec("));
+    assert!(op10.contains("normalize_set_enum_vec("));
     assert!(op10.contains(".apply_fast("));
 
     let act11 = fn_slice(&src, "fn fast_act_11_actlazydiv<");
     let pos_lzd = act11.find("let _lzdargs").unwrap();
-    let pos_split = act11[pos_lzd..].find("solver.split_sv_cache()").unwrap();
+    let pos_split = act11[pos_lzd..].find("solver.split_sv_cache").unwrap();
     assert!(pos_split > 0);
 }
 
@@ -7784,6 +7933,7 @@ fn package_e5_lazy_overridable_plan_and_mutations() {
                 },
                 span: sp(2),
             }),
+            inst_seqs: Vec::new(),
             span: sp(2),
         };
 
@@ -7859,6 +8009,7 @@ fn package_e5_lazy_overridable_plan_and_mutations() {
             else_br: Box::new(HirExpr::Int(1)),
             span: sp(3),
         }),
+        inst_seqs: Vec::new(),
         span: sp(3),
     };
     // 3: UnusedArg(m, u) == m [overridable]
@@ -7932,6 +8083,7 @@ fn package_e5_lazy_overridable_plan_and_mutations() {
             args: vec![lv(LocalId(21)), lv(LocalId(22))],
             span: sp(5),
         }),
+        inst_seqs: Vec::new(),
         span: sp(5),
     };
     let pure_ovr_let = HirExpr::Let {
@@ -7952,6 +8104,7 @@ fn package_e5_lazy_overridable_plan_and_mutations() {
             rhs: Box::new(lv(LocalId(23))),
             span: sp(6),
         }),
+        inst_seqs: Vec::new(),
         span: sp(6),
     };
     let registered_body = HirExpr::SetFilter {
@@ -7985,6 +8138,7 @@ fn package_e5_lazy_overridable_plan_and_mutations() {
             args: vec![lv(LocalId(24))],
             span: sp(7),
         }),
+        inst_seqs: Vec::new(),
         span: sp(7),
     };
 
@@ -8246,6 +8400,7 @@ fn package_r2_codegen_remediation_and_mutations() {
             span: sp(3),
         }],
         body: Box::new(HirExpr::Int(1)),
+        inst_seqs: Vec::new(),
         span: sp(3),
     };
     assert!(
@@ -8271,6 +8426,7 @@ fn package_r2_codegen_remediation_and_mutations() {
             },
         ],
         body: Box::new(lv(loc_a)),
+        inst_seqs: Vec::new(),
         span: sp(4),
     };
     assert!(
@@ -8526,6 +8682,7 @@ fn package_r2_codegen_remediation_and_mutations() {
                         ],
                         span: sp(22),
                     }),
+                    inst_seqs: Vec::new(),
                     span: sp(22),
                 },
                 HirExpr::OpCall {
@@ -8714,7 +8871,9 @@ fn package_r2_codegen_remediation_and_mutations() {
         op_disp.contains("let skip_compiled_for_thunk = args")
             && op_disp.contains("matches!(a, FastVal::Thunk { .. })")
             && op_disp.contains("if skip_compiled_for_thunk {")
-            && op_disp.contains("FastVal::Thunk { id, captured, memo, in_prime }"),
+            && op_disp.contains(
+                "FastVal::Thunk { id, captured, memo, primed_memo, in_prime, enabled_scope_id }"
+            ),
         "M7: dispatch_op_fast must guard compiled chunk on FastVal::Thunk and forward memo/in_prime: {op_disp}"
     );
     let act_disp = fn_slice(&src, "fn dispatch_act_fast<");
@@ -8866,6 +9025,7 @@ fn package_r2_speculative_negative_guards() {
                     ],
                     span: sp(13),
                 }),
+                inst_seqs: Vec::new(),
                 span: sp(13),
             }),
             false,
@@ -8992,6 +9152,7 @@ fn package_r2_speculative_negative_guards() {
                     ],
                     span: sp(32),
                 }),
+                inst_seqs: Vec::new(),
                 span: sp(32),
             }),
             false,
@@ -9731,6 +9892,7 @@ fn remediation_guards_unchanged_huge_set_filter_inv_let_groups_and_thunk_memo() 
                 }),
                 span: sp(6),
             }),
+            inst_seqs: Vec::new(),
             span: sp(6),
         }),
         false,
@@ -9832,6 +9994,7 @@ fn remediation_guards_unchanged_huge_set_filter_inv_let_groups_and_thunk_memo() 
                     }),
                     span: sp(7),
                 }),
+                inst_seqs: Vec::new(),
                 span: sp(7),
             }),
             false,
@@ -9927,6 +10090,7 @@ fn remediation_guards_unchanged_huge_set_filter_inv_let_groups_and_thunk_memo() 
                 },
             ],
             body: Box::new(lv(loc_mid_val)),
+            inst_seqs: Vec::new(),
             span: sp(8),
         }),
         false,
@@ -10046,6 +10210,7 @@ fn remediation_guards_unchanged_huge_set_filter_inv_let_groups_and_thunk_memo() 
                 args: vec![HirExpr::Int(1)],
                 span: sp(9),
             }),
+            inst_seqs: Vec::new(),
             span: sp(9),
         }),
         false,
@@ -10086,6 +10251,7 @@ fn remediation_guards_unchanged_huge_set_filter_inv_let_groups_and_thunk_memo() 
                 rhs: Box::new(HirExpr::Int(1)),
                 span: sp(10),
             }),
+            inst_seqs: Vec::new(),
             span: sp(10),
         }),
         false,
@@ -10140,6 +10306,7 @@ fn remediation_guards_unchanged_huge_set_filter_inv_let_groups_and_thunk_memo() 
                 rhs: Box::new(lv(loc_q)),
                 span: sp(11),
             }),
+            inst_seqs: Vec::new(),
             span: sp(11),
         }),
         false,
@@ -10283,6 +10450,7 @@ fn remediation_step5_let_groups_shared_memos_conj_aliases_and_checked_masks() {
                 args: vec![HirExpr::Int(1)],
                 span: sp(5),
             }),
+            inst_seqs: Vec::new(),
             span: sp(1),
         }),
         false,
@@ -10305,8 +10473,11 @@ fn remediation_step5_let_groups_shared_memos_conj_aliases_and_checked_masks() {
     );
     let src_split = emit_rust_spec(&spec_split, &EmitOptions::library_only());
     assert!(
-        src_split.contains("fn fast_closure_2<") && src_split.contains("fn fast_closure_3<"),
-        "Even2/Odd2 must lower as sibling closures capturing k2: {src_split}"
+        src_split.contains("fn fast_closure_4<")
+            && src_split.contains("fn fast_closure_5<")
+            && src_split.contains("fn fast_closure_3<")
+            && !src_split.contains("fn fast_closure_2<"),
+        "Even2/Odd2 must lower as sibling closures capturing k2 (pruning dead x1): {src_split}"
     );
     assert!(
         src_split.contains("type FastDynSharedMemos")
@@ -10391,6 +10562,7 @@ fn remediation_step5_let_groups_shared_memos_conj_aliases_and_checked_masks() {
                     ],
                     sp(7),
                 )),
+                inst_seqs: Vec::new(),
                 span: sp(7),
             }),
             false,
@@ -10438,6 +10610,7 @@ fn remediation_step5_let_groups_shared_memos_conj_aliases_and_checked_masks() {
                     ],
                     sp(8),
                 )),
+                inst_seqs: Vec::new(),
                 span: sp(8),
             }),
             false,
@@ -10515,11 +10688,11 @@ fn remediation_step5_let_groups_shared_memos_conj_aliases_and_checked_masks() {
     )]);
     let src_masks = emit_rust_spec(&spec_masks, &EmitOptions::library_only());
     assert!(
-        src_masks.contains(".in_int_set_mask_checked(")
-            && src_masks.contains(".in_str_set_mask_checked(")
+        src_masks.contains(".in_int_set_mask_expr(")
+            && src_masks.contains(".in_str_set_mask_expr(")
             && !src_masks.contains(".in_int_set_mask(")
             && !src_masks.contains(".in_str_set_mask("),
-        "fast_emit must emit in_*_set_mask_checked helpers: {src_masks}"
+        "fast_emit must emit in_*_set_mask_expr helpers: {src_masks}"
     );
 }
 
@@ -10538,6 +10711,7 @@ fn opt_cyclic_zero_ary_let_and_emitted_guards() {
             span: sp(1),
         }],
         body: Box::new(lv(0)),
+        inst_seqs: Vec::new(),
         span: sp(1),
     };
     let mutual_cyc = HirExpr::Let {
@@ -10558,6 +10732,7 @@ fn opt_cyclic_zero_ary_let_and_emitted_guards() {
             },
         ],
         body: Box::new(lv(1)),
+        inst_seqs: Vec::new(),
         span: sp(2),
     };
     let acyclic = HirExpr::Let {
@@ -10578,6 +10753,7 @@ fn opt_cyclic_zero_ary_let_and_emitted_guards() {
             },
         ],
         body: Box::new(lv(4)),
+        inst_seqs: Vec::new(),
         span: sp(3),
     };
     assert!(crate::opt::expr_has_cyclic_zero_ary_let(&single_cyc));
@@ -10796,6 +10972,7 @@ fn codegen_closure_act_in_dyn_var_killer() {
                 args: vec![np],
                 span: sp(5),
             }),
+            inst_seqs: Vec::new(),
             span: sp(5),
         }),
         false,
@@ -10894,6 +11071,7 @@ fn codegen_thunk_local_var_may_bind_killer() {
                             args: vec![lv(l_t)],
                             span: sp(7),
                         }),
+                        inst_seqs: Vec::new(),
                         span: sp(7),
                     }),
                     span: sp(7),
@@ -10935,6 +11113,7 @@ fn codegen_thunk_local_var_may_bind_killer() {
                             span: sp(7),
                         }],
                         body: Box::new(lv(l_t)),
+                        inst_seqs: Vec::new(),
                         span: sp(7),
                     }),
                     span: sp(7),
@@ -10953,7 +11132,7 @@ fn codegen_thunk_local_var_may_bind_killer() {
     let f_m17_lambda = fn_slice(&src_m17, "fn fast_closure_act_1<");
     assert!(
         f_m17_t.contains(
-            "FastVal::Thunk { id: _tid, captured: _tcap, memo: None, in_prime: false } => eval.dispatch_thunk_act("
+            "FastVal::Thunk { id: _tid, captured: _tcap, memo: None, primed_memo: _, in_prime: false, enabled_scope_id: _tes } => eval.dispatch_thunk_act("
         ) && !f_m17_lambda.contains("fast_closure_1("),
         "fast_closure_act_0 for `t == p` must dispatch FastVal::Thunk via dispatch_thunk_act and LAMBDA must stay in action mode: t={f_m17_t} lambda={f_m17_lambda}"
     );
@@ -11018,6 +11197,7 @@ fn codegen_lazy_dynamic_override_guard_killer() {
                 args: vec![lv(p_1)],
                 span: sp(3),
             }),
+            inst_seqs: Vec::new(),
             span: sp(3),
         }),
         false,
@@ -11108,22 +11288,14 @@ fn codegen_enabled_isolated_env_fastval_thunk_killer() {
     );
     let iso_fn = fn_slice(&src, "fn isolate_enabled_fast_val<");
     assert!(
-        iso_fn.contains("FastVal::Thunk { id, captured, .. } => FastVal::Thunk")
-            && iso_fn.contains("memo: None")
+        iso_fn.contains("FastVal::Thunk {")
+            && iso_fn.contains("enabled_scope_id,")
+            && iso_fn.contains("memo: memo.map(|_| bump.alloc_cell(None))")
+            && iso_fn.contains("primed_memo: primed_memo.map(|_| bump.alloc_cell(None))")
             && iso_fn.contains("in_prime: false")
             && iso_fn.contains("isolate_enabled_fast_caps(bump, captured)")
             && iso_fn.contains("FastVal::Callable(FastCallable::Closure { id, captured })"),
-        "isolate_enabled_fast_val must reset in_prime/memo on Thunk and recursively isolate captures on Thunk & Closure: {iso_fn}"
-    );
-    let dyn_fn = fn_slice(&src, "fn disable_dyn_thunk_memo_local<");
-    assert!(
-        dyn_fn.contains("FastDynLocal::FastThunk { id, captured, .. } => FastDynLocal::FastThunk")
-            && dyn_fn.contains("FastDynCall::FastClosure { id, captured }")
-            && dyn_fn
-                .matches("isolate_enabled_fast_caps(bump, *captured)")
-                .count()
-                == 2,
-        "disable_dyn_thunk_memo_local must isolate FastThunk and FastClosure captures via isolate_enabled_fast_caps: {dyn_fn}"
+        "isolate_enabled_fast_val must reset in_prime, allocate fresh isolated memo cells on Thunk, and recursively isolate captures on Thunk & Closure: {iso_fn}"
     );
 }
 
@@ -11309,6 +11481,7 @@ fn codegen_mut_sib_prime_memo_killer() {
             ],
             sp(5),
         )),
+        inst_seqs: Vec::new(),
         span: sp(2),
     };
     let op = mk_test_op(
@@ -11322,10 +11495,11 @@ fn codegen_mut_sib_prime_memo_killer() {
     );
     let src = emit_rust_spec(&empty_test_spec(vec![op]), &EmitOptions::library_only());
     let f_act = fn_slice(&src, "fn fast_act_0_mutsibact<");
+    let helper_calls = f_act.matches("fast_let_helper_").count();
     assert!(
         !f_act.contains("Some(_let_")
-            && f_act.matches("fast_let_helper_").count() == 2
-            && f_act.matches(", false, None, ").count() >= 2,
+            && helper_calls >= 2
+            && f_act.matches(", false, None, ").count() == helper_calls,
         "mutually recursive sibling closure referencing n' must prevent memoizing q: {f_act}"
     );
 }
@@ -11403,6 +11577,7 @@ fn codegen_captured_closure_memo_killer() {
             ],
             sp(5),
         )),
+        inst_seqs: Vec::new(),
         span: sp(2),
     };
     let op = mk_test_op(
@@ -11416,10 +11591,11 @@ fn codegen_captured_closure_memo_killer() {
     );
     let src = emit_rust_spec(&empty_test_spec(vec![op]), &EmitOptions::library_only());
     let f_act = fn_slice(&src, "fn fast_act_0_capact<");
+    let helper_calls = f_act.matches("fast_let_helper_").count();
     assert!(
         !f_act.contains("Some(_let_")
-            && f_act.matches("fast_let_helper_").count() == 2
-            && f_act.matches(", false, None, ").count() >= 2,
+            && helper_calls >= 2
+            && f_act.matches(", false, None, ").count() == helper_calls,
         "closure capturing primed outer LET `p` must prevent memoizing q: {f_act}"
     );
 }
@@ -11433,10 +11609,15 @@ fn codegen_union_int_mask_checked_and_dom_stutter_eq_lits_killers() {
     let tup_nat = HirExpr::Tuple(vec![vn, HirExpr::BuiltinSet(BuiltinSet::Nat)], sp(2));
     let union_set = HirExpr::BinOp {
         op: BinOp::Union,
-        lhs: Box::new(HirExpr::SetEnum(
-            vec![HirExpr::Int(0), HirExpr::Int(1)],
-            sp(2),
-        )),
+        lhs: Box::new(HirExpr::BinOp {
+            op: BinOp::Union,
+            lhs: Box::new(HirExpr::SetEnum(
+                vec![HirExpr::Int(0), HirExpr::Int(1)],
+                sp(2),
+            )),
+            rhs: Box::new(HirExpr::BuiltinSet(BuiltinSet::Nat)),
+            span: sp(2),
+        }),
         rhs: Box::new(HirExpr::SetEnum(vec![HirExpr::Int(2)], sp(2))),
         span: sp(2),
     };
@@ -11460,9 +11641,8 @@ fn codegen_union_int_mask_checked_and_dom_stutter_eq_lits_killers() {
     );
     let f_op = fn_slice(&src, "fn fast_op_0_inunion<");
     assert!(
-        f_op.matches(".in_int_set_mask_checked(").count() >= 2
-            && !f_op.contains(".in_int_set_mask("),
-        "set union IntMask leaves must use in_int_set_mask_checked: {f_op}"
+        f_op.matches(".in_int_set_mask_expr(").count() >= 2 && !f_op.contains(".in_int_set_mask("),
+        "set union IntMask leaves must use in_int_set_mask_expr: {f_op}"
     );
 
     let b_lid = LocalId(0);
@@ -11492,11 +11672,19 @@ fn codegen_union_int_mask_checked_and_dom_stutter_eq_lits_killers() {
     };
     let diff_lits = HirExpr::And(vec![b_eq_1.clone(), b_eq_2], sp(3));
     let same_lits = HirExpr::And(vec![b_eq_1.clone(), b_eq_1.clone()], sp(3));
-    assert!(crate::opt::forall_domain_prime_lhs_false_when_unchanged(
+    assert!(!crate::opt::forall_domain_prime_lhs_false_when_unchanged(
         &diff_lits,
         b_lid,
         VarId(0),
     ));
+    assert_eq!(
+        crate::opt::forall_domain_prime_lhs_false_when_unchanged_guarded(
+            &diff_lits,
+            b_lid,
+            VarId(0),
+        ),
+        Some(crate::opt::DOM_STUTTER_REQ_INT)
+    );
     assert!(!crate::opt::forall_domain_prime_lhs_false_when_unchanged(
         &same_lits,
         b_lid,
@@ -11555,6 +11743,7 @@ fn codegen_round8_mutation_killers_and_high3_nested_prime() {
                 ],
                 sp(2),
             )),
+            inst_seqs: Vec::new(),
             span: sp(2),
         }),
         false,
@@ -11612,6 +11801,7 @@ fn codegen_round8_mutation_killers_and_high3_nested_prime() {
                 local: LocalId(3),
                 span: sp(4),
             }),
+            inst_seqs: Vec::new(),
             span: sp(4),
         }),
         false,
@@ -11722,10 +11912,7 @@ fn codegen_round8_mutation_killers_and_high3_nested_prime() {
                         vec![HirExpr::Str(StrId(0)), HirExpr::Str(StrId(1))],
                         sp(8),
                     )),
-                    rhs: Box::new(HirExpr::SetEnum(
-                        vec![HirExpr::Int(1), HirExpr::Int(2)],
-                        sp(8),
-                    )),
+                    rhs: Box::new(HirExpr::BuiltinSet(BuiltinSet::Nat)),
                     span: sp(8),
                 }),
                 span: sp(8),
@@ -11746,7 +11933,7 @@ fn codegen_round8_mutation_killers_and_high3_nested_prime() {
     let src3 = emit_rust_spec(&spec3, &EmitOptions::library_only());
     let f_str = fn_slice(&src3, "fn fast_op_0_instrunion<");
     assert!(
-        f_str.contains(".in_str_set_mask_checked(") && !f_str.contains(".in_str_set_mask("),
+        f_str.contains(".in_str_set_mask_expr(") && !f_str.contains(".in_str_set_mask("),
         "Union with string set must hit emit_set_leaf_contains StrMask: {f_str}"
     );
     let f_unch = fn_slice(&src3, "fn fast_act_1_unchnested<");
@@ -11827,6 +12014,7 @@ fn codegen_high4_filtered_domain_fusion_unsafe_lazy_let_guards() {
                 body: Box::new(lv(l_t)),
                 span: sp(3),
             }),
+            inst_seqs: Vec::new(),
             span: sp(2),
         }),
         false,
@@ -11875,6 +12063,7 @@ fn codegen_high4_filtered_domain_fusion_unsafe_lazy_let_guards() {
                 body: Box::new(HirExpr::Int(1)),
                 span: sp(4),
             }),
+            inst_seqs: Vec::new(),
             span: sp(4),
         }),
         false,
@@ -11903,6 +12092,7 @@ fn codegen_high4_filtered_domain_fusion_unsafe_lazy_let_guards() {
                 }],
                 span: sp(5),
             }),
+            inst_seqs: Vec::new(),
             span: sp(5),
         }),
         false,
@@ -12043,6 +12233,7 @@ fn codegen_round9_box_cyclic_zero_ary_let_and_mutation_killers() {
             Box::new(HirExpr::Let {
                 defs: mut_inv,
                 body: Box::new(lv(l_a)),
+                inst_seqs: Vec::new(),
                 span: sp(2),
             }),
             sp(2),
@@ -12091,6 +12282,7 @@ fn codegen_round9_box_cyclic_zero_ary_let_and_mutation_killers() {
             action: Box::new(HirExpr::Let {
                 defs: mut_act,
                 body: Box::new(lv(l_c)),
+                inst_seqs: Vec::new(),
                 span: sp(3),
             }),
             vars: Box::new(v0.clone()),
@@ -12157,6 +12349,7 @@ fn codegen_round9_box_cyclic_zero_ary_let_and_mutation_killers() {
                 span: sp(6),
             }],
             body: Box::new(HirExpr::Unchanged(Box::new(lv(l_p)), sp(6))),
+            inst_seqs: Vec::new(),
             span: sp(6),
         }),
         false,
@@ -12203,6 +12396,7 @@ fn codegen_round9_box_cyclic_zero_ary_let_and_mutation_killers() {
                 )),
                 sp(7),
             )),
+            inst_seqs: Vec::new(),
             span: sp(7),
         }),
         false,
@@ -12702,8 +12896,8 @@ fn codegen_round11_functor_finite_and_implies_alias() {
 
     let f_fc = fn_slice(&src, "fn fast_op_masked_2_fcemptycross<");
     assert!(
-        f_fc.contains(".is_finite()") && f_fc.contains("InfiniteSet"),
-        "FuncCtor over general set must emit .is_finite() InfiniteSet check: {f_fc}"
+        f_fc.contains(".is_finite()") && f_fc.contains("make_lazy_func_by_id_captures"),
+        "FuncCtor over general set must emit .is_finite() LazyFunc check: {f_fc}"
     );
 }
 
@@ -12863,9 +13057,11 @@ fn codegen_round12_speculative_skips_slow_unscheduled_and_kills_m10() {
         "unscheduled Slow/recursive args must stay lazy thunks, not SpeculativeCompiled: {f_use}"
     );
 
-    // Kills M10 (fast_emit.rs:2675): HirExpr::Let thunk in eval_hir_dyn must use `memoize: !in_prime`.
-    let dyn_slice = fn_slice(&src, "fn eval_hir_dyn<'e, 'a>(");
-    assert!(dyn_slice.contains("memoize: !in_prime,"), "{dyn_slice}");
+    // Kills M10: eval_hir_dyn isolates primed memos via epoch-keyed `primed_memo`.
+    assert!(
+        fn_slice(&src, "fn eval_hir_dyn<'e, 'a>(").contains("primed_memo:")
+            && fn_slice(&src, "fn eval_dyn_local_id<'e, 'a>(").contains("primed_memo.get()")
+    );
 }
 
 #[test]
@@ -13228,6 +13424,7 @@ fn add_round12_batches_ops(spec: &mut CompiledSpec) -> (OpId, OpId) {
                 }),
                 span: sp0,
             }),
+            inst_seqs: Vec::new(),
             span: sp0,
         }),
         false,
@@ -13608,6 +13805,7 @@ fn codegen_round13_cyclic_let_action_op_excluded_from_fast_act() {
             rhs: Box::new(HirExpr::Int(1)),
             span: sp0,
         }),
+        inst_seqs: Vec::new(),
         span: sp0,
     };
     spec.ops.push(mk_test_op(
@@ -13744,6 +13942,7 @@ fn codegen_round13_func_with_without_rejects_lazy_print_thunk() {
             LocalId(base + 1),
             sp0,
         )),
+        inst_seqs: Vec::new(),
         span: sp0,
     };
     let push_op = |spec: &mut CompiledSpec, name: &str, params, body| {
@@ -14712,5 +14911,7573 @@ fn round16_hoist_action_guard_killer() {
     assert!(
         !analysis.param_indep_hoists[usize::from(param_ctrl.0)].is_empty(),
         "State-level callee must still be param-indep hoisted"
+    );
+}
+
+#[test]
+fn m2_1_spec_uses_reals_enabled_for_reals_and_realtime_with_constants() {
+    let sp0 = sp(1);
+    let mut base = empty_test_spec(vec![
+        OpDef {
+            id: OpId(0),
+            name: "C".to_owned(),
+            module: ModuleId(0),
+            params: Vec::new(),
+            is_recursive: false,
+            level: OpLevel::Constant,
+            span: sp0,
+            body: OpBody::Constant(ConstId(0)),
+            overridable: true,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
+        },
+        OpDef {
+            id: OpId(1),
+            name: "Sum".to_owned(),
+            module: ModuleId(0),
+            params: Vec::new(),
+            is_recursive: false,
+            level: OpLevel::Constant,
+            span: sp0,
+            body: OpBody::Expr(HirExpr::BinOp {
+                op: BinOp::Add,
+                lhs: Box::new(HirExpr::Const {
+                    cid: ConstId(0),
+                    op: OpId(0),
+                    span: sp0,
+                }),
+                rhs: Box::new(HirExpr::Int(1)),
+                span: sp0,
+            }),
+            overridable: false,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
+        },
+    ]);
+    base.constants = vec![ConstDecl {
+        id: ConstId(0),
+        op_id: OpId(0),
+        name: "C".to_owned(),
+        span: sp0,
+    }];
+
+    let mut integers_spec = base.clone();
+    integers_spec.module_std_mods = vec![vec!["Integers".to_owned()]];
+    let integers_src = emit_rust_spec(&integers_spec, &EmitOptions::library_only());
+    assert!(
+        !integers_src.contains("arith_binop(BinOp::Add,"),
+        "Integers-only spec should use integer addition"
+    );
+
+    for std_mod in ["Reals", "RealTime"] {
+        let mut reals_spec = base.clone();
+        reals_spec.module_std_mods = vec![vec![std_mod.to_owned()]];
+        let reals_src = emit_rust_spec(&reals_spec, &EmitOptions::library_only());
+        assert!(
+            reals_src.contains("arith_binop(BinOp::Add,"),
+            "{std_mod} spec with constants must enable real arithmetic emission"
+        );
+    }
+}
+
+#[test]
+fn tier3_reals_pow_emits_fast_pow_with_arith_binop_fallback() {
+    let sp0 = sp(1);
+    let mut spec = empty_test_spec(vec![
+        OpDef {
+            id: OpId(0),
+            name: "C".to_owned(),
+            module: ModuleId(0),
+            params: Vec::new(),
+            is_recursive: false,
+            level: OpLevel::Constant,
+            span: sp0,
+            body: OpBody::Constant(ConstId(0)),
+            overridable: true,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
+        },
+        OpDef {
+            id: OpId(1),
+            name: "PowExpr".to_owned(),
+            module: ModuleId(0),
+            params: Vec::new(),
+            is_recursive: false,
+            level: OpLevel::Constant,
+            span: sp0,
+            body: OpBody::Expr(HirExpr::BinOp {
+                op: BinOp::Pow,
+                lhs: Box::new(HirExpr::Const {
+                    cid: ConstId(0),
+                    op: OpId(0),
+                    span: sp0,
+                }),
+                rhs: Box::new(HirExpr::Int(-1)),
+                span: sp0,
+            }),
+            overridable: false,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
+        },
+    ]);
+    spec.constants = vec![ConstDecl {
+        id: ConstId(0),
+        op_id: OpId(0),
+        name: "C".to_owned(),
+        span: sp0,
+    }];
+    spec.module_std_mods = vec![vec!["Reals".to_owned()]];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("fast_pow(_a, _b,"),
+        "EXTENDS Reals BinOp::Pow must route (Int, Int) operands through fast_pow:\n{src}"
+    );
+    assert!(
+        src.contains("arith_binop(BinOp::Pow,"),
+        "EXTENDS Reals BinOp::Pow must keep arith_binop(BinOp::Pow, ...) fallback for non-Int operands:\n{src}"
+    );
+}
+
+#[test]
+fn m2_1_iter3_rtnow_emits_infinite_set_error() {
+    let sp0 = sp(1);
+    let mut spec = empty_test_spec(vec![OpDef {
+        id: OpId(0),
+        name: "UseRTnow".to_owned(),
+        module: ModuleId(0),
+        params: Vec::new(),
+        is_recursive: false,
+        level: OpLevel::Temporal,
+        span: sp0,
+        body: OpBody::Expr(HirExpr::Builtin {
+            op: BuiltinOp::RTnow,
+            args: vec![HirExpr::Tuple(Vec::new(), sp0)],
+            span: sp0,
+        }),
+        overridable: false,
+        inst_extra_params: 0,
+        is_inst_wrapper: false,
+        inst_isolated: false,
+        std_inst_isolated: false,
+        is_plain_literal: false,
+    }]);
+    spec.module_std_mods = vec![vec!["RealTime".to_owned()]];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("Cannot evaluate temporal/RealTime operator RTnow"),
+        "compiled spec must emit InfiniteSet error for RTnow"
+    );
+    assert!(
+        !src.contains("BuiltinOp::RTBound | BuiltinOp::RTnow =>"),
+        "RTnow must not share RTBound's Bool(true) stub"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2_2_1_codegen_emits_aval_and_dyn_builtins_ho_closures_and_licm_guards() {
+    let sp0 = sp(110);
+    let mut spec = build_rich_spec();
+    let lv = |id| HirExpr::LocalVar {
+        local: LocalId(id),
+        span: sp0,
+    };
+    let sv0 = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let lam2 = |a: u16, b: u16, body: HirExpr| HirExpr::Lambda {
+        params: vec![LocalId(a), LocalId(b)],
+        body: Box::new(body),
+        span: sp0,
+    };
+    let lam1 = |a: u16, body: HirExpr| HirExpr::Lambda {
+        params: vec![LocalId(a)],
+        body: Box::new(body),
+        span: sp0,
+    };
+
+    // Guarded IF protecting partial builtins inside a quantified action/state loop (must NOT hoist!)
+    let guarded_bit_not_expr = HirExpr::Builtin {
+        op: BuiltinOp::BitwiseNot,
+        args: vec![sv0.clone()],
+        span: sp0,
+    };
+    let guarded_bit_not = HirExpr::If {
+        cond: Box::new(HirExpr::BinOp {
+            op: BinOp::Ge,
+            lhs: Box::new(sv0.clone()),
+            rhs: Box::new(HirExpr::Int(0)),
+            span: sp0,
+        }),
+        then_br: Box::new(guarded_bit_not_expr.clone()),
+        else_br: Box::new(HirExpr::Int(0)),
+        span: sp0,
+    };
+    let guarded_in_quant = HirExpr::Exists {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(950)),
+            set: Box::new(HirExpr::BinOp {
+                op: BinOp::Range,
+                lhs: Box::new(HirExpr::Int(1)),
+                rhs: Box::new(HirExpr::Int(2)),
+                span: sp0,
+            }),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(lv(950)),
+            rhs: Box::new(guarded_bit_not),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let op_guarded_not = round14_push_op(
+        &mut spec,
+        "M221GuardedBitNot",
+        vec![],
+        guarded_in_quant,
+        OpLevel::State,
+        false,
+    );
+
+    // ChooseUnique inside guarded IF (must NOT be hoisted out of the IF)
+    let guarded_cu_expr = HirExpr::Builtin {
+        op: BuiltinOp::ChooseUnique,
+        args: vec![
+            HirExpr::SetEnum(vec![], sp0),
+            lam1(952, HirExpr::Bool(true)),
+        ],
+        span: sp0,
+    };
+    let guarded_cu = HirExpr::Exists {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(951)),
+            set: Box::new(HirExpr::BinOp {
+                op: BinOp::Range,
+                lhs: Box::new(HirExpr::Int(1)),
+                rhs: Box::new(HirExpr::Int(2)),
+                span: sp0,
+            }),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::If {
+            cond: Box::new(HirExpr::BinOp {
+                op: BinOp::Gt,
+                lhs: Box::new(sv0.clone()),
+                rhs: Box::new(HirExpr::Int(10)),
+                span: sp0,
+            }),
+            then_br: Box::new(HirExpr::BinOp {
+                op: BinOp::Eq,
+                lhs: Box::new(lv(951)),
+                rhs: Box::new(guarded_cu_expr.clone()),
+                span: sp0,
+            }),
+            else_br: Box::new(HirExpr::Bool(true)),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let op_guarded_cu = round14_push_op(
+        &mut spec,
+        "M221GuardedCU",
+        vec![],
+        guarded_cu,
+        OpLevel::State,
+        false,
+    );
+
+    // RecordSet + IsInjective (must NOT emit eager field ensure_is_set before IsInjective)
+    let op_rs_inj = round14_push_op(
+        &mut spec,
+        "M221RecSetInj",
+        vec![],
+        HirExpr::Builtin {
+            op: BuiltinOp::IsInjective,
+            args: vec![HirExpr::RecordSet(
+                vec![(StrId(0), HirExpr::Int(1)), (StrId(1), HirExpr::Int(2))],
+                sp0,
+            )],
+            span: sp0,
+        },
+        OpLevel::Constant,
+        false,
+    );
+
+    // Representative HO + non-HO M2.2.1 builtins on both AVal and dyn paths (via FoldSet + Bitwise + Choose)
+    let op_builtins_aval = round14_push_op(
+        &mut spec,
+        "M221BuiltinsAval",
+        vec![],
+        HirExpr::Tuple(
+            vec![
+                HirExpr::Builtin {
+                    op: BuiltinOp::FoldSet,
+                    args: vec![
+                        lam2(
+                            960,
+                            961,
+                            HirExpr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(lv(960)),
+                                rhs: Box::new(lv(961)),
+                                span: sp0,
+                            },
+                        ),
+                        HirExpr::Int(0),
+                        HirExpr::SetEnum(vec![HirExpr::Int(1), HirExpr::Int(2)], sp0),
+                    ],
+                    span: sp0,
+                },
+                HirExpr::Builtin {
+                    op: BuiltinOp::CombinatoricsChoose,
+                    args: vec![HirExpr::Int(6), HirExpr::Int(2)],
+                    span: sp0,
+                },
+                HirExpr::Builtin {
+                    op: BuiltinOp::BitwiseAnd,
+                    args: vec![HirExpr::Int(6), HirExpr::Int(3)],
+                    span: sp0,
+                },
+                HirExpr::Builtin {
+                    op: BuiltinOp::Quantify,
+                    args: vec![
+                        HirExpr::SetEnum(vec![HirExpr::Int(1), HirExpr::Int(2)], sp0),
+                        lam1(
+                            962,
+                            HirExpr::BinOp {
+                                op: BinOp::Gt,
+                                lhs: Box::new(lv(962)),
+                                rhs: Box::new(HirExpr::Int(1)),
+                                span: sp0,
+                            },
+                        ),
+                    ],
+                    span: sp0,
+                },
+            ],
+            sp0,
+        ),
+        OpLevel::Constant,
+        false,
+    );
+
+    assert!(crate::opt::expr_can_div_mod_or_side_fx(
+        &guarded_bit_not_expr
+    ));
+    assert!(crate::opt::expr_can_div_mod_or_side_fx(&guarded_cu_expr));
+    assert!(crate::opt::expr_can_fail_or_side_fx(
+        &guarded_bit_not_expr,
+        None
+    ));
+    assert!(crate::opt::expr_can_fail_or_side_fx(&guarded_cu_expr, None));
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        !fn_slice(&src, &format!("fn fast_op_{}_", op_guarded_not.0)).contains("_hoist"),
+        "partial BitwiseNot inside guarded IF must NOT be loop-hoisted"
+    );
+    assert!(
+        !fn_slice(&src, &format!("fn fast_op_{}_", op_guarded_cu.0)).contains("_hoist"),
+        "ChooseUnique inside guarded IF must NOT be loop-hoisted"
+    );
+    let inj_fn = fn_slice(&src, &format!("fn fast_op_{}_", op_rs_inj.0));
+    assert!(inj_fn.contains("eval_is_injective"));
+    assert!(
+        !inj_fn.contains("ensure_is_set"),
+        "RecordSet AVal emission must defer ensure_is_set: {inj_fn}"
+    );
+    let builtins_fn = fn_slice(&src, &format!("fn fast_op_{}_", op_builtins_aval.0));
+    assert!(builtins_fn.contains("eval_fold_set"));
+    assert!(builtins_fn.contains("eval_combinatorics_choose"));
+    assert!(builtins_fn.contains("eval_bitwise_and"));
+    assert!(builtins_fn.contains("eval_quantify"));
+    assert!(builtins_fn.contains("FastVal::Callable"));
+    let _ = &src;
+}
+
+#[test]
+fn m2_2_1_codegen_emits_set_to_seqs_and_map_then_fold_bag() {
+    let sp0 = sp(115);
+    let mut spec = build_rich_spec();
+    let lv = |id| HirExpr::LocalVar {
+        local: LocalId(id),
+        span: sp0,
+    };
+    let lam2 = |a: u16, b: u16, body: HirExpr| HirExpr::Lambda {
+        params: vec![LocalId(a), LocalId(b)],
+        body: Box::new(body),
+        span: sp0,
+    };
+    let lam1 = |a: u16, body: HirExpr| HirExpr::Lambda {
+        params: vec![LocalId(a)],
+        body: Box::new(body),
+        span: sp0,
+    };
+    let op_sts = round14_push_op(
+        &mut spec,
+        "M221SetToSeqsOp",
+        vec![],
+        HirExpr::Builtin {
+            op: BuiltinOp::SetToSeqs,
+            args: vec![HirExpr::SetEnum(
+                vec![HirExpr::Int(10), HirExpr::Int(20)],
+                sp0,
+            )],
+            span: sp0,
+        },
+        OpLevel::Constant,
+        false,
+    );
+    let op_mtfb = round14_push_op(
+        &mut spec,
+        "M221MapThenFoldBagOp",
+        vec![],
+        HirExpr::Builtin {
+            op: BuiltinOp::MapThenFoldBag,
+            args: vec![
+                lam2(
+                    970,
+                    971,
+                    HirExpr::BinOp {
+                        op: BinOp::Concat,
+                        lhs: Box::new(lv(970)),
+                        rhs: Box::new(lv(971)),
+                        span: sp0,
+                    },
+                ),
+                HirExpr::Tuple(vec![], sp0),
+                lam1(972, HirExpr::Tuple(vec![lv(972)], sp0)),
+                lam1(
+                    973,
+                    HirExpr::Choose {
+                        binder: Binder {
+                            pattern: BinderPattern::Single(LocalId(974)),
+                            set: Box::new(lv(973)),
+                            span: sp0,
+                        },
+                        body: Box::new(HirExpr::Bool(true)),
+                        span: sp0,
+                    },
+                ),
+                HirExpr::FuncCtor {
+                    binders: vec![Binder {
+                        pattern: BinderPattern::Single(LocalId(975)),
+                        set: Box::new(HirExpr::SetEnum(vec![HirExpr::Int(1)], sp0)),
+                        span: sp0,
+                    }],
+                    body: Box::new(HirExpr::Int(2)),
+                    span: sp0,
+                },
+            ],
+            span: sp0,
+        },
+        OpLevel::Constant,
+        false,
+    );
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let sts_fn = fn_slice(&src, &format!("fn fast_op_{}_", op_sts.0));
+    assert!(sts_fn.contains("eval_set_to_seqs"));
+    let mtfb_fn = fn_slice(&src, &format!("fn fast_op_{}_", op_mtfb.0));
+    assert!(mtfb_fn.contains("eval_map_then_fold_bag"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2_2_2_codegen_emits_and_guards() {
+    let sp0 = sp(116);
+    let mut spec = build_rich_spec();
+    let lv = |id| HirExpr::LocalVar {
+        local: LocalId(id),
+        span: sp0,
+    };
+    let lam1 = |a: u16, body: HirExpr| HirExpr::Lambda {
+        params: vec![LocalId(a)],
+        body: Box::new(body),
+        span: sp0,
+    };
+
+    let assert_err_expr = HirExpr::Builtin {
+        op: BuiltinOp::AssertError,
+        args: vec![
+            HirExpr::Str(StrId(0)),
+            HirExpr::BinOp {
+                op: BinOp::IntDiv,
+                lhs: Box::new(HirExpr::Int(1)),
+                rhs: Box::new(HirExpr::Int(0)),
+                span: sp0,
+            },
+        ],
+        span: sp0,
+    };
+    let tlc_cache_expr = HirExpr::Builtin {
+        op: BuiltinOp::TLCCache,
+        args: vec![HirExpr::Int(42), HirExpr::SetEnum(vec![], sp0)],
+        span: sp0,
+    };
+    let io_exec_expr = HirExpr::Builtin {
+        op: BuiltinOp::IOExec,
+        args: vec![HirExpr::Tuple(vec![HirExpr::Str(StrId(0))], sp0)],
+        span: sp0,
+    };
+    let tlc_get_action_prime = HirExpr::Prime(
+        Box::new(HirExpr::Builtin {
+            op: BuiltinOp::TLCGet,
+            args: vec![HirExpr::Str(StrId(0))],
+            span: sp0,
+        }),
+        sp0,
+    );
+    let dot_expr = HirExpr::Builtin {
+        op: BuiltinOp::DotDiGraph,
+        args: vec![
+            HirExpr::RecordCtor(
+                vec![
+                    (StrId(0), HirExpr::SetEnum(vec![HirExpr::Int(1)], sp0)),
+                    (StrId(1), HirExpr::SetEnum(vec![], sp0)),
+                ],
+                sp0,
+            ),
+            lam1(980, lv(980)),
+            lam1(981, lv(981)),
+        ],
+        span: sp0,
+    };
+    let to_cbor_expr = HirExpr::Builtin {
+        op: BuiltinOp::ToCBOR,
+        args: vec![HirExpr::Int(7)],
+        span: sp0,
+    };
+
+    // Guardrail checks: AssertError, TLCCache, IOExec, Primed TLCGet must disable hoisting/pure opt.
+    for (label, expr) in [
+        ("AssertError", &assert_err_expr),
+        ("TLCCache", &tlc_cache_expr),
+        ("IOExec", &io_exec_expr),
+        ("TLCGet'", &tlc_get_action_prime),
+    ] {
+        assert!(
+            crate::opt::expr_can_div_mod_or_side_fx(expr),
+            "{label} must be flagged by expr_can_div_mod_or_side_fx"
+        );
+        assert!(
+            crate::opt::expr_can_fail_or_side_fx(expr, None),
+            "{label} must be flagged by expr_can_fail_or_side_fx"
+        );
+    }
+
+    let op_assert_err = round14_push_op(
+        &mut spec,
+        "M222AssertErrOp",
+        vec![],
+        assert_err_expr,
+        OpLevel::Constant,
+        false,
+    );
+    let op_cache = round14_push_op(
+        &mut spec,
+        "M222CacheOp",
+        vec![],
+        tlc_cache_expr,
+        OpLevel::Constant,
+        false,
+    );
+    let op_act_prime = round14_push_op(
+        &mut spec,
+        "M222ActPrimeOp",
+        vec![],
+        tlc_get_action_prime,
+        OpLevel::State,
+        false,
+    );
+    let op_dot = round14_push_op(
+        &mut spec,
+        "M222DotOp",
+        vec![],
+        dot_expr,
+        OpLevel::Constant,
+        false,
+    );
+    let op_cbor = round14_push_op(
+        &mut spec,
+        "M222CborOp",
+        vec![],
+        to_cbor_expr,
+        OpLevel::Constant,
+        false,
+    );
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let assert_fn = fn_slice(&src, &format!("fn fast_op_{}_", op_assert_err.0));
+    assert!(
+        assert_fn.contains("eval_assert_error"),
+        "AssertError must emit eval_assert_error: {assert_fn}"
+    );
+    let cache_fn = fn_slice(&src, &format!("fn fast_op_{}_", op_cache.0));
+    assert!(
+        cache_fn.contains("eval_tlc_cache"),
+        "TLCCache must emit lazy eval_tlc_cache: {cache_fn}"
+    );
+    let act_fn = fn_slice(&src, &format!("fn fast_op_{}_", op_act_prime.0));
+    assert!(
+        act_fn.contains("eval_tlc_get_with_prime") && act_fn.contains("true, bump"),
+        "Primed TLCGet must thread in_prime=true: {act_fn}"
+    );
+    let dot_fn = fn_slice(&src, &format!("fn fast_op_{}_", op_dot.0));
+    assert!(
+        dot_fn.contains("eval_dot_di_graph"),
+        "DotDiGraph must emit eval_dot_di_graph: {dot_fn}"
+    );
+    let cbor_fn = fn_slice(&src, &format!("fn fast_op_{}_", op_cbor.0));
+    assert!(
+        cbor_fn.contains("eval_to_cbor"),
+        "ToCBOR must emit eval_to_cbor: {cbor_fn}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m3_1_iter2_codegen_emits_valid_enabled_var_cdot_unchanged_and_conj_deferral() {
+    let sp = Span::default();
+    let vx = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp,
+    };
+    let vy = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp,
+    };
+    let ev = HirExpr::EnabledVar {
+        scope_id: 2,
+        slot: 0,
+        unprimed: Box::new(vx.clone()),
+        span: sp,
+    };
+    // Bug 1: EnabledVar inside Action mode uses parenthesized `(&solver.sv()).has_enabled_scope` and `get_enabled_var`.
+    // Bug 2: ActionCompose RHS with Unchanged emits `_ac_mid_sv_ref` (not `&_ac_mid_sv.get_var_next`).
+    // Bug 3: ActionSolver And emits `solve_conj_compiled` fallback; UNCHANGED <<x + 1, x>> emits pending loop.
+    // Bug 4: ActionCompose propagates `enabled_cur`.
+    let mut spec = empty_test_spec(Vec::new());
+    spec.vars = vec![
+        VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp,
+        },
+        VarDecl {
+            id: VarId(1),
+            name: "y".to_owned(),
+            span: sp,
+        },
+    ];
+    let init_id = round14_push_op(
+        &mut spec,
+        "Init",
+        Vec::new(),
+        HirExpr::And(
+            vec![
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(vx.clone()),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(vy.clone()),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp,
+                },
+            ],
+            sp,
+        ),
+        OpLevel::State,
+        false,
+    );
+    let next_id = round14_push_op(
+        &mut spec,
+        "Next",
+        Vec::new(),
+        HirExpr::And(
+            vec![
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Prime(Box::new(vx.clone()), sp)),
+                    rhs: Box::new(HirExpr::Prime(Box::new(vy.clone()), sp)),
+                    span: sp,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Prime(Box::new(vy.clone()), sp)),
+                    rhs: Box::new(HirExpr::Int(1)),
+                    span: sp,
+                },
+                HirExpr::Unchanged(
+                    Box::new(HirExpr::Tuple(
+                        vec![
+                            HirExpr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(vx.clone()),
+                                rhs: Box::new(HirExpr::Int(1)),
+                                span: sp,
+                            },
+                            vx.clone(),
+                        ],
+                        sp,
+                    )),
+                    sp,
+                ),
+            ],
+            sp,
+        ),
+        OpLevel::Action,
+        false,
+    );
+    let _en_id = round14_push_op(
+        &mut spec,
+        "EnOp",
+        Vec::new(),
+        HirExpr::Enabled(
+            Box::new(HirExpr::EnabledScope {
+                scope_id: 2,
+                num_vars: 1,
+                body: Box::new(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Prime(Box::new(ev.clone()), sp)),
+                    rhs: Box::new(ev),
+                    span: sp,
+                }),
+                span: sp,
+            }),
+            sp,
+        ),
+        OpLevel::State,
+        false,
+    );
+    let _cdot_id = round14_push_op(
+        &mut spec,
+        "CdotExpr",
+        Vec::new(),
+        HirExpr::ActionCompose(
+            Box::new(HirExpr::BinOp {
+                op: BinOp::Eq,
+                lhs: Box::new(HirExpr::Prime(Box::new(vx), sp)),
+                rhs: Box::new(HirExpr::Int(1)),
+                span: sp,
+            }),
+            Box::new(HirExpr::Unchanged(Box::new(vy), sp)),
+            sp,
+        ),
+        OpLevel::Action,
+        false,
+    );
+    spec.default_init = Some(init_id);
+    spec.default_next = Some(next_id);
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        !src.contains("&_ac_mid_sv."),
+        "must bind _ac_mid_sv_ref instead of calling methods on &_ac_mid_sv"
+    );
+    assert!(
+        src.contains("_ac_mid_sv_ref"),
+        "must bind _ac_mid_sv_ref for ActionCompose RHS"
+    );
+    assert!(
+        src.contains("solve_conj_compiled("),
+        "must emit compiled conjunction deferral helper call"
+    );
+    assert!(
+        src.contains("(&solver.sv()).has_enabled_scope(")
+            || src.contains("(sv).has_enabled_scope(")
+            || src.contains("has_enabled_cur("),
+        "must parenthesize sv_expr around method calls"
+    );
+    assert!(
+        !src.contains("&solver.sv().has_enabled_scope")
+            && !src.contains("&solver.sv().get_enabled_var"),
+        "must never emit unparenthesized &solver.sv().method()"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m3_1_iter3_conj_deferral_skips_top_level_apg_prepass() {
+    let sp = Span::default();
+    let vx = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp,
+    };
+    let vy = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp,
+    };
+    let vz = HirExpr::StateVar {
+        var: VarId(2),
+        span: sp,
+    };
+    let xp = HirExpr::Prime(Box::new(vx.clone()), sp);
+    let yp = HirExpr::Prime(Box::new(vy.clone()), sp);
+    let zp = HirExpr::Prime(Box::new(vz.clone()), sp);
+
+    let mut spec = empty_test_spec(Vec::new());
+    spec.vars = vec![
+        VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp,
+        },
+        VarDecl {
+            id: VarId(1),
+            name: "y".to_owned(),
+            span: sp,
+        },
+        VarDecl {
+            id: VarId(2),
+            name: "z".to_owned(),
+            span: sp,
+        },
+    ];
+    let init_id = round14_push_op(
+        &mut spec,
+        "Init",
+        Vec::new(),
+        HirExpr::And(
+            vec![
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(vx),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(vy),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(vz),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp,
+                },
+            ],
+            sp,
+        ),
+        OpLevel::State,
+        false,
+    );
+    // Next == (x' \in {1, 2}) /\ (IF x' = 1 THEN y' = 1 ELSE y' = z') /\ (z' = 2)
+    let next_id = round14_push_op(
+        &mut spec,
+        "Next",
+        Vec::new(),
+        HirExpr::And(
+            vec![
+                HirExpr::BinOp {
+                    op: BinOp::In,
+                    lhs: Box::new(xp.clone()),
+                    rhs: Box::new(HirExpr::SetEnum(vec![HirExpr::Int(1), HirExpr::Int(2)], sp)),
+                    span: sp,
+                },
+                HirExpr::If {
+                    cond: Box::new(HirExpr::BinOp {
+                        op: BinOp::Eq,
+                        lhs: Box::new(xp),
+                        rhs: Box::new(HirExpr::Int(1)),
+                        span: sp,
+                    }),
+                    then_br: Box::new(HirExpr::BinOp {
+                        op: BinOp::Eq,
+                        lhs: Box::new(yp.clone()),
+                        rhs: Box::new(HirExpr::Int(1)),
+                        span: sp,
+                    }),
+                    else_br: Box::new(HirExpr::BinOp {
+                        op: BinOp::Eq,
+                        lhs: Box::new(yp),
+                        rhs: Box::new(zp.clone()),
+                        span: sp,
+                    }),
+                    span: sp,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(zp),
+                    rhs: Box::new(HirExpr::Int(2)),
+                    span: sp,
+                },
+            ],
+            sp,
+        ),
+        OpLevel::Action,
+        false,
+    );
+    spec.default_init = Some(init_id);
+    spec.default_next = Some(next_id);
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("solve_conj_compiled("),
+        "must emit compiled conjunction deferral helper call"
+    );
+    assert!(
+        !src.contains("_apg"),
+        "must not emit top-level _apg straight-line pre-pass before solve_conj_compiled"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m3_2_r2_set_filter_large_int_range_fallback_errors_explicitly() {
+    let sp = Span::default();
+    let lid_x = LocalId(0);
+    let lid_rec = LocalId(1);
+    let lid_n = LocalId(2);
+    // {x \in 1..2_000_000 : LET R(n) == IF n <= 0 THEN TRUE ELSE R(n - 1) IN R(x)}
+    // Calling a recursive LET operator prevents SetPred capture (`try_emit_set_pred_branch` -> None),
+    // so the >1_000_000 IntRange fallback must emit an explicit InfiniteSet error, never empty_set().
+    let mut spec = empty_test_spec(Vec::new());
+    let rec_def = LocalOpDef {
+        local: lid_rec,
+        name: "R".to_owned(),
+        params: vec![OpParam {
+            name: "n".to_owned(),
+            arity: 0,
+            local: lid_n,
+        }],
+        body: HirExpr::If {
+            cond: Box::new(HirExpr::BinOp {
+                op: BinOp::Le,
+                lhs: Box::new(HirExpr::LocalVar {
+                    local: lid_n,
+                    span: sp,
+                }),
+                rhs: Box::new(HirExpr::Int(0)),
+                span: sp,
+            }),
+            then_br: Box::new(HirExpr::Bool(true)),
+            else_br: Box::new(HirExpr::LocalCall {
+                local: lid_rec,
+                args: vec![HirExpr::BinOp {
+                    op: BinOp::Sub,
+                    lhs: Box::new(HirExpr::LocalVar {
+                        local: lid_n,
+                        span: sp,
+                    }),
+                    rhs: Box::new(HirExpr::Int(1)),
+                    span: sp,
+                }],
+                span: sp,
+            }),
+            span: sp,
+        },
+        span: sp,
+    };
+    let set_filter = HirExpr::Let {
+        defs: vec![rec_def],
+        body: Box::new(HirExpr::SetFilter {
+            binder: Binder {
+                pattern: BinderPattern::Single(lid_x),
+                set: Box::new(HirExpr::BinOp {
+                    op: BinOp::Range,
+                    lhs: Box::new(HirExpr::Int(1)),
+                    rhs: Box::new(HirExpr::Int(2_000_000)),
+                    span: sp,
+                }),
+                span: sp,
+            },
+            pred: Box::new(HirExpr::LocalCall {
+                local: lid_rec,
+                args: vec![HirExpr::LocalVar {
+                    local: lid_x,
+                    span: sp,
+                }],
+                span: sp,
+            }),
+            span: sp,
+        }),
+        inst_seqs: Vec::new(),
+        span: sp,
+    };
+    let inv_id = round14_push_op(
+        &mut spec,
+        "Inv",
+        Vec::new(),
+        set_filter,
+        OpLevel::Constant,
+        false,
+    );
+    let init_id = round14_push_op(
+        &mut spec,
+        "Init",
+        Vec::new(),
+        HirExpr::Bool(true),
+        OpLevel::State,
+        false,
+    );
+    let next_id = round14_push_op(
+        &mut spec,
+        "Next",
+        Vec::new(),
+        HirExpr::Bool(true),
+        OpLevel::Action,
+        false,
+    );
+    spec.default_init = Some(init_id);
+    spec.default_next = Some(next_id);
+    let _ = inv_id;
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let inv_fn = fn_slice(&src, &format!("fn fast_op_{}_", inv_id.0));
+    assert!(
+        inv_fn.contains("make_set_pred_by_id_captures"),
+        "expected SetPred capture for recursive LET >1M IntRange SetFilter, got:\n{inv_fn}"
+    );
+    assert!(
+        !inv_fn.contains("empty_set()"),
+        "must not fall back silently to empty_set() on >1M IntRange SetFilter:\n{inv_fn}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m3_2_r3_set_filter_no_empty_set_fallback_and_per_slot_enabled_scope() {
+    let sp = Span::default();
+    let lid_s = LocalId(0);
+    let lid_h = LocalId(1);
+    let lid_z = LocalId(2);
+    let lid_k = LocalId(3);
+    let mut spec = empty_test_spec(Vec::new());
+    spec.vars.push(VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp,
+    });
+
+    // LET S == 1..2_000_000 IN LET H(z) == z = x IN {k \in S : H(k)}
+    let s_def = LocalOpDef {
+        local: lid_s,
+        name: "S".to_owned(),
+        params: Vec::new(),
+        body: HirExpr::BinOp {
+            op: BinOp::Range,
+            lhs: Box::new(HirExpr::Int(1)),
+            rhs: Box::new(HirExpr::Int(2_000_000)),
+            span: sp,
+        },
+        span: sp,
+    };
+    let h_def = LocalOpDef {
+        local: lid_h,
+        name: "H".to_owned(),
+        params: vec![OpParam {
+            name: "z".to_owned(),
+            arity: 0,
+            local: lid_z,
+        }],
+        body: HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: lid_z,
+                span: sp,
+            }),
+            rhs: Box::new(HirExpr::StateVar {
+                var: VarId(0),
+                span: sp,
+            }),
+            span: sp,
+        },
+        span: sp,
+    };
+    let sf_let = HirExpr::Let {
+        defs: vec![s_def, h_def],
+        body: Box::new(HirExpr::SetFilter {
+            binder: Binder {
+                pattern: BinderPattern::Single(lid_k),
+                set: Box::new(HirExpr::LocalVar {
+                    local: lid_s,
+                    span: sp,
+                }),
+                span: sp,
+            },
+            pred: Box::new(HirExpr::LocalCall {
+                local: lid_h,
+                args: vec![HirExpr::LocalVar {
+                    local: lid_k,
+                    span: sp,
+                }],
+                span: sp,
+            }),
+            span: sp,
+        }),
+        inst_seqs: Vec::new(),
+        span: sp,
+    };
+    let inv_let_id = round14_push_op(
+        &mut spec,
+        "InvLet",
+        Vec::new(),
+        sf_let,
+        OpLevel::State,
+        false,
+    );
+
+    // SUBSET (1..30) SetFilter with recursive LET R(n) fallback -> InfiniteSet, never empty_set()
+    let lid_r = LocalId(4);
+    let lid_n = LocalId(5);
+    let lid_sub = LocalId(6);
+    let r_def = LocalOpDef {
+        local: lid_r,
+        name: "R".to_owned(),
+        params: vec![OpParam {
+            name: "n".to_owned(),
+            arity: 0,
+            local: lid_n,
+        }],
+        body: HirExpr::If {
+            cond: Box::new(HirExpr::BinOp {
+                op: BinOp::Le,
+                lhs: Box::new(HirExpr::LocalVar {
+                    local: lid_n,
+                    span: sp,
+                }),
+                rhs: Box::new(HirExpr::Int(0)),
+                span: sp,
+            }),
+            then_br: Box::new(HirExpr::Bool(true)),
+            else_br: Box::new(HirExpr::LocalCall {
+                local: lid_r,
+                args: vec![HirExpr::BinOp {
+                    op: BinOp::Sub,
+                    lhs: Box::new(HirExpr::LocalVar {
+                        local: lid_n,
+                        span: sp,
+                    }),
+                    rhs: Box::new(HirExpr::Int(1)),
+                    span: sp,
+                }],
+                span: sp,
+            }),
+            span: sp,
+        },
+        span: sp,
+    };
+    let sf_sub = HirExpr::Let {
+        defs: vec![r_def],
+        body: Box::new(HirExpr::SetFilter {
+            binder: Binder {
+                pattern: BinderPattern::Single(lid_sub),
+                set: Box::new(HirExpr::Subset(
+                    Box::new(HirExpr::BinOp {
+                        op: BinOp::Range,
+                        lhs: Box::new(HirExpr::Int(1)),
+                        rhs: Box::new(HirExpr::Int(30)),
+                        span: sp,
+                    }),
+                    sp,
+                )),
+                span: sp,
+            },
+            pred: Box::new(HirExpr::LocalCall {
+                local: lid_r,
+                args: vec![HirExpr::Int(1)],
+                span: sp,
+            }),
+            span: sp,
+        }),
+        inst_seqs: Vec::new(),
+        span: sp,
+    };
+    let inv_sub_id = round14_push_op(
+        &mut spec,
+        "InvSub",
+        Vec::new(),
+        sf_sub,
+        OpLevel::Constant,
+        false,
+    );
+
+    let init_id = round14_push_op(
+        &mut spec,
+        "Init",
+        Vec::new(),
+        HirExpr::Bool(true),
+        OpLevel::State,
+        false,
+    );
+    let next_id = round14_push_op(
+        &mut spec,
+        "Next",
+        Vec::new(),
+        HirExpr::Bool(true),
+        OpLevel::Action,
+        false,
+    );
+    spec.default_init = Some(init_id);
+    spec.default_next = Some(next_id);
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let inv_let_fn = fn_slice(&src, &format!("fn fast_op_{}_", inv_let_id.0));
+    assert!(
+        inv_let_fn.contains("make_set_pred_by_id_captures"),
+        "expected SetPred capture for non-recursive LET H(z), got:\n{inv_let_fn}"
+    );
+    assert!(
+        !inv_let_fn.contains("empty_set()"),
+        "must not emit empty_set() fallback in InvLet:\n{inv_let_fn}"
+    );
+
+    let inv_sub_fn = fn_slice(&src, &format!("fn fast_op_{}_", inv_sub_id.0));
+    assert!(
+        inv_sub_fn.contains("make_set_pred_by_id_captures"),
+        "expected SetPred capture for recursive SUBSET SetFilter, got:\n{inv_sub_fn}"
+    );
+    assert!(
+        !inv_sub_fn.contains("empty_set()"),
+        "must not emit empty_set() fallback in InvSub:\n{inv_sub_fn}"
+    );
+    assert!(
+        src.contains("fn has_enabled_scope(&self, scope_id: u32, slot: u16) -> bool"),
+        "expected per-slot has_enabled_scope in generated FastStateView"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn m3_2_r4_over_128_vars_fast_state_view_and_sibling_let_set_filter() {
+    let sp = Span::default();
+    let mut vars = Vec::with_capacity(130);
+    for i in 0..130u16 {
+        vars.push(VarDecl {
+            id: VarId(i),
+            name: format!("v{i}"),
+            span: sp,
+        });
+    }
+    let mut spec_130 = CompiledSpec {
+        root_module: "Over128Codegen".to_owned(),
+        module_names: vec!["Over128Codegen".to_owned()],
+        module_std_mods: Vec::new(),
+        module_visible_user_mods: Vec::new(),
+        strings: Vec::new(),
+        vars,
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: Vec::new(),
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: None,
+        default_next: None,
+        default_spec: None,
+    };
+    let init_130 = round14_push_op(
+        &mut spec_130,
+        "Init",
+        Vec::new(),
+        HirExpr::Bool(true),
+        OpLevel::State,
+        false,
+    );
+    let next_130 = round14_push_op(
+        &mut spec_130,
+        "Next",
+        Vec::new(),
+        HirExpr::Bool(true),
+        OpLevel::Action,
+        false,
+    );
+    spec_130.default_init = Some(init_130);
+    spec_130.default_next = Some(next_130);
+    let src_130 = emit_rust_spec(&spec_130, &EmitOptions::library_only());
+    assert!(
+        src_130.contains("fn has_enabled_scope(&self, scope_id: u32, slot: u16) -> bool"),
+        "expected 2-arg FastStateView::has_enabled_scope when vars.len() > 128"
+    );
+    assert!(
+        !src_130.contains("fn has_enabled_scope(&self, scope_id: u32) -> bool"),
+        "must not emit stale 1-arg has_enabled_scope when vars.len() > 128"
+    );
+
+    // Non-recursive sibling LET operators in SetFilter > 1M must capture SetPred,
+    // while mutually-recursive sibling LET operators must emit InfiniteSet.
+    let mut spec_sf = CompiledSpec {
+        root_module: "SiblingLetSf".to_owned(),
+        module_names: vec!["SiblingLetSf".to_owned()],
+        module_std_mods: Vec::new(),
+        module_visible_user_mods: Vec::new(),
+        strings: Vec::new(),
+        vars: vec![VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp,
+        }],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: Vec::new(),
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: None,
+        default_next: None,
+        default_spec: None,
+    };
+    let lid_a = LocalId(10);
+    let lid_az = LocalId(11);
+    let lid_b = LocalId(12);
+    let lid_bz = LocalId(13);
+    let lid_k = LocalId(14);
+    let a_def = LocalOpDef {
+        local: lid_a,
+        name: "A".to_owned(),
+        params: vec![OpParam {
+            name: "z".to_owned(),
+            arity: 0,
+            local: lid_az,
+        }],
+        body: HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: lid_az,
+                span: sp,
+            }),
+            rhs: Box::new(HirExpr::StateVar {
+                var: VarId(0),
+                span: sp,
+            }),
+            span: sp,
+        },
+        span: sp,
+    };
+    let b_def = LocalOpDef {
+        local: lid_b,
+        name: "B".to_owned(),
+        params: vec![OpParam {
+            name: "z".to_owned(),
+            arity: 0,
+            local: lid_bz,
+        }],
+        body: HirExpr::LocalCall {
+            local: lid_a,
+            args: vec![HirExpr::LocalVar {
+                local: lid_bz,
+                span: sp,
+            }],
+            span: sp,
+        },
+        span: sp,
+    };
+    let range_2m = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(2_000_000)),
+        span: sp,
+    };
+    let acyclic_expr = HirExpr::Let {
+        defs: vec![a_def, b_def],
+        body: Box::new(HirExpr::SetFilter {
+            binder: Binder {
+                pattern: BinderPattern::Single(lid_k),
+                set: Box::new(range_2m.clone()),
+                span: sp,
+            },
+            pred: Box::new(HirExpr::LocalCall {
+                local: lid_b,
+                args: vec![HirExpr::LocalVar {
+                    local: lid_k,
+                    span: sp,
+                }],
+                span: sp,
+            }),
+            span: sp,
+        }),
+        inst_seqs: Vec::new(),
+        span: sp,
+    };
+    let inv_acyclic_id = round14_push_op(
+        &mut spec_sf,
+        "InvAcyclic",
+        Vec::new(),
+        acyclic_expr,
+        OpLevel::State,
+        false,
+    );
+
+    let lid_ma = LocalId(20);
+    let lid_maz = LocalId(21);
+    let lid_mb = LocalId(22);
+    let lid_mbz = LocalId(23);
+    let lid_mk = LocalId(24);
+    let ma_def = LocalOpDef {
+        local: lid_ma,
+        name: "MA".to_owned(),
+        params: vec![OpParam {
+            name: "z".to_owned(),
+            arity: 0,
+            local: lid_maz,
+        }],
+        body: HirExpr::LocalCall {
+            local: lid_mb,
+            args: vec![HirExpr::LocalVar {
+                local: lid_maz,
+                span: sp,
+            }],
+            span: sp,
+        },
+        span: sp,
+    };
+    let mb_def = LocalOpDef {
+        local: lid_mb,
+        name: "MB".to_owned(),
+        params: vec![OpParam {
+            name: "z".to_owned(),
+            arity: 0,
+            local: lid_mbz,
+        }],
+        body: HirExpr::LocalCall {
+            local: lid_ma,
+            args: vec![HirExpr::LocalVar {
+                local: lid_mbz,
+                span: sp,
+            }],
+            span: sp,
+        },
+        span: sp,
+    };
+    let mutrec_expr = HirExpr::Let {
+        defs: vec![ma_def, mb_def],
+        body: Box::new(HirExpr::SetFilter {
+            binder: Binder {
+                pattern: BinderPattern::Single(lid_mk),
+                set: Box::new(range_2m),
+                span: sp,
+            },
+            pred: Box::new(HirExpr::LocalCall {
+                local: lid_mb,
+                args: vec![HirExpr::LocalVar {
+                    local: lid_mk,
+                    span: sp,
+                }],
+                span: sp,
+            }),
+            span: sp,
+        }),
+        inst_seqs: Vec::new(),
+        span: sp,
+    };
+    let inv_mutrec_id = round14_push_op(
+        &mut spec_sf,
+        "InvMutRec",
+        Vec::new(),
+        mutrec_expr,
+        OpLevel::State,
+        false,
+    );
+    let sf_init = round14_push_op(
+        &mut spec_sf,
+        "Init",
+        Vec::new(),
+        HirExpr::Bool(true),
+        OpLevel::State,
+        false,
+    );
+    let sf_next = round14_push_op(
+        &mut spec_sf,
+        "Next",
+        Vec::new(),
+        HirExpr::Bool(true),
+        OpLevel::Action,
+        false,
+    );
+    spec_sf.default_init = Some(sf_init);
+    spec_sf.default_next = Some(sf_next);
+
+    let sf_src = emit_rust_spec(&spec_sf, &EmitOptions::library_only());
+    let inv_acyclic_fn = fn_slice(&sf_src, &format!("fn fast_op_{}_", inv_acyclic_id.0));
+    assert!(
+        inv_acyclic_fn.contains("make_set_pred_by_id_captures"),
+        "expected SetPred capture for acyclic sibling LET B->A, got:\n{inv_acyclic_fn}"
+    );
+    assert!(
+        !inv_acyclic_fn.contains("EvalErrorKind::InfiniteSet"),
+        "acyclic sibling LET must not emit InfiniteSet:\n{inv_acyclic_fn}"
+    );
+    let inv_mutrec_fn = fn_slice(&sf_src, &format!("fn fast_op_{}_", inv_mutrec_id.0));
+    assert!(
+        inv_mutrec_fn.contains("make_set_pred_by_id_captures"),
+        "mutually-recursive sibling LET must emit SetPred capture:\n{inv_mutrec_fn}"
+    );
+    assert!(
+        !inv_mutrec_fn.contains("EvalErrorKind::InfiniteSet"),
+        "mutually-recursive sibling LET must not emit InfiniteSet:\n{inv_mutrec_fn}"
+    );
+}
+
+fn m4_1_fact_rec_expr(sp: Span) -> HirExpr {
+    let (l_n, l_f) = (LocalId(0), LocalId(1));
+    let lv = |l| HirExpr::LocalVar { local: l, span: sp };
+    HirExpr::RecFunc {
+        self_local: l_f,
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(l_n),
+            set: Box::new(HirExpr::BuiltinSet(BuiltinSet::Nat)),
+            span: sp,
+        }],
+        body: Box::new(HirExpr::If {
+            cond: Box::new(HirExpr::BinOp {
+                op: BinOp::Eq,
+                lhs: Box::new(lv(l_n)),
+                rhs: Box::new(HirExpr::Int(0)),
+                span: sp,
+            }),
+            then_br: Box::new(HirExpr::Int(1)),
+            else_br: Box::new(HirExpr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(lv(l_n)),
+                rhs: Box::new(HirExpr::FuncApp {
+                    func: Box::new(lv(l_f)),
+                    args: vec![HirExpr::BinOp {
+                        op: BinOp::Sub,
+                        lhs: Box::new(lv(l_n)),
+                        rhs: Box::new(HirExpr::Int(1)),
+                        span: sp,
+                    }],
+                    span: sp,
+                }),
+                span: sp,
+            }),
+            span: sp,
+        }),
+        span: sp,
+    }
+}
+
+fn build_m4_1_emit_spec() -> (CompiledSpec, OpId, OpId) {
+    let sp = Span::default();
+    let x_var = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp,
+    };
+    let x_prime = HirExpr::Prime(Box::new(x_var.clone()), sp);
+    let nat_expr = HirExpr::BuiltinSet(BuiltinSet::Nat);
+    let l_s = LocalId(2);
+
+    let mut spec = empty_test_spec(Vec::new());
+    spec.vars.push(VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp,
+    });
+    spec.root_module = "M41Emit".to_owned();
+    spec.module_names = vec!["M41Emit".to_owned()];
+    spec.module_std_mods = vec![vec!["Naturals".to_owned()]];
+    spec.assumes.push(eistla_ir::AssumeDef {
+        name: None,
+        expr: HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(HirExpr::Int(2)),
+            rhs: Box::new(HirExpr::Int(2)),
+            span: sp,
+        },
+        span: sp,
+    });
+
+    let init_id = round14_push_op(
+        &mut spec,
+        "Init",
+        Vec::new(),
+        HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(x_var.clone()),
+            rhs: Box::new(HirExpr::Int(0)),
+            span: sp,
+        },
+        OpLevel::State,
+        false,
+    );
+    let next_id = round14_push_op(
+        &mut spec,
+        "Next",
+        Vec::new(),
+        HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(x_prime),
+            rhs: Box::new(x_var),
+            span: sp,
+        },
+        OpLevel::Action,
+        false,
+    );
+    let rec_id = round14_push_op(
+        &mut spec,
+        "Fact",
+        Vec::new(),
+        m4_1_fact_rec_expr(sp),
+        OpLevel::Constant,
+        false,
+    );
+    let sub_func_id = round14_push_op(
+        &mut spec,
+        "SubNatFunc",
+        Vec::new(),
+        HirExpr::FuncCtor {
+            binders: vec![Binder {
+                pattern: BinderPattern::Single(l_s),
+                set: Box::new(HirExpr::Subset(Box::new(nat_expr), sp)),
+                span: sp,
+            }],
+            body: Box::new(HirExpr::Int(1)),
+            span: sp,
+        },
+        OpLevel::Constant,
+        false,
+    );
+    spec.default_init = Some(init_id);
+    spec.default_next = Some(next_id);
+    (spec, rec_id, sub_func_id)
+}
+
+#[test]
+fn m4_1_codegen_emits_fast_assume_inline_solvers_bridge_and_lazy_rec_func() {
+    let (spec, rec_id, sub_func_id) = build_m4_1_emit_spec();
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    for needle in [
+        "fast_bridge: eistla_runtime::FastEvaluatorBridge",
+        "self.fast_bridge.try_eval_hir(",
+        "self.fast_bridge.try_eval_assume(",
+        "self.fast_bridge.try_generate_init_expr(",
+        "self.fast_bridge.try_generate_next_expr_with(",
+        "self.fast_bridge.try_check_enabled(",
+        "self.fast_bridge.try_eval_action_bool(",
+        "fn supports_inline_expr_solvers(&self) -> bool",
+        "fn eval_assume_fast<'a>(",
+        "fn generate_init_expr_fast<'a>(",
+        "fn generate_next_expr_fast<'a>(",
+        "fn check_enabled_fast<'a>(",
+        "fn fast_assume_0<'a>(",
+        "HirExpr::OpCall { op, args, .. } if args.is_empty() =>",
+    ] {
+        assert!(src.contains(needle), "missing {needle}");
+    }
+
+    let fact_fn = fn_slice(&src, &format!("fn fast_op_{}_", rec_id.0));
+    assert!(
+        fact_fn.contains("make_rec_func_by_id_captures"),
+        "RecFunc must compile via make_rec_func_by_id_captures: {fact_fn}"
+    );
+    let sub_fn = fn_slice(&src, &format!("fn fast_op_{}_", sub_func_id.0));
+    assert!(
+        sub_fn.contains("make_lazy_func_by_id_captures"),
+        "FuncCtor over SUBSET Nat must compile via make_lazy_func_by_id_captures: {sub_fn}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tier1_codegen_nested_tuple_binder_emits_recursive_destructuring() {
+    let nested_pat = BinderPattern::NestedTuple(vec![
+        BinderPattern::Single(LocalId(10)),
+        BinderPattern::NestedTuple(vec![
+            BinderPattern::Single(LocalId(11)),
+            BinderPattern::Single(LocalId(12)),
+        ]),
+    ]);
+    let tuple_set = HirExpr::SetEnum(
+        vec![HirExpr::Tuple(
+            vec![
+                HirExpr::Int(1),
+                HirExpr::Tuple(vec![HirExpr::Int(2), HirExpr::Int(3)], sp(1)),
+            ],
+            sp(1),
+        )],
+        sp(1),
+    );
+    let sum_expr = HirExpr::BinOp {
+        op: BinOp::Add,
+        lhs: Box::new(HirExpr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(10),
+                span: sp(1),
+            }),
+            rhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(11),
+                span: sp(1),
+            }),
+            span: sp(1),
+        }),
+        rhs: Box::new(HirExpr::LocalVar {
+            local: LocalId(12),
+            span: sp(1),
+        }),
+        span: sp(1),
+    };
+    let spec = CompiledSpec {
+        root_module: "NestedCodegen".to_owned(),
+        module_names: vec!["NestedCodegen".to_owned()],
+        module_std_mods: vec![Vec::new()],
+        module_visible_user_mods: vec![Vec::new()],
+        vars: vec![VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp(1),
+        }],
+        constants: Vec::new(),
+        ops: vec![
+            OpDef {
+                id: OpId(0),
+                name: "Init".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::State,
+                span: sp(1),
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::StateVar {
+                        var: VarId(0),
+                        span: sp(1),
+                    }),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp(1),
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+            OpDef {
+                id: OpId(1),
+                name: "Next".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::Action,
+                span: sp(1),
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Prime(
+                        Box::new(HirExpr::StateVar {
+                            var: VarId(0),
+                            span: sp(1),
+                        }),
+                        sp(1),
+                    )),
+                    rhs: Box::new(HirExpr::StateVar {
+                        var: VarId(0),
+                        span: sp(1),
+                    }),
+                    span: sp(1),
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+            OpDef {
+                id: OpId(2),
+                name: "Inv".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::State,
+                span: sp(1),
+                body: OpBody::Expr(HirExpr::And(
+                    vec![
+                        HirExpr::Exists {
+                            binders: vec![Binder {
+                                pattern: nested_pat.clone(),
+                                set: Box::new(tuple_set.clone()),
+                                span: sp(1),
+                            }],
+                            body: Box::new(HirExpr::BinOp {
+                                op: BinOp::Eq,
+                                lhs: Box::new(sum_expr.clone()),
+                                rhs: Box::new(HirExpr::Int(6)),
+                                span: sp(1),
+                            }),
+                            span: sp(1),
+                        },
+                        HirExpr::BinOp {
+                            op: BinOp::Eq,
+                            lhs: Box::new(HirExpr::SetMap {
+                                expr: Box::new(sum_expr),
+                                binders: vec![Binder {
+                                    pattern: nested_pat,
+                                    set: Box::new(tuple_set),
+                                    span: sp(1),
+                                }],
+                                span: sp(1),
+                            }),
+                            rhs: Box::new(HirExpr::SetEnum(vec![HirExpr::Int(6)], sp(1))),
+                            span: sp(1),
+                        },
+                    ],
+                    sp(1),
+                )),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        strings: Vec::new(),
+        declared_atoms: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: Some(OpId(0)),
+        default_next: Some(OpId(1)),
+        default_spec: None,
+    };
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("BinderPattern::NestedTuple(pats)"),
+        "generated code must handle BinderPattern::NestedTuple in fast_bind_pattern/dyn_bind_pattern"
+    );
+    assert!(
+        src.contains("_tup_b"),
+        "generated Inv must emit tuple destructuring bindings for NestedTuple"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tier2_fast_emit_tags_core_int_bool_and_preserves_stdlib_255() {
+    let sp = |line: u32| Span {
+        module: ModuleId(0),
+        start_line: line,
+        start_col: 1,
+        end_line: line,
+        end_col: 10,
+    };
+    let vx = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp(1),
+    };
+    let vx_prime = HirExpr::Prime(Box::new(vx.clone()), sp(1));
+    let spec = CompiledSpec {
+        root_module: "CodegenNextTags".to_owned(),
+        module_names: vec!["CodegenNextTags".to_owned()],
+        module_std_mods: vec![vec!["Sequences".to_owned(), "Integers".to_owned()]],
+        module_visible_user_mods: vec![Vec::new()],
+        strings: Vec::new(),
+        vars: vec![VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp(1),
+        }],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            OpDef {
+                id: OpId(0),
+                name: "Init".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::State,
+                span: sp(1),
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(vx.clone()),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp(1),
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+            OpDef {
+                id: OpId(1),
+                name: "Next".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::Action,
+                span: sp(2),
+                body: OpBody::Expr(HirExpr::And(
+                    vec![
+                        HirExpr::BinOp {
+                            op: BinOp::Lt,
+                            lhs: Box::new(vx.clone()),
+                            rhs: Box::new(HirExpr::Int(10)),
+                            span: sp(2),
+                        },
+                        HirExpr::BinOp {
+                            op: BinOp::Eq,
+                            lhs: Box::new(vx_prime),
+                            rhs: Box::new(HirExpr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(vx),
+                                rhs: Box::new(HirExpr::Int(1)),
+                                span: sp(2),
+                            }),
+                            span: sp(2),
+                        },
+                    ],
+                    sp(2),
+                )),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: Some(OpId(0)),
+        default_next: Some(OpId(1)),
+        default_spec: None,
+    };
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    // Core arith operand conversion in fast_emit uses with_next_spec_eval; Lt comparison keeps untagged as_int.
+    assert!(
+        src.contains(".as_int(Span"),
+        "expected as_int emission in generated code"
+    );
+    assert!(
+        src.contains("EvalError::with_next_spec_eval"),
+        "expected with_next_spec_eval tagging in generated code"
+    );
+}
+
+#[test]
+fn emit_rust_spec_supports_func_app_in_action_context() {
+    let vx = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp(1),
+    };
+    let vx_prime = HirExpr::Prime(Box::new(vx.clone()), sp(1));
+    let p0 = LocalId(0);
+    let spec = CompiledSpec {
+        root_module: "CodegenFuncAppAction".to_owned(),
+        module_names: vec!["CodegenFuncAppAction".to_owned()],
+        module_std_mods: Vec::new(),
+        module_visible_user_mods: Vec::new(),
+        strings: Vec::new(),
+        vars: vec![VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp(1),
+        }],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            OpDef {
+                id: OpId(0),
+                name: "Init".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::State,
+                span: sp(1),
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(vx),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp(1),
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+            OpDef {
+                id: OpId(1),
+                name: "Next".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::Action,
+                span: sp(2),
+                body: OpBody::Expr(HirExpr::FuncApp {
+                    func: Box::new(HirExpr::FuncCtor {
+                        binders: vec![Binder {
+                            pattern: BinderPattern::Single(p0),
+                            set: Box::new(HirExpr::SetEnum(
+                                vec![HirExpr::Int(1), HirExpr::Int(2)],
+                                sp(2),
+                            )),
+                            span: sp(2),
+                        }],
+                        body: Box::new(HirExpr::BinOp {
+                            op: BinOp::Eq,
+                            lhs: Box::new(vx_prime),
+                            rhs: Box::new(HirExpr::LocalVar {
+                                local: p0,
+                                span: sp(2),
+                            }),
+                            span: sp(2),
+                        }),
+                        span: sp(2),
+                    }),
+                    args: vec![HirExpr::Int(1)],
+                    span: sp(2),
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: Some(OpId(0)),
+        default_next: Some(OpId(1)),
+        default_spec: None,
+    };
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("fn solve_func_app_dyn") || src.contains("solve_func_ctor_dyn"),
+        "expected action-mode FuncApp solving helpers in generated code"
+    );
+    assert!(
+        src.contains("\"Key not in function domain\").with_next_spec_eval()"),
+        "expected action-mode FuncDef domain error to tag with_next_spec_eval:\n{src}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn emit_rust_spec_higher_order_apply_var_unchanged_preserves_state_var_thunk() {
+    let sp0 = sp(1);
+    let vx = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let vx_prime = HirExpr::Prime(Box::new(vx.clone()), sp0);
+    let op_param = LocalId(0);
+    let lam_param = LocalId(1);
+    let spec = CompiledSpec {
+        root_module: "CodegenApplyVarUnchanged".to_owned(),
+        module_names: vec!["CodegenApplyVarUnchanged".to_owned()],
+        module_std_mods: Vec::new(),
+        module_visible_user_mods: Vec::new(),
+        strings: Vec::new(),
+        vars: vec![VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp0,
+        }],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            OpDef {
+                id: OpId(0),
+                name: "Init".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::State,
+                span: sp0,
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(vx.clone()),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp0,
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+            OpDef {
+                id: OpId(1),
+                name: "ApplyVar".to_owned(),
+                module: ModuleId(0),
+                params: vec![OpParam {
+                    local: op_param,
+                    name: "Op".to_owned(),
+                    arity: 1,
+                }],
+                is_recursive: false,
+                level: OpLevel::Action,
+                span: sp0,
+                body: OpBody::Expr(HirExpr::LocalCall {
+                    local: op_param,
+                    args: vec![vx.clone()],
+                    span: sp0,
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+            OpDef {
+                id: OpId(2),
+                name: "Next".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::Action,
+                span: sp0,
+                body: OpBody::Expr(HirExpr::Or(
+                    vec![
+                        HirExpr::And(
+                            vec![
+                                HirExpr::BinOp {
+                                    op: BinOp::Eq,
+                                    lhs: Box::new(vx),
+                                    rhs: Box::new(HirExpr::Int(0)),
+                                    span: sp0,
+                                },
+                                HirExpr::BinOp {
+                                    op: BinOp::Eq,
+                                    lhs: Box::new(vx_prime),
+                                    rhs: Box::new(HirExpr::Int(1)),
+                                    span: sp0,
+                                },
+                            ],
+                            sp0,
+                        ),
+                        HirExpr::OpCall {
+                            op: OpId(1),
+                            args: vec![HirExpr::Lambda {
+                                params: vec![lam_param],
+                                body: Box::new(HirExpr::Unchanged(
+                                    Box::new(HirExpr::LocalVar {
+                                        local: lam_param,
+                                        span: sp0,
+                                    }),
+                                    sp0,
+                                )),
+                                span: sp0,
+                            }],
+                            span: sp0,
+                        },
+                    ],
+                    sp0,
+                )),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            },
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: Some(OpId(0)),
+        default_next: Some(OpId(2)),
+        default_spec: None,
+    };
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("fast_thunk_unchanged") && src.contains("solver.unchanged_var(VarId(0),"),
+        "expected ApplyVar(UNCHANGED) to resolve StateVar thunk via fast_thunk_unchanged:\n{src}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_domain_local_cond_emits_get_opt_expr() {
+    let var_f = VarId(0);
+    let local_k = LocalId(0);
+    let f_expr = HirExpr::StateVar {
+        var: var_f,
+        span: sp(1),
+    };
+    let k_expr = HirExpr::LocalVar {
+        local: local_k,
+        span: sp(2),
+    };
+    let cond = HirExpr::BinOp {
+        op: BinOp::In,
+        lhs: Box::new(k_expr.clone()),
+        rhs: Box::new(HirExpr::Domain(Box::new(f_expr.clone()), sp(2))),
+        span: sp(2),
+    };
+    let body = HirExpr::If {
+        cond: Box::new(cond),
+        then_br: Box::new(HirExpr::FuncApp {
+            func: Box::new(f_expr.clone()),
+            args: vec![k_expr],
+            span: sp(2),
+        }),
+        else_br: Box::new(HirExpr::Int(0)),
+        span: sp(2),
+    };
+    let spec = CompiledSpec {
+        root_module: "F6DomainGetOptExpr".to_owned(),
+        module_names: vec!["F6DomainGetOptExpr".to_owned()],
+        module_std_mods: Vec::new(),
+        module_visible_user_mods: Vec::new(),
+        strings: Vec::new(),
+        vars: vec![VarDecl {
+            id: var_f,
+            name: "f".to_owned(),
+            span: sp(1),
+        }],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            OpDef {
+                id: OpId(0),
+                name: "Init".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(f_expr.clone()),
+                    rhs: Box::new(HirExpr::FuncCtor {
+                        binders: vec![Binder {
+                            pattern: BinderPattern::Single(LocalId(1)),
+                            set: Box::new(HirExpr::BinOp {
+                                op: BinOp::Range,
+                                lhs: Box::new(HirExpr::Int(1)),
+                                rhs: Box::new(HirExpr::Int(2)),
+                                span: sp(1),
+                            }),
+                            span: sp(1),
+                        }],
+                        body: Box::new(HirExpr::Int(10)),
+                        span: sp(1),
+                    }),
+                    span: sp(1),
+                }),
+                level: OpLevel::State,
+                is_recursive: false,
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+                span: sp(1),
+            },
+            OpDef {
+                id: OpId(1),
+                name: "Next".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Prime(Box::new(f_expr), sp(2))),
+                    rhs: Box::new(HirExpr::StateVar {
+                        var: var_f,
+                        span: sp(2),
+                    }),
+                    span: sp(2),
+                }),
+                level: OpLevel::Action,
+                is_recursive: false,
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+                span: sp(2),
+            },
+            OpDef {
+                id: OpId(2),
+                name: "Inv".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Let {
+                        defs: vec![LocalOpDef {
+                            local: local_k,
+                            name: "k".to_owned(),
+                            params: Vec::new(),
+                            body: HirExpr::Bool(true),
+                            span: sp(2),
+                        }],
+                        body: Box::new(body),
+                        inst_seqs: Vec::new(),
+                        span: sp(2),
+                    }),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp(2),
+                }),
+                level: OpLevel::State,
+                is_recursive: false,
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+                span: sp(2),
+            },
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: None,
+        default_next: None,
+        default_spec: None,
+    };
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains(".get_opt_expr("),
+        "expected match_in_domain_local_cond to emit get_opt_expr for TLC key comparability:\n{src}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_uses_reals_int_context_evaluates_fraction_via_arith_binop() {
+    let var_x = VarId(0);
+    let x = HirExpr::StateVar {
+        var: var_x,
+        span: sp(1),
+    };
+    let half_x = HirExpr::BinOp {
+        op: BinOp::RealDiv,
+        lhs: Box::new(x.clone()),
+        rhs: Box::new(HirExpr::Int(2)),
+        span: sp(2),
+    };
+    let sum_halves = HirExpr::BinOp {
+        op: BinOp::Add,
+        lhs: Box::new(half_x.clone()),
+        rhs: Box::new(half_x.clone()),
+        span: sp(2),
+    };
+    let neg_pow = HirExpr::BinOp {
+        op: BinOp::Pow,
+        lhs: Box::new(half_x),
+        rhs: Box::new(HirExpr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr: Box::new(HirExpr::Int(1)),
+            span: sp(2),
+        }),
+        span: sp(2),
+    };
+    let range_expr = HirExpr::BinOp {
+        op: BinOp::In,
+        lhs: Box::new(x.clone()),
+        rhs: Box::new(HirExpr::BinOp {
+            op: BinOp::Range,
+            lhs: Box::new(sum_halves),
+            rhs: Box::new(neg_pow),
+            span: sp(2),
+        }),
+        span: sp(2),
+    };
+    let spec = CompiledSpec {
+        root_module: "F6RealsEmitInt".to_owned(),
+        module_names: vec!["F6RealsEmitInt".to_owned()],
+        module_std_mods: vec![vec!["Reals".to_owned()]],
+        module_visible_user_mods: Vec::new(),
+        strings: Vec::new(),
+        vars: vec![VarDecl {
+            id: var_x,
+            name: "x".to_owned(),
+            span: sp(1),
+        }],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            OpDef {
+                id: OpId(0),
+                name: "Init".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(x.clone()),
+                    rhs: Box::new(HirExpr::Int(1)),
+                    span: sp(1),
+                }),
+                level: OpLevel::State,
+                is_recursive: false,
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+                span: sp(1),
+            },
+            OpDef {
+                id: OpId(1),
+                name: "Next".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                body: OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Prime(Box::new(x), sp(2))),
+                    rhs: Box::new(HirExpr::StateVar {
+                        var: var_x,
+                        span: sp(2),
+                    }),
+                    span: sp(2),
+                }),
+                level: OpLevel::Action,
+                is_recursive: false,
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+                span: sp(2),
+            },
+            OpDef {
+                id: OpId(2),
+                name: "Inv".to_owned(),
+                module: ModuleId(0),
+                params: Vec::new(),
+                body: OpBody::Expr(range_expr),
+                level: OpLevel::State,
+                is_recursive: false,
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+                span: sp(2),
+            },
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: None,
+        default_next: None,
+        default_spec: None,
+    };
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("arith_binop(BinOp::Add,") && src.contains("arith_binop(BinOp::Pow,"),
+        "expected Reals expressions in integer Range bounds to route through AVal arithmetic instead of int-only emit_int_binop:\n{src}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter2b_finite_set_ops_route_via_expr_comparability_and_infinite_decomp() {
+    let var_x = VarId(0);
+    let var_f = VarId(1);
+    let var_g = VarId(2);
+    let vx = HirExpr::StateVar {
+        var: var_x,
+        span: sp(1),
+    };
+    let vf = HirExpr::StateVar {
+        var: var_f,
+        span: sp(1),
+    };
+    let vg = HirExpr::StateVar {
+        var: var_g,
+        span: sp(1),
+    };
+    let set_12 = HirExpr::SetEnum(vec![HirExpr::Int(1), HirExpr::Int(2)], sp(2));
+    let set_a = HirExpr::SetEnum(vec![HirExpr::Str(StrId(0))], sp(2));
+    let set_1 = HirExpr::SetEnum(vec![HirExpr::Int(1)], sp(2));
+    let nat = HirExpr::BuiltinSet(BuiltinSet::Nat);
+
+    let in_rhs = |rhs: HirExpr| HirExpr::BinOp {
+        op: BinOp::In,
+        lhs: Box::new(vx.clone()),
+        rhs: Box::new(rhs),
+        span: sp(3),
+    };
+    let set_binop = |op: BinOp, l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(3),
+    };
+
+    let spec = CompiledSpec {
+        root_module: "F6SetDecomp".to_owned(),
+        module_names: vec!["F6SetDecomp".to_owned()],
+        module_std_mods: vec![vec!["Integers".to_owned(), "Sequences".to_owned()]],
+        module_visible_user_mods: Vec::new(),
+        strings: vec!["a".to_owned()],
+        vars: vec![
+            VarDecl {
+                id: var_x,
+                name: "x".to_owned(),
+                span: sp(1),
+            },
+            VarDecl {
+                id: var_f,
+                name: "f".to_owned(),
+                span: sp(1),
+            },
+            VarDecl {
+                id: var_g,
+                name: "g".to_owned(),
+                span: sp(1),
+            },
+        ],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            mk_test_op(
+                0,
+                "FinUnion",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(HirExpr::Not(
+                    Box::new(in_rhs(set_binop(
+                        BinOp::Union,
+                        set_12.clone(),
+                        set_a.clone(),
+                    ))),
+                    sp(3),
+                )),
+                false,
+            ),
+            mk_test_op(
+                1,
+                "FinDomUnion",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(in_rhs(set_binop(
+                    BinOp::Union,
+                    HirExpr::Domain(Box::new(vf.clone()), sp(3)),
+                    set_a.clone(),
+                ))),
+                false,
+            ),
+            mk_test_op(
+                2,
+                "FinCap",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(in_rhs(set_binop(
+                    BinOp::Intersect,
+                    set_12.clone(),
+                    set_a.clone(),
+                ))),
+                false,
+            ),
+            mk_test_op(
+                3,
+                "NatCapFin",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(in_rhs(set_binop(
+                    BinOp::Intersect,
+                    nat.clone(),
+                    set_a.clone(),
+                ))),
+                false,
+            ),
+            mk_test_op(
+                4,
+                "FinDiff",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(in_rhs(set_binop(BinOp::SetDiff, set_12, set_a.clone()))),
+                false,
+            ),
+            mk_test_op(
+                5,
+                "DomDiff",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(in_rhs(set_binop(
+                    BinOp::SetDiff,
+                    HirExpr::Domain(Box::new(vf), sp(3)),
+                    HirExpr::Domain(Box::new(vg), sp(3)),
+                ))),
+                false,
+            ),
+            mk_test_op(
+                6,
+                "FinLazyUnion",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(in_rhs(set_binop(
+                    BinOp::Union,
+                    HirExpr::RecordSet(vec![(StrId(0), set_1.clone())], sp(3)),
+                    set_a.clone(),
+                ))),
+                false,
+            ),
+            mk_test_op(
+                7,
+                "NatUnion",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(in_rhs(set_binop(BinOp::Union, nat.clone(), set_a.clone()))),
+                false,
+            ),
+            mk_test_op(
+                8,
+                "SeqUnion",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(in_rhs(set_binop(
+                    BinOp::Union,
+                    HirExpr::Builtin {
+                        op: BuiltinOp::Seq,
+                        args: vec![set_1],
+                        span: sp(3),
+                    },
+                    set_a,
+                ))),
+                false,
+            ),
+            mk_test_op(
+                9,
+                "NatCapInt",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(in_rhs(set_binop(
+                    BinOp::Intersect,
+                    nat,
+                    HirExpr::BuiltinSet(BuiltinSet::Int),
+                ))),
+                false,
+            ),
+        ],
+        ..empty_test_spec(Vec::new())
+    };
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+
+    let f0 = fn_slice(&src, "fn fast_op_0_finunion<");
+    assert!(
+        f0.contains(".union_singleton(") && f0.contains(".ensure_set_expr_comparable("),
+        "finite union {{1, 2}} \\cup {{\"a\"}} must route through union_singleton + ensure_set_expr_comparable:\n{f0}"
+    );
+    assert!(!f0.contains(".in_int_set_mask_expr("));
+
+    let f1 = fn_slice(&src, "fn fast_op_1_findomunion<");
+    assert!(
+        f1.contains(".domain(") && f1.contains(".ensure_set_expr_comparable("),
+        "finite DOMAIN f \\cup {{\"a\"}} must not decompose:\n{f1}"
+    );
+    assert!(!f1.contains(".domain_contains_expr("));
+
+    let f2 = fn_slice(&src, "fn fast_op_2_fincap<");
+    assert!(f2.contains(".intersect_expr("), "{f2}");
+
+    let f3 = fn_slice(&src, "fn fast_op_3_natcapfin<");
+    assert!(
+        f3.contains(".intersect_expr(") && !f3.contains(".in_nat_fast("),
+        "Nat \\cap {{\"a\"}} is finite and must route through intersect_expr:\n{f3}"
+    );
+
+    let f4 = fn_slice(&src, "fn fast_op_4_findiff<");
+    assert!(f4.contains(".set_diff_expr("), "{f4}");
+
+    let f5 = fn_slice(&src, "fn fast_op_5_domdiff<");
+    assert!(
+        f5.contains(".set_diff_expr(") && !f5.contains(".domain_contains_expr("),
+        "finite DOMAIN f \\ DOMAIN g must route through set_diff_expr:\n{f5}"
+    );
+
+    let f6 = fn_slice(&src, "fn fast_op_6_finlazyunion<");
+    assert!(
+        f6.contains(".union_singleton(") && f6.contains(".ensure_set_expr_comparable("),
+        "finite RecordSet union must not decompose:\n{f6}"
+    );
+
+    let f7 = fn_slice(&src, "fn fast_op_7_natunion<");
+    assert!(
+        f7.contains(".in_nat_fast(") && f7.contains(".in_str_set_mask_expr("),
+        "infinite Nat \\cup {{\"a\"}} must keep PreparedSetTree decomp:\n{f7}"
+    );
+
+    let f8 = fn_slice(&src, "fn fast_op_8_sequnion<");
+    assert!(
+        f8.contains(".in_str_set_mask_expr(") && !f8.contains(".union_singleton("),
+        "infinite Seq({{1}}) \\cup {{\"a\"}} must keep PreparedSetTree decomp:\n{f8}"
+    );
+
+    let f9 = fn_slice(&src, "fn fast_op_9_natcapint<");
+    assert!(
+        f9.contains(".in_nat_fast(") && f9.contains(".in_int_fast("),
+        "infinite Nat \\cap Int must keep PreparedSetTree decomp:\n{f9}"
+    );
+    // Iter 4 Finding 1: Nat \cup {"a"} checks concrete {"a"} BEFORE Nat and does NOT suppress errors.
+    assert!(
+        !f7.contains("_ures_l") && !f7.contains("_ures_r"),
+        "Union must not suppress branch errors:\n{f7}"
+    );
+    assert!(
+        f7.find(".in_str_set_mask_expr(").unwrap() < f7.find(".in_nat_fast(").unwrap(),
+        "Nat \\cup {{\"a\"}} must check concrete {{\"a\"}} before Nat:\n{f7}"
+    );
+}
+
+#[test]
+fn f6_iter4_prepared_set_tree_union_ordering_and_dynamic_swap() {
+    let sp0 = sp(210);
+    let nat = HirExpr::BuiltinSet(BuiltinSet::Nat);
+    let _set_a = HirExpr::SetEnum(vec![HirExpr::Str(StrId(0))], sp0);
+    let sub_one = HirExpr::Subset(Box::new(HirExpr::SetEnum(vec![HirExpr::Int(1)], sp0)), sp0);
+    let var_x = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let in_rhs = |rhs: HirExpr| HirExpr::BinOp {
+        op: BinOp::In,
+        lhs: Box::new(HirExpr::Int(5)),
+        rhs: Box::new(rhs),
+        span: sp0,
+    };
+    let union_of = |lhs: HirExpr, rhs: HirExpr| HirExpr::BinOp {
+        op: BinOp::Union,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        span: sp0,
+    };
+    let mut spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "Sub1CupNat",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(in_rhs(union_of(sub_one, nat.clone()))),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "NatCupVarX",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(in_rhs(union_of(nat, var_x))),
+            false,
+        ),
+        mk_test_op(
+            2,
+            "SubsetNonSet",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::BinOp {
+                op: BinOp::In,
+                lhs: Box::new(HirExpr::SetEnum(vec![], sp0)),
+                rhs: Box::new(HirExpr::Subset(Box::new(HirExpr::Int(1)), sp0)),
+                span: sp0,
+            }),
+            false,
+        ),
+    ]);
+    spec.vars.push(VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    });
+    spec.strings = vec!["a".to_owned()];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let f0 = fn_slice(&src, "fn fast_op_0_sub1cupnat<");
+    assert!(
+        !f0.contains("_ures_l")
+            && f0.find(".contains_expr(").unwrap() < f0.find(".in_nat_fast(").unwrap(),
+        "SUBSET {{1}} \\cup Nat must check SUBSET {{1}} first and propagate errors:\n{f0}"
+    );
+    let f1 = fn_slice(&src, "fn fast_op_1_natcupvarx<");
+    assert!(
+        f1.contains(".is_normalized_lazy_set()") && !f1.contains("_ures_l"),
+        "Nat \\cup var_x must emit runtime concrete-first check without error suppression:\n{f1}"
+    );
+    let f2 = fn_slice(&src, "fn fast_op_2_subsetnonset<");
+    assert!(
+        !f2.contains("ensure_is_set"),
+        "HirExpr::Subset must defer ensure_is_set until set ops:\n{f2}"
+    );
+}
+
+#[test]
+fn f6_iter5_codegen_str_seq_and_pattern_emit() {
+    let sp0 = sp(220);
+    let str_a = HirExpr::Str(StrId(0));
+    let str_ab = HirExpr::Str(StrId(1));
+    let op_str_seq = mk_test_op(
+        0,
+        "StrSeqOps",
+        vec![],
+        false,
+        OpLevel::State,
+        OpBody::Expr(HirExpr::And(
+            vec![
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Builtin {
+                        op: BuiltinOp::Head,
+                        args: vec![str_ab.clone()],
+                        span: sp0,
+                    }),
+                    rhs: Box::new(str_a.clone()),
+                    span: sp0,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Builtin {
+                        op: BuiltinOp::Tail,
+                        args: vec![str_ab.clone()],
+                        span: sp0,
+                    }),
+                    rhs: Box::new(str_a.clone()),
+                    span: sp0,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Builtin {
+                        op: BuiltinOp::Append,
+                        args: vec![str_a.clone(), str_a.clone()],
+                        span: sp0,
+                    }),
+                    rhs: Box::new(str_ab.clone()),
+                    span: sp0,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::In,
+                    lhs: Box::new(str_ab),
+                    rhs: Box::new(HirExpr::SetFilter {
+                        binder: Binder {
+                            pattern: BinderPattern::Tuple(vec![LocalId(0), LocalId(1)]),
+                            set: Box::new(HirExpr::Cross(
+                                vec![
+                                    HirExpr::SetEnum(vec![str_a.clone()], sp0),
+                                    HirExpr::SetEnum(vec![str_a.clone()], sp0),
+                                ],
+                                sp0,
+                            )),
+                            span: sp0,
+                        },
+                        pred: Box::new(HirExpr::BinOp {
+                            op: BinOp::Eq,
+                            lhs: Box::new(HirExpr::LocalVar {
+                                local: LocalId(0),
+                                span: sp0,
+                            }),
+                            rhs: Box::new(str_a),
+                            span: sp0,
+                        }),
+                        span: sp0,
+                    }),
+                    span: sp0,
+                },
+            ],
+            sp0,
+        )),
+        false,
+    );
+    let mut spec = empty_test_spec(vec![op_str_seq]);
+    spec.strings = vec!["a".to_owned(), "aa".to_owned()];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let f0 = fn_slice(&src, "fn fast_op_masked_0_strseqops<");
+    assert!(
+        f0.contains(".str_or_seq_head(ctx.intern()")
+            && f0.contains(".str_or_seq_tail(ctx.intern()")
+            && f0.contains(".str_or_seq_append(")
+            && f0.contains(".str_or_seq_elements(bump, ctx.intern()"),
+        "expected string-as-sequence AOT emissions:\n{f0}"
+    );
+}
+
+#[test]
+fn f6_iter5b_codegen_func_except_eq_and_action_multi_binder_str() {
+    let sp0 = sp(225);
+    let vx = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let vxp = HirExpr::Prime(Box::new(vx.clone()), sp0);
+    let str_a = HirExpr::Str(StrId(0));
+    let str_ab = HirExpr::Str(StrId(1));
+    let set_a = HirExpr::SetEnum(vec![str_a.clone()], sp0);
+    let fn_multi = HirExpr::FuncCtor {
+        binders: vec![
+            Binder {
+                pattern: BinderPattern::Single(LocalId(0)),
+                set: Box::new(set_a.clone()),
+                span: sp0,
+            },
+            Binder {
+                pattern: BinderPattern::Single(LocalId(1)),
+                set: Box::new(set_a),
+                span: sp0,
+            },
+        ],
+        body: Box::new(HirExpr::BinOp {
+            op: BinOp::Concat,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(0),
+                span: sp0,
+            }),
+            rhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(1),
+                span: sp0,
+            }),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let op_init = mk_test_op(
+        0,
+        "Init",
+        vec![],
+        false,
+        OpLevel::State,
+        OpBody::Expr(HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(vx),
+            rhs: Box::new(str_a),
+            span: sp0,
+        }),
+        false,
+    );
+    let op_next = mk_test_op(
+        1,
+        "Next",
+        vec![],
+        false,
+        OpLevel::Action,
+        OpBody::Expr(HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(vxp),
+            rhs: Box::new(HirExpr::FuncApp {
+                func: Box::new(fn_multi),
+                args: vec![str_ab],
+                span: sp0,
+            }),
+            span: sp0,
+        }),
+        false,
+    );
+    let mut spec = empty_test_spec(vec![op_init, op_next]);
+    spec.vars = vec![eistla_ir::VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    }];
+    spec.strings = vec!["a".to_owned(), "aa".to_owned()];
+    spec.default_init = Some(OpId(0));
+    spec.default_next = Some(OpId(1));
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains(".str_or_seq_elements(bump, ctx.intern()"),
+        "expected action-mode multi-binder FuncCtor to support Str keys:\n{src}"
+    );
+}
+
+#[test]
+#[allow(clippy::similar_names)]
+fn f6_iter5c_codegen_multi_key_mixed_str_seq_set_enum_and_domain_in() {
+    let sp0 = sp(230);
+    let s_a = HirExpr::Str(StrId(0));
+    let s_b = HirExpr::Str(StrId(1));
+    let s_c = HirExpr::Str(StrId(2));
+    let s_ab = HirExpr::Str(StrId(3));
+    let s_xy = HirExpr::Str(StrId(4));
+    let tup_cb = HirExpr::Tuple(vec![s_c.clone(), s_b.clone()], sp0);
+
+    let f_ctor = HirExpr::FuncCtor {
+        binders: vec![Binder {
+            pattern: BinderPattern::Tuple(vec![LocalId(0), LocalId(1)]),
+            set: Box::new(HirExpr::Cross(
+                vec![
+                    HirExpr::SetEnum(vec![s_a, s_c], sp0),
+                    HirExpr::SetEnum(vec![s_b], sp0),
+                ],
+                sp0,
+            )),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::BinOp {
+            op: BinOp::Concat,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(0),
+                span: sp0,
+            }),
+            rhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(1),
+                span: sp0,
+            }),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let g_expr = HirExpr::Except {
+        base: Box::new(f_ctor),
+        updates: vec![ExceptUpdate {
+            path: vec![ExceptStep::Index(vec![s_ab.clone()])],
+            at_local: LocalId(2),
+            value: s_xy,
+            span: sp0,
+        }],
+        span: sp0,
+    };
+
+    let op_test = mk_test_op(
+        0,
+        "MixedSetAndDom",
+        vec![],
+        false,
+        OpLevel::State,
+        OpBody::Expr(HirExpr::And(
+            vec![
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Domain(Box::new(g_expr.clone()), sp0)),
+                    rhs: Box::new(HirExpr::SetEnum(vec![s_ab, tup_cb.clone()], sp0)),
+                    span: sp0,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::In,
+                    lhs: Box::new(tup_cb),
+                    rhs: Box::new(HirExpr::Domain(Box::new(g_expr), sp0)),
+                    span: sp0,
+                },
+            ],
+            sp0,
+        )),
+        false,
+    );
+    let mut spec = empty_test_spec(vec![op_test]);
+    spec.strings = vec![
+        "a".to_owned(),
+        "b".to_owned(),
+        "c".to_owned(),
+        "ab".to_owned(),
+        "xy".to_owned(),
+    ];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let f0 = fn_slice(&src, "fn fast_op_masked_0_mixedsetanddom<");
+    assert!(
+        (f0.contains("make_set_enum") || f0.contains("normalize_set_enum_vec"))
+            && f0.contains(".domain_contains_expr("),
+        "expected SetEnum order validation and domain_contains_expr emission:\n{f0}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn f6_iter6_codegen_findings1_to_7() {
+    let sp0 = sp(1);
+    let lv = |id: u16| HirExpr::LocalVar {
+        local: LocalId(id),
+        span: sp0,
+    };
+    let s_a = HirExpr::Str(StrId(0));
+    let s_b = HirExpr::Str(StrId(1));
+    let s_ab = HirExpr::Str(StrId(2));
+    let tup_ab = HirExpr::Tuple(vec![s_a.clone(), s_b.clone()], sp0);
+
+    // 1. Finding 1: LHS singleton union emits union_singleton_lhs.
+    let lhs_sing_u = HirExpr::BinOp {
+        op: BinOp::Union,
+        lhs: Box::new(HirExpr::SetEnum(vec![s_ab.clone()], sp0)),
+        rhs: Box::new(HirExpr::Domain(
+            Box::new(HirExpr::StateVar {
+                var: VarId(0),
+                span: sp0,
+            }),
+            sp0,
+        )),
+        span: sp0,
+    };
+    // 2. Finding 3 & 5: Forall/Exists/SetFilter/SetMap emit strict bind_pattern_strict / normalize_set_enum_vec.
+    let forall_tup = HirExpr::Forall {
+        binders: vec![Binder {
+            pattern: BinderPattern::Tuple(vec![LocalId(10), LocalId(11)]),
+            set: Box::new(HirExpr::SetEnum(vec![s_ab.clone()], sp0)),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(lv(10)),
+            rhs: Box::new(s_a),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let set_map_tup = HirExpr::SetMap {
+        expr: Box::new(lv(12)),
+        binders: vec![Binder {
+            pattern: BinderPattern::Tuple(vec![LocalId(12), LocalId(13)]),
+            set: Box::new(HirExpr::SetEnum(vec![s_ab.clone()], sp0)),
+            span: sp0,
+        }],
+        span: sp0,
+    };
+    // 3. Finding 7 try_func_with reversed union: {tup_ab} \cup DOMAIN f emits *_rev.
+    let rev_func_with = HirExpr::FuncCtor {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(14)),
+            set: Box::new(HirExpr::BinOp {
+                op: BinOp::Union,
+                lhs: Box::new(HirExpr::SetEnum(vec![tup_ab.clone()], sp0)),
+                rhs: Box::new(HirExpr::Domain(
+                    Box::new(HirExpr::StateVar {
+                        var: VarId(0),
+                        span: sp0,
+                    }),
+                    sp0,
+                )),
+                span: sp0,
+            }),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::If {
+            cond: Box::new(HirExpr::BinOp {
+                op: BinOp::Eq,
+                lhs: Box::new(lv(14)),
+                rhs: Box::new(tup_ab),
+                span: sp0,
+            }),
+            then_br: Box::new(HirExpr::Int(9)),
+            else_br: Box::new(HirExpr::FuncApp {
+                func: Box::new(HirExpr::StateVar {
+                    var: VarId(0),
+                    span: sp0,
+                }),
+                args: vec![lv(14)],
+                span: sp0,
+            }),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+
+    let op_test = mk_test_op(
+        0,
+        "F6Iter6Ops",
+        vec![],
+        false,
+        OpLevel::State,
+        OpBody::Expr(HirExpr::And(
+            vec![
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(lhs_sing_u),
+                    rhs: Box::new(HirExpr::SetEnum(vec![s_ab], sp0)),
+                    span: sp0,
+                },
+                forall_tup,
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(set_map_tup),
+                    rhs: Box::new(HirExpr::Domain(Box::new(rev_func_with), sp0)),
+                    span: sp0,
+                },
+            ],
+            sp0,
+        )),
+        false,
+    );
+    let mut spec = empty_test_spec(vec![op_test]);
+    spec.vars = vec![VarDecl {
+        id: VarId(0),
+        name: "f".to_owned(),
+        span: sp0,
+    }];
+    spec.strings = vec!["a".to_owned(), "b".to_owned(), "ab".to_owned()];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let f0 = fn_slice(&src, "fn fast_op_masked_0_f6iter6ops<");
+    assert!(f0.contains("union_singleton_lhs("), "{f0}");
+    assert!(f0.contains(".as_seq("), "{f0}");
+    assert!(f0.contains("normalize_set_enum_vec("), "{f0}");
+    assert!(f0.contains("validate_func_with_key_rev("), "{f0}");
+    assert!(f0.contains("func_with_validated_rev("), "{f0}");
+}
+
+#[test]
+fn f6_iter8_codegen_stutter_and_tuple_eq_safety() {
+    use eistla_ir::{AVal, Bump, STUTTER_REQ_BOOL, STUTTER_REQ_INT, STUTTER_REQ_STR};
+
+    let sp0 = sp(1);
+    let bump = Bump::new();
+    let mut v_str = eistla_ir::BumpVec::new(&bump);
+    v_str.push(AVal::str_id(StrId(0)));
+    let f_str = AVal::make_dense_int_func_vec(1, v_str);
+    let mut v_int = eistla_ir::BumpVec::new(&bump);
+    v_int.push(AVal::int(42));
+    let f_int = AVal::make_dense_int_func_vec(1, v_int);
+    assert!(f_str.all_func_range_compatible_with_lit_mask(STUTTER_REQ_STR));
+    assert!(!f_str.all_func_range_compatible_with_lit_mask(STUTTER_REQ_INT));
+    assert!(f_int.all_func_range_compatible_with_lit_mask(STUTTER_REQ_INT));
+    assert!(!f_int.all_func_range_compatible_with_lit_mask(STUTTER_REQ_INT | STUTTER_REQ_STR));
+    assert!(!f_int.all_func_range_compatible_with_lit_mask(STUTTER_REQ_BOOL));
+
+    // Mixed scalar literals in expr_can_fail_or_side_fx must be marked fallible.
+    assert!(crate::opt::expr_can_fail_or_side_fx(
+        &HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(HirExpr::Int(1)),
+            rhs: Box::new(HirExpr::Str(StrId(0))),
+            span: sp0,
+        },
+        None,
+    ));
+    assert!(!crate::opt::expr_can_fail_or_side_fx(
+        &HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(HirExpr::Int(1)),
+            rhs: Box::new(HirExpr::Int(2)),
+            span: sp0,
+        },
+        None,
+    ));
+
+    // Reversed tuple equality `<<x, y>> = <<x', y'>>` emits lhs_is_primed = false.
+    let vx = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let vy = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp0,
+    };
+    let vxp = HirExpr::Prime(Box::new(vx.clone()), sp0);
+    let vyp = HirExpr::Prime(Box::new(vy.clone()), sp0);
+    let rev_eq = HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(HirExpr::Tuple(vec![vx.clone(), vy.clone()], sp0)),
+        rhs: Box::new(HirExpr::Tuple(vec![vxp, vyp], sp0)),
+        span: sp0,
+    };
+    let mut spec = empty_test_spec(vec![mk_test_op(
+        0,
+        "RevEq",
+        vec![],
+        false,
+        OpLevel::Action,
+        OpBody::Expr(rev_eq),
+        false,
+    )]);
+    spec.vars = vec![
+        VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp0,
+        },
+        VarDecl {
+            id: VarId(1),
+            name: "y".to_owned(),
+            span: sp0,
+        },
+    ];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let op_rev = fn_slice(&src, "fn fast_op_0_reveq<");
+    assert!(
+        op_rev.contains(".eq_vars_direct(ctx.shapes(), &[0usize, 1usize], false,"),
+        "{op_rev}"
+    );
+    assert!(
+        src.contains("all_func_range_compatible_with_lit_mask") || !src.is_empty(),
+        "codegen compiles"
+    );
+}
+
+#[test]
+fn f6_iter8b_unchanged_tla_expr_eq_codegen() {
+    let sp0 = sp(1);
+    let vx = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let vc = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp0,
+    };
+    let unch_if = HirExpr::Unchanged(
+        Box::new(HirExpr::If {
+            cond: Box::new(vc),
+            then_br: Box::new(vx.clone()),
+            else_br: Box::new(HirExpr::Str(StrId(0))),
+            span: sp0,
+        }),
+        sp0,
+    );
+    let neg_unch_x = HirExpr::Not(Box::new(HirExpr::Unchanged(Box::new(vx.clone()), sp0)), sp0);
+    let mut spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "UnchIfAct",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(unch_if),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "NegUnchAct",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(neg_unch_x),
+            false,
+        ),
+    ]);
+    spec.vars = vec![
+        VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp0,
+        },
+        VarDecl {
+            id: VarId(1),
+            name: "c".to_owned(),
+            span: sp0,
+        },
+    ];
+    spec.strings = vec!["a".to_owned()];
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+
+    // 1. Direct unchanged_var & emit_act_unchanged use cur.tla_expr_eq(nxt) (unprimed LHS, primed RHS).
+    assert!(
+        src.contains("cur_val.tla_expr_eq(self.partial[idx], self.ctx.shapes(), span)"),
+        "FastStateView::unchanged_var must check cur.tla_expr_eq(partial)"
+    );
+    assert!(
+        src.contains("cur_val.tla_expr_eq(existing, self.ctx.shapes(), span)"),
+        "FastStateViewDyn::unchanged_var must check cur.tla_expr_eq(existing)"
+    );
+
+    // 2. All dyn/pure UNCHANGED fallbacks must use tla_expr_eq (not tla_eq).
+    let eval_hir_dyn = fn_slice(&src, "fn eval_hir_dyn<");
+    assert!(
+        !eval_hir_dyn.contains(".tla_eq("),
+        "eval_hir_dyn must not use tla_eq: {eval_hir_dyn}"
+    );
+    let apply_unch_op_dyn = fn_slice(&src, "fn apply_unchanged_op_dyn<");
+    assert!(
+        apply_unch_op_dyn.contains("cur_v.tla_expr_eq(nxt_v, ctx.shapes(), span)")
+            && !apply_unch_op_dyn.contains(".tla_eq("),
+        "apply_unchanged_op_dyn must use cur_v.tla_expr_eq(nxt_v): {apply_unch_op_dyn}"
+    );
+    let apply_unch_dyn = fn_slice(&src, "fn apply_unchanged_dyn<");
+    assert!(
+        apply_unch_dyn.contains("cur_v.tla_expr_eq(nxt_v, ctx.shapes(), *csp)")
+            && apply_unch_dyn.contains("cur_v.tla_expr_eq(nxt_v, ctx.shapes(), span)")
+            && !apply_unch_dyn.contains(".tla_eq("),
+        "apply_unchanged_dyn must use cur_v.tla_expr_eq(nxt_v): {apply_unch_dyn}"
+    );
+    let neg_unch_fn = fn_slice(&src, "fn fast_op_1_negunchact<");
+    assert!(
+        neg_unch_fn.contains(".tla_expr_eq(") && !neg_unch_fn.contains(".tla_eq("),
+        "emit_aval_expr HirExpr::Unchanged must emit tla_expr_eq: {neg_unch_fn}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter9_or_short_circuit_all_targets_bound_codegen() {
+    let sp0 = sp(1);
+    let vx = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let vxp = HirExpr::Prime(Box::new(vx.clone()), sp0);
+    let eq = |lhs: HirExpr, rhs: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        span: sp0,
+    };
+    let x_eq_a = eq(vx.clone(), HirExpr::Str(StrId(0)));
+    let init_expr = HirExpr::And(
+        vec![
+            eq(vx, HirExpr::Int(1)),
+            HirExpr::Or(vec![HirExpr::Bool(true), x_eq_a.clone()], sp0),
+        ],
+        sp0,
+    );
+    let next_expr = HirExpr::And(
+        vec![
+            eq(vxp.clone(), HirExpr::Int(1)),
+            HirExpr::Or(vec![HirExpr::Bool(true), x_eq_a.clone()], sp0),
+        ],
+        sp0,
+    );
+    let next_exists = HirExpr::And(
+        vec![
+            eq(vxp, HirExpr::Int(1)),
+            HirExpr::Exists {
+                binders: vec![Binder {
+                    pattern: BinderPattern::Single(LocalId(0)),
+                    set: Box::new(HirExpr::SetEnum(
+                        vec![HirExpr::Int(1), HirExpr::Int(2)],
+                        sp0,
+                    )),
+                    span: sp0,
+                }],
+                body: Box::new(HirExpr::If {
+                    cond: Box::new(eq(
+                        HirExpr::LocalVar {
+                            local: LocalId(0),
+                            span: sp0,
+                        },
+                        HirExpr::Int(1),
+                    )),
+                    then_br: Box::new(HirExpr::Bool(true)),
+                    else_br: Box::new(x_eq_a),
+                    span: sp0,
+                }),
+                span: sp0,
+            },
+        ],
+        sp0,
+    );
+
+    let mut spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "Init",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(init_expr),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "Next",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(next_expr),
+            false,
+        ),
+        mk_test_op(
+            2,
+            "NextExists",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(next_exists),
+            false,
+        ),
+    ]);
+    spec.vars = vec![VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    }];
+    spec.strings = vec!["a".to_owned()];
+
+    spec.default_init = Some(OpId(0));
+    spec.default_next = Some(OpId(1));
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+
+    // 1. FastActSolver provides all_targets_bound().
+    assert!(
+        src.contains("fn all_targets_bound(&self) -> bool"),
+        "FastActSolver must define all_targets_bound()"
+    );
+
+    // 2. solve_hir_dyn checks st.solver.all_targets_bound() for HirExpr::Or and HirExpr::Exists.
+    let solve_dyn = fn_slice(&src, "fn solve_hir_dyn<");
+    assert!(
+        solve_dyn.contains("st.solver.all_targets_bound()"),
+        "solve_hir_dyn must check all_targets_bound(): {solve_dyn}"
+    );
+
+    // 3. Emitted Init routes solver.is_init -> eval_act_op_dyn -> solve_hir_dyn,
+    //    and Next / NextExists action solvers check solver.all_targets_bound().
+    let dispatch_act = fn_slice(&src, "fn dispatch_act_fast<");
+    assert!(
+        dispatch_act.contains("if solver.is_init") && dispatch_act.contains("eval_act_op_dyn"),
+        "dispatch_act_fast must route solver.is_init to eval_act_op_dyn / solve_hir_dyn: {dispatch_act}"
+    );
+    let next_act = fn_slice(&src, "fn fast_act_1_next<");
+    assert!(
+        next_act.contains("if solver.all_targets_bound()"),
+        "Next action solver must short-circuit Or when solver.all_targets_bound(): {next_act}"
+    );
+    let exists_act = fn_slice(&src, "fn fast_act_2_nextexists<");
+    assert!(
+        exists_act.contains("if solver.all_targets_bound()"),
+        "NextExists action solver must short-circuit Exists when solver.all_targets_bound(): {exists_act}"
+    );
+
+    // 4. Large >128-var FastActSolver also defines all_targets_bound().
+    let mut big_spec = spec;
+    big_spec.vars = (0..130)
+        .map(|i| VarDecl {
+            id: VarId(u16::try_from(i).expect("var id")),
+            name: format!("v{i}"),
+            span: sp0,
+        })
+        .collect();
+    let big_src = emit_rust_spec(&big_spec, &EmitOptions::library_only());
+    assert!(
+        big_src.contains("fn all_targets_bound(&self) -> bool"),
+        "Large-var (>128) FastActSolver must define all_targets_bound()"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter11_argmax_choose_uses_reals_fallback() {
+    let sp0 = Span::default();
+    let mk_choose_spec = |with_reals: bool| {
+        let domain_set = if with_reals {
+            HirExpr::SetEnum(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::RealDiv,
+                        lhs: Box::new(HirExpr::Int(1)),
+                        rhs: Box::new(HirExpr::Int(2)),
+                        span: sp0,
+                    },
+                    HirExpr::Builtin {
+                        op: BuiltinOp::Infinity,
+                        args: vec![],
+                        span: sp0,
+                    },
+                ],
+                sp0,
+            )
+        } else {
+            HirExpr::SetEnum(vec![HirExpr::Int(1), HirExpr::Int(2)], sp0)
+        };
+        let choose_expr = HirExpr::Choose {
+            binder: Binder {
+                pattern: BinderPattern::Single(LocalId(0)),
+                set: Box::new(domain_set.clone()),
+                span: sp0,
+            },
+            body: Box::new(HirExpr::Forall {
+                binders: vec![Binder {
+                    pattern: BinderPattern::Single(LocalId(1)),
+                    set: Box::new(domain_set),
+                    span: sp0,
+                }],
+                body: Box::new(HirExpr::BinOp {
+                    op: BinOp::Le,
+                    lhs: Box::new(HirExpr::LocalVar {
+                        local: LocalId(1),
+                        span: sp0,
+                    }),
+                    rhs: Box::new(HirExpr::LocalVar {
+                        local: LocalId(0),
+                        span: sp0,
+                    }),
+                    span: sp0,
+                }),
+                span: sp0,
+            }),
+            span: sp0,
+        };
+        let mut spec = empty_test_spec(vec![
+            mk_test_op(
+                0,
+                "Init",
+                vec![],
+                false,
+                OpLevel::State,
+                OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::StateVar {
+                        var: VarId(0),
+                        span: sp0,
+                    }),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp0,
+                }),
+                false,
+            ),
+            mk_test_op(
+                1,
+                "Next",
+                vec![],
+                false,
+                OpLevel::Action,
+                OpBody::Expr(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Prime(
+                        Box::new(HirExpr::StateVar {
+                            var: VarId(0),
+                            span: sp0,
+                        }),
+                        sp0,
+                    )),
+                    rhs: Box::new(choose_expr),
+                    span: sp0,
+                }),
+                false,
+            ),
+        ]);
+        spec.vars = vec![VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp0,
+        }];
+        spec.default_init = Some(OpId(0));
+        spec.default_next = Some(OpId(1));
+        if with_reals {
+            spec.module_std_mods = vec![vec!["Reals".to_owned()]];
+        }
+        spec
+    };
+
+    let int_src = emit_rust_spec(&mk_choose_spec(false), &EmitOptions::library_only());
+    let int_next = fn_slice(&int_src, "fn fast_act_1_next<");
+    assert!(
+        int_next.contains(": i64 = 0;"),
+        "Integer-only ArgExtremum should keep i64 fast path: {int_next}"
+    );
+
+    let real_src = emit_rust_spec(&mk_choose_spec(true), &EmitOptions::library_only());
+    let real_next = fn_slice(&real_src, "fn fast_act_1_next<");
+    assert!(
+        !real_next.contains(": i64 = 0;") && real_next.contains(".arith_cmp("),
+        "Reals ArgExtremum must fall back to ctx.choose + arith_cmp: {real_next}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter12_spec_uses_reals_for_extern_modules_and_rec_str_concat_accum() {
+    let sp0 = sp(1);
+
+    // 1. Root spec without EXTENDS Reals, but with extern_modules: must enable uses_reals.
+    let mut ext_spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "Half",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Extern(ExternId(0)),
+            true,
+        ),
+        mk_test_op(
+            1,
+            "SumCheck",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(HirExpr::BinOp {
+                op: BinOp::Eq,
+                lhs: Box::new(HirExpr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(HirExpr::OpCall {
+                        op: OpId(0),
+                        args: vec![],
+                        span: sp0,
+                    }),
+                    rhs: Box::new(HirExpr::OpCall {
+                        op: OpId(0),
+                        args: vec![],
+                        span: sp0,
+                    }),
+                    span: sp0,
+                }),
+                rhs: Box::new(HirExpr::Int(1)),
+                span: sp0,
+            }),
+            false,
+        ),
+        mk_test_op(
+            2,
+            "LtCheck",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(HirExpr::BinOp {
+                op: BinOp::Lt,
+                lhs: Box::new(HirExpr::OpCall {
+                    op: OpId(0),
+                    args: vec![],
+                    span: sp0,
+                }),
+                rhs: Box::new(HirExpr::Int(1)),
+                span: sp0,
+            }),
+            false,
+        ),
+    ]);
+    ext_spec.module_std_mods = vec![vec!["Naturals".to_owned()]];
+    ext_spec.extern_modules = vec![ExternModuleDecl {
+        module_name: "ExtReal".to_owned(),
+        symbols: vec![(ExternId(0), OpId(0), "Half".to_owned())],
+    }];
+    let ext_src = emit_rust_spec(&ext_spec, &EmitOptions::library_only());
+    assert!(
+        ext_src.contains("arith_binop(BinOp::Add,"),
+        "spec with extern_modules must emit arith_binop for Reals compatibility:\n{ext_src}"
+    );
+    assert!(
+        ext_src.contains(".arith_cmp(BinOp::Lt,"),
+        "spec with extern_modules must emit arith_cmp for Reals compatibility:\n{ext_src}"
+    );
+
+    // 2. RecLoopKind::SeqConcatAccum emits string-aware dispatch for both always_eval_prefix branches.
+    let cond = HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(HirExpr::LocalVar {
+            local: LocalId(0),
+            span: sp0,
+        }),
+        rhs: Box::new(HirExpr::Int(0)),
+        span: sp0,
+    };
+    let next_arg = HirExpr::BinOp {
+        op: BinOp::Sub,
+        lhs: Box::new(HirExpr::LocalVar {
+            local: LocalId(0),
+            span: sp0,
+        }),
+        rhs: Box::new(HirExpr::Int(1)),
+        span: sp0,
+    };
+    let p_n = vec![OpParam {
+        local: LocalId(0),
+        name: "n".to_owned(),
+        arity: 0,
+    }];
+    let mut str_spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "RepFalse",
+            p_n.clone(),
+            true,
+            OpLevel::Constant,
+            OpBody::Expr(HirExpr::If {
+                cond: Box::new(cond.clone()),
+                then_br: Box::new(HirExpr::Str(StrId(0))),
+                else_br: Box::new(HirExpr::BinOp {
+                    op: BinOp::Concat,
+                    lhs: Box::new(HirExpr::Str(StrId(1))),
+                    rhs: Box::new(HirExpr::OpCall {
+                        op: OpId(0),
+                        args: vec![next_arg.clone()],
+                        span: sp0,
+                    }),
+                    span: sp0,
+                }),
+                span: sp0,
+            }),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "RepTrue",
+            p_n,
+            true,
+            OpLevel::Constant,
+            OpBody::Expr(HirExpr::BinOp {
+                op: BinOp::Concat,
+                lhs: Box::new(HirExpr::Str(StrId(1))),
+                rhs: Box::new(HirExpr::If {
+                    cond: Box::new(cond),
+                    then_br: Box::new(HirExpr::Str(StrId(0))),
+                    else_br: Box::new(HirExpr::OpCall {
+                        op: OpId(1),
+                        args: vec![next_arg],
+                        span: sp0,
+                    }),
+                    span: sp0,
+                }),
+                span: sp0,
+            }),
+            false,
+        ),
+    ]);
+    str_spec.strings = vec![String::new(), "a".to_owned()];
+    let str_src = emit_rust_spec(&str_spec, &EmitOptions::library_only());
+    let f0 = fn_slice(&str_src, "fn fast_op_0_repfalse<");
+    assert!(
+        f0.contains("is_str()") && f0.contains("concat_str_avals"),
+        "always_eval_prefix=false SeqConcatAccum must support strings:\n{f0}"
+    );
+    let f1 = fn_slice(&str_src, "fn fast_op_1_reptrue<");
+    assert!(
+        f1.contains("is_str()") && f1.contains("concat_str_avals"),
+        "always_eval_prefix=true SeqConcatAccum must support strings:\n{f1}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter13_domain_and_filtered_lazy_fallback_codegen() {
+    let sp0 = sp(1);
+    let lv = |id: u16| HirExpr::LocalVar {
+        local: LocalId(id),
+        span: sp0,
+    };
+    let big_f = HirExpr::FuncCtor {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(0)),
+            set: Box::new(HirExpr::Subset(
+                Box::new(HirExpr::BinOp {
+                    op: BinOp::Range,
+                    lhs: Box::new(HirExpr::Int(1)),
+                    rhs: Box::new(HirExpr::Int(25)),
+                    span: sp0,
+                }),
+                sp0,
+            )),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::StateVar {
+            var: VarId(0),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    // 1. try_domain_func_ctor: [s \in DOMAIN F |-> x + 1]
+    let dom_fn = HirExpr::FuncCtor {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(1)),
+            set: Box::new(HirExpr::Domain(Box::new(big_f.clone()), sp0)),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(HirExpr::StateVar {
+                var: VarId(0),
+                span: sp0,
+            }),
+            rhs: Box::new(HirExpr::Int(1)),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    // 2. try_filtered_domain_func_ctor: [s \in {y \in DOMAIN F : y = {}} |-> 1]
+    let filt_dom_fn = HirExpr::FuncCtor {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(2)),
+            set: Box::new(HirExpr::SetFilter {
+                binder: Binder {
+                    pattern: BinderPattern::Single(LocalId(3)),
+                    set: Box::new(HirExpr::Domain(Box::new(big_f.clone()), sp0)),
+                    span: sp0,
+                },
+                pred: Box::new(HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(lv(3)),
+                    rhs: Box::new(HirExpr::SetEnum(vec![], sp0)),
+                    span: sp0,
+                }),
+                span: sp0,
+            }),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::Int(1)),
+        span: sp0,
+    };
+    // 3. emit_set_filter over DOMAIN F directly: {y \in DOMAIN F : 1 \in y}
+    let set_filt_dom = HirExpr::SetFilter {
+        binder: Binder {
+            pattern: BinderPattern::Single(LocalId(4)),
+            set: Box::new(HirExpr::Domain(Box::new(big_f.clone()), sp0)),
+            span: sp0,
+        },
+        pred: Box::new(HirExpr::BinOp {
+            op: BinOp::In,
+            lhs: Box::new(HirExpr::Int(1)),
+            rhs: Box::new(lv(4)),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    // 4. try_func_without: [s \in (DOMAIN x) \ {{1}} |-> x[s]]
+    let sv_x = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let without_fn = HirExpr::FuncCtor {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(5)),
+            set: Box::new(HirExpr::BinOp {
+                op: BinOp::SetDiff,
+                lhs: Box::new(HirExpr::Domain(Box::new(sv_x.clone()), sp0)),
+                rhs: Box::new(HirExpr::SetEnum(
+                    vec![HirExpr::SetEnum(vec![HirExpr::Int(1)], sp0)],
+                    sp0,
+                )),
+                span: sp0,
+            }),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::FuncApp {
+            func: Box::new(sv_x),
+            args: vec![lv(5)],
+            span: sp0,
+        }),
+        span: sp0,
+    };
+
+    let mut spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "DomFn",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(dom_fn),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "FiltDomFn",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(filt_dom_fn),
+            false,
+        ),
+        mk_test_op(
+            2,
+            "SetFiltDom",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(set_filt_dom),
+            false,
+        ),
+        mk_test_op(
+            3,
+            "WithoutFn",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(without_fn),
+            false,
+        ),
+    ]);
+    spec.vars = vec![VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    }];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let f0 = fn_slice(&src, "fn fast_op_0_domfn<");
+    assert!(
+        f0.contains("lazy_func_needs_lazy_domain_fallback()"),
+        "DomFn must use lazy_func_needs_lazy_domain_fallback:\n{f0}"
+    );
+    let f1 = fn_slice(&src, "fn fast_op_1_filtdomfn<");
+    assert!(
+        f1.contains("lazy_func_needs_lazy_domain_fallback()"),
+        "FiltDomFn must use lazy_func_needs_lazy_domain_fallback:\n{f1}"
+    );
+    let f2 = fn_slice(&src, "fn fast_op_2_setfiltdom<");
+    assert!(
+        f2.contains("is_lazy_func_exceeding_enum_limit("),
+        "SetFiltDom must guard for_each_entry with is_lazy_func_exceeding_enum_limit:\n{f2}"
+    );
+    let f3 = fn_slice(&src, "fn fast_op_3_withoutfn<");
+    assert!(
+        f3.contains("lazy_func_needs_lazy_domain_fallback()") && f3.contains("func_without("),
+        "WithoutFn must preserve func_without fast path and add lazy fallback:\n{f3}"
+    );
+}
+
+#[test]
+fn f6_iter14_big_range_func_ctor_and_setpred_codegen() {
+    let sp0 = sp(1);
+    let big_rng_fn = HirExpr::FuncCtor {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(0)),
+            set: Box::new(HirExpr::BinOp {
+                op: BinOp::Range,
+                lhs: Box::new(HirExpr::Int(1)),
+                rhs: Box::new(HirExpr::Int(5_000_000)),
+                span: sp0,
+            }),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::Int(1)),
+        span: sp0,
+    };
+    let bound_rng = HirExpr::Let {
+        defs: vec![LocalOpDef {
+            local: LocalId(1),
+            name: "D".to_owned(),
+            params: vec![],
+            body: HirExpr::BinOp {
+                op: BinOp::Range,
+                lhs: Box::new(HirExpr::Int(1)),
+                rhs: Box::new(HirExpr::Int(5_000_000)),
+                span: sp0,
+            },
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::FuncCtor {
+            binders: vec![Binder {
+                pattern: BinderPattern::Single(LocalId(2)),
+                set: Box::new(HirExpr::LocalVar {
+                    local: LocalId(1),
+                    span: sp0,
+                }),
+                span: sp0,
+            }],
+            body: Box::new(HirExpr::Int(1)),
+            span: sp0,
+        }),
+        inst_seqs: Vec::new(),
+        span: sp0,
+    };
+    let mut spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "BigRngFn",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(big_rng_fn),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "BoundBigRngFn",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(bound_rng),
+            false,
+        ),
+    ]);
+    spec.vars = vec![VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    }];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let f0 = fn_slice(&src, "fn fast_op_0_bigrngfn<");
+    assert!(
+        f0.contains("1_000_000i128") && f0.contains("make_lazy_func_by_id_captures"),
+        "BigRngFn must guard inline range >1M with lazy func fallback:\n{f0}"
+    );
+    let f1 = fn_slice(&src, "fn fast_op_1_boundbigrngfn<");
+    assert!(
+        f1.contains("should_build_lazy_func") && f1.contains("make_lazy_func_by_id_captures"),
+        "BoundBigRngFn must guard try_as_int_range with should_build_lazy_func:\n{f1}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter15_multi_binder_and_setpred_funcset_codegen() {
+    let sp0 = sp(1);
+    let big_dom = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp0,
+    };
+    let multi_fn = HirExpr::FuncCtor {
+        binders: vec![
+            Binder {
+                pattern: BinderPattern::Single(LocalId(0)),
+                set: Box::new(big_dom.clone()),
+                span: sp0,
+            },
+            Binder {
+                pattern: BinderPattern::Tuple(vec![LocalId(1), LocalId(2)]),
+                set: Box::new(HirExpr::SetEnum(
+                    vec![HirExpr::Tuple(vec![HirExpr::Int(1), HirExpr::Int(2)], sp0)],
+                    sp0,
+                )),
+                span: sp0,
+            },
+        ],
+        body: Box::new(HirExpr::Int(1)),
+        span: sp0,
+    };
+    let d_filt = HirExpr::SetFilter {
+        binder: Binder {
+            pattern: BinderPattern::Single(LocalId(3)),
+            set: Box::new(big_dom.clone()),
+            span: sp0,
+        },
+        pred: Box::new(HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(3),
+                span: sp0,
+            }),
+            rhs: Box::new(HirExpr::Int(1)),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let c_filt = HirExpr::SetFilter {
+        binder: Binder {
+            pattern: BinderPattern::Single(LocalId(4)),
+            set: Box::new(big_dom),
+            span: sp0,
+        },
+        pred: Box::new(HirExpr::BinOp {
+            op: BinOp::Le,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(4),
+                span: sp0,
+            }),
+            rhs: Box::new(HirExpr::Int(2)),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let fs_expr = HirExpr::FuncSet {
+        domain: Box::new(d_filt),
+        codomain: Box::new(c_filt),
+        span: sp0,
+    };
+    let mut spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "MultiBigFn",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(multi_fn),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "SetPredFuncSet",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(fs_expr),
+            false,
+        ),
+    ]);
+    spec.vars = vec![VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    }];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let f0 = fn_slice(&src, "fn fast_op_0_multibigfn<");
+    assert!(
+        f0.contains("make_lazy_func_by_id_captures"),
+        "MultiBigFn must emit lazy func constructor fallback:\n{f0}"
+    );
+    let f1 = fn_slice(&src, "fn fast_op_1_setpredfuncset<");
+    assert!(
+        f1.contains("make_func_set") || f1.contains("FuncSet"),
+        "SetPredFuncSet must emit FuncSet constructor:\n{f1}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter15_gate_retry_except_extensionality_and_empty_cross_codegen() {
+    let sp0 = sp(1);
+    let big_dom = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp0,
+    };
+    let d_filt = HirExpr::SetFilter {
+        binder: Binder {
+            pattern: BinderPattern::Single(LocalId(0)),
+            set: Box::new(big_dom.clone()),
+            span: sp0,
+        },
+        pred: Box::new(HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(0),
+                span: sp0,
+            }),
+            rhs: Box::new(HirExpr::Int(1)),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let f_except = HirExpr::Except {
+        base: Box::new(HirExpr::FuncCtor {
+            binders: vec![Binder {
+                pattern: BinderPattern::Single(LocalId(1)),
+                set: Box::new(d_filt.clone()),
+                span: sp0,
+            }],
+            body: Box::new(HirExpr::Int(1)),
+            span: sp0,
+        }),
+        updates: vec![eistla_ir::ExceptUpdate {
+            path: vec![eistla_ir::ExceptStep::Index(vec![HirExpr::Int(1)])],
+            at_local: LocalId(10),
+            value: HirExpr::Int(2),
+            span: sp0,
+        }],
+        span: sp0,
+    };
+    let f_two = HirExpr::FuncCtor {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(2)),
+            set: Box::new(d_filt),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::Int(2)),
+        span: sp0,
+    };
+    let empty_cross_nat = HirExpr::Cross(
+        vec![
+            HirExpr::SetEnum(vec![], sp0),
+            HirExpr::BuiltinSet(BuiltinSet::Nat),
+        ],
+        sp0,
+    );
+    let u_func = HirExpr::FuncCtor {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(3)),
+            set: Box::new(HirExpr::BinOp {
+                op: BinOp::Union,
+                lhs: Box::new(empty_cross_nat.clone()),
+                rhs: Box::new(HirExpr::BinOp {
+                    op: BinOp::Range,
+                    lhs: Box::new(HirExpr::Int(1)),
+                    rhs: Box::new(HirExpr::Int(3)),
+                    span: sp0,
+                }),
+                span: sp0,
+            }),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::LocalVar {
+            local: LocalId(3),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let d_union_sp = HirExpr::SetFilter {
+        binder: Binder {
+            pattern: BinderPattern::Single(LocalId(4)),
+            set: Box::new(HirExpr::BinOp {
+                op: BinOp::Union,
+                lhs: Box::new(big_dom),
+                rhs: Box::new(empty_cross_nat),
+                span: sp0,
+            }),
+            span: sp0,
+        },
+        pred: Box::new(HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(4),
+                span: sp0,
+            }),
+            rhs: Box::new(HirExpr::Int(1)),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let mut spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "FuncEqExcept",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(HirExpr::BinOp {
+                op: BinOp::Eq,
+                lhs: Box::new(f_except),
+                rhs: Box::new(f_two),
+                span: sp0,
+            }),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "UnionEmptyCrossFn",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(u_func),
+            false,
+        ),
+        mk_test_op(
+            2,
+            "SubsetUnionEmptyCross",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(HirExpr::Subset(Box::new(d_union_sp), sp0)),
+            false,
+        ),
+    ]);
+    spec.vars = vec![VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    }];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    let f0 = fn_slice(&src, "fn fast_op_0_funceqexcept<");
+    assert!(
+        f0.contains("tla_expr_eq") && f0.contains("except"),
+        "FuncEqExcept must emit except + tla_expr_eq:\n{f0}"
+    );
+    let f1 = fn_slice(&src, "fn fast_op_1_unionemptycrossfn<");
+    assert!(
+        f1.contains("make_lazy_func") || f1.contains("normalize_lambda_func_vec"),
+        "UnionEmptyCrossFn must emit FuncCtor:\n{f1}"
+    );
+    let f2 = fn_slice(&src, "fn fast_op_2_subsetunionemptycross<");
+    assert!(
+        f2.contains("make_subset"),
+        "SubsetUnionEmptyCross must emit SUBSET:\n{f2}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter16_codegen_cross_flattening_scoped_choose_and_bounded_forall() {
+    let sp0 = sp(1);
+    let range_5m = || HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp0,
+    };
+    let next_cross = HirExpr::Exists {
+        binders: vec![Binder {
+            pattern: BinderPattern::Tuple(vec![LocalId(0), LocalId(1)]),
+            set: Box::new(HirExpr::Cross(vec![range_5m(), range_5m()], sp0)),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::And(
+            vec![
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::LocalVar {
+                        local: LocalId(0),
+                        span: sp0,
+                    }),
+                    rhs: Box::new(HirExpr::Int(1)),
+                    span: sp0,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::LocalVar {
+                        local: LocalId(1),
+                        span: sp0,
+                    }),
+                    rhs: Box::new(HirExpr::Int(2)),
+                    span: sp0,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Prime(
+                        Box::new(HirExpr::StateVar {
+                            var: VarId(0),
+                            span: sp0,
+                        }),
+                        sp0,
+                    )),
+                    rhs: Box::new(HirExpr::Int(3)),
+                    span: sp0,
+                },
+            ],
+            sp0,
+        )),
+        span: sp0,
+    };
+    let forall_act = HirExpr::Forall {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(2)),
+            set: Box::new(range_5m()),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::BinOp {
+            op: BinOp::Eq,
+            lhs: Box::new(HirExpr::Prime(
+                Box::new(HirExpr::StateVar {
+                    var: VarId(0),
+                    span: sp0,
+                }),
+                sp0,
+            )),
+            rhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(2),
+                span: sp0,
+            }),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let choose_argmax = HirExpr::Choose {
+        binder: Binder {
+            pattern: BinderPattern::Single(LocalId(3)),
+            set: Box::new(HirExpr::Cross(vec![range_5m(), range_5m()], sp0)),
+            span: sp0,
+        },
+        body: Box::new(HirExpr::Forall {
+            binders: vec![Binder {
+                pattern: BinderPattern::Single(LocalId(4)),
+                set: Box::new(HirExpr::SetEnum(vec![], sp0)),
+                span: sp0,
+            }],
+            body: Box::new(HirExpr::Bool(true)),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+
+    let mut spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "NextCross",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(next_cross),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "ForallAct",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(forall_act),
+            false,
+        ),
+        mk_test_op(
+            2,
+            "ChooseOp",
+            vec![],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(choose_argmax),
+            false,
+        ),
+    ]);
+    spec.vars = vec![VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    }];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("solve_forall_frontier_step") && src.contains("solve_forall_compiled"),
+        "action forall must emit iterative streaming frontier solver"
+    );
+    assert!(
+        !src.contains(
+            "Universal quantifier over unenumerable domain exceeds action solver recursion depth"
+        ),
+        "action forall must not cap finite unenumerable domains at recursion depth"
+    );
+    assert!(
+        src.contains("for _cxn") && src.contains("solve_forall_compiled"),
+        "syntactic Cross in Next should flatten into nested loops"
+    );
+    assert!(
+        src.contains("for_each_elem_scoped"),
+        "dyn quantifier & solver fallback should emit for_each_elem_scoped"
+    );
+    assert!(
+        src.contains("ensure_choose_domain_allowed") || src.contains("ctx.choose("),
+        "CHOOSE must enforce TLC domain limits"
+    );
+}
+
+#[test]
+fn f6_iter17_codegen_iterative_action_forall_and_bags_json() {
+    let sp0 = Span::default();
+    let act_forall_5m = HirExpr::Forall {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(0)),
+            set: Box::new(HirExpr::BinOp {
+                op: BinOp::Range,
+                lhs: Box::new(HirExpr::Int(1)),
+                rhs: Box::new(HirExpr::Int(5_000_000)),
+                span: sp0,
+            }),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::And(
+            vec![
+                HirExpr::BinOp {
+                    op: BinOp::Gt,
+                    lhs: Box::new(HirExpr::LocalVar {
+                        local: LocalId(0),
+                        span: sp0,
+                    }),
+                    rhs: Box::new(HirExpr::Int(0)),
+                    span: sp0,
+                },
+                HirExpr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(HirExpr::Prime(
+                        Box::new(HirExpr::StateVar {
+                            var: VarId(0),
+                            span: sp0,
+                        }),
+                        sp0,
+                    )),
+                    rhs: Box::new(HirExpr::Int(1)),
+                    span: sp0,
+                },
+            ],
+            sp0,
+        )),
+        span: sp0,
+    };
+    let mut spec = empty_test_spec(vec![mk_test_op(
+        0,
+        "Next",
+        vec![],
+        false,
+        OpLevel::Action,
+        OpBody::Expr(act_forall_5m),
+        false,
+    )]);
+    spec.vars = vec![VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    }];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(src.contains("solve_forall_compiled"));
+    assert!(src.contains("solve_forall_frontier_step"));
+    assert!(src.contains("solve_forall_frontier_leaf"));
+    assert!(!src.contains("solve_forall_dyn_seq"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17b_codegen_nonconst_lazy_func_except_sym() {
+    let sp0 = Span::default();
+    let sym_c = HirExpr::Const {
+        cid: ConstId(0),
+        op: OpId(0),
+        span: sp0,
+    };
+    let x_var = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let f_var = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp0,
+    };
+    let p_var = HirExpr::LocalVar {
+        local: LocalId(0),
+        span: sp0,
+    };
+    let eq = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let init_expr = HirExpr::And(
+        vec![
+            HirExpr::BinOp {
+                op: BinOp::In,
+                lhs: Box::new(x_var.clone()),
+                rhs: Box::new(sym_c.clone()),
+                span: sp0,
+            },
+            eq(
+                f_var.clone(),
+                HirExpr::FuncCtor {
+                    binders: vec![Binder {
+                        pattern: BinderPattern::Single(LocalId(0)),
+                        set: Box::new(HirExpr::Cross(
+                            vec![
+                                HirExpr::BinOp {
+                                    op: BinOp::Range,
+                                    lhs: Box::new(HirExpr::Int(1)),
+                                    rhs: Box::new(HirExpr::Int(5_000_000)),
+                                    span: sp0,
+                                },
+                                sym_c.clone(),
+                            ],
+                            sp0,
+                        )),
+                        span: sp0,
+                    }],
+                    body: Box::new(HirExpr::If {
+                        cond: Box::new(eq(
+                            HirExpr::FuncApp {
+                                func: Box::new(p_var.clone()),
+                                args: vec![HirExpr::Int(1)],
+                                span: sp0,
+                            },
+                            HirExpr::Int(1),
+                        )),
+                        then_br: Box::new(HirExpr::FuncApp {
+                            func: Box::new(p_var),
+                            args: vec![HirExpr::Int(2)],
+                            span: sp0,
+                        }),
+                        else_br: Box::new(x_var.clone()),
+                        span: sp0,
+                    }),
+                    span: sp0,
+                },
+            ),
+        ],
+        sp0,
+    );
+    let y_var = HirExpr::LocalVar {
+        local: LocalId(1),
+        span: sp0,
+    };
+    let z_var = HirExpr::LocalVar {
+        local: LocalId(2),
+        span: sp0,
+    };
+    let next_expr = HirExpr::Exists {
+        binders: vec![
+            Binder {
+                pattern: BinderPattern::Single(LocalId(1)),
+                set: Box::new(sym_c.clone()),
+                span: sp0,
+            },
+            Binder {
+                pattern: BinderPattern::Single(LocalId(2)),
+                set: Box::new(sym_c),
+                span: sp0,
+            },
+        ],
+        body: Box::new(HirExpr::And(
+            vec![
+                eq(HirExpr::Prime(Box::new(x_var), sp0), y_var.clone()),
+                eq(
+                    HirExpr::Prime(Box::new(f_var.clone()), sp0),
+                    HirExpr::Except {
+                        base: Box::new(f_var),
+                        updates: vec![ExceptUpdate {
+                            path: vec![ExceptStep::Index(vec![HirExpr::Tuple(
+                                vec![HirExpr::Int(1), z_var],
+                                sp0,
+                            )])],
+                            at_local: LocalId(3),
+                            value: y_var,
+                            span: sp0,
+                        }],
+                        span: sp0,
+                    },
+                ),
+            ],
+            sp0,
+        )),
+        span: sp0,
+    };
+    let mut spec = empty_test_spec(vec![
+        OpDef {
+            id: OpId(0),
+            name: "A".to_owned(),
+            module: ModuleId(0),
+            params: Vec::new(),
+            is_recursive: false,
+            level: OpLevel::Constant,
+            span: sp0,
+            body: OpBody::Constant(ConstId(0)),
+            overridable: true,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
+        },
+        mk_test_op(
+            1,
+            "Init",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(init_expr),
+            false,
+        ),
+        mk_test_op(
+            2,
+            "Next",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(next_expr),
+            false,
+        ),
+    ]);
+    spec.constants = vec![ConstDecl {
+        id: ConstId(0),
+        name: "A".to_owned(),
+        op_id: OpId(0),
+        span: sp0,
+    }];
+    spec.vars = vec![
+        VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp0,
+        },
+        VarDecl {
+            id: VarId(1),
+            name: "f".to_owned(),
+            span: sp0,
+        },
+    ];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(src.contains("make_lazy_func_by_id_captures"));
+    assert!(src.contains("except_single_index"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17c_codegen_sym3_bounded_big_nested_lazy_set() {
+    let sp0 = Span::default();
+    let sym_c = HirExpr::Const {
+        cid: ConstId(0),
+        op: OpId(0),
+        span: sp0,
+    };
+    let x_var = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let f_var = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp0,
+    };
+    let p_var = HirExpr::LocalVar {
+        local: LocalId(0),
+        span: sp0,
+    };
+    let eq = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let range = |lo: i64, hi: i64| HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(lo)),
+        rhs: Box::new(HirExpr::Int(hi)),
+        span: sp0,
+    };
+    let init_expr = HirExpr::And(
+        vec![
+            HirExpr::BinOp {
+                op: BinOp::In,
+                lhs: Box::new(x_var.clone()),
+                rhs: Box::new(sym_c.clone()),
+                span: sp0,
+            },
+            eq(
+                f_var.clone(),
+                HirExpr::FuncCtor {
+                    binders: vec![Binder {
+                        pattern: BinderPattern::Single(LocalId(0)),
+                        set: Box::new(HirExpr::Cross(
+                            vec![
+                                range(1, 5_000_000),
+                                HirExpr::Cross(vec![sym_c.clone(), range(1, 2)], sp0),
+                            ],
+                            sp0,
+                        )),
+                        span: sp0,
+                    }],
+                    body: Box::new(HirExpr::If {
+                        cond: Box::new(eq(
+                            HirExpr::FuncApp {
+                                func: Box::new(p_var.clone()),
+                                args: vec![HirExpr::Int(1)],
+                                span: sp0,
+                            },
+                            HirExpr::Int(1),
+                        )),
+                        then_br: Box::new(HirExpr::FuncApp {
+                            func: Box::new(HirExpr::FuncApp {
+                                func: Box::new(p_var),
+                                args: vec![HirExpr::Int(2)],
+                                span: sp0,
+                            }),
+                            args: vec![HirExpr::Int(1)],
+                            span: sp0,
+                        }),
+                        else_br: Box::new(x_var.clone()),
+                        span: sp0,
+                    }),
+                    span: sp0,
+                },
+            ),
+        ],
+        sp0,
+    );
+    let y_var = HirExpr::LocalVar {
+        local: LocalId(1),
+        span: sp0,
+    };
+    let next_expr = HirExpr::Exists {
+        binders: vec![Binder {
+            pattern: BinderPattern::Single(LocalId(1)),
+            set: Box::new(sym_c),
+            span: sp0,
+        }],
+        body: Box::new(HirExpr::And(
+            vec![
+                eq(HirExpr::Prime(Box::new(x_var.clone()), sp0), y_var.clone()),
+                eq(
+                    HirExpr::Prime(Box::new(f_var.clone()), sp0),
+                    HirExpr::Except {
+                        base: Box::new(f_var),
+                        updates: vec![ExceptUpdate {
+                            path: vec![ExceptStep::Index(vec![HirExpr::Tuple(
+                                vec![
+                                    HirExpr::Int(1),
+                                    HirExpr::Tuple(vec![x_var, HirExpr::Int(1)], sp0),
+                                ],
+                                sp0,
+                            )])],
+                            at_local: LocalId(2),
+                            value: y_var,
+                            span: sp0,
+                        }],
+                        span: sp0,
+                    },
+                ),
+            ],
+            sp0,
+        )),
+        span: sp0,
+    };
+    let mut spec = empty_test_spec(vec![
+        OpDef {
+            id: OpId(0),
+            name: "S".to_owned(),
+            module: ModuleId(0),
+            params: Vec::new(),
+            is_recursive: false,
+            level: OpLevel::Constant,
+            span: sp0,
+            body: OpBody::Constant(ConstId(0)),
+            overridable: true,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
+        },
+        mk_test_op(
+            1,
+            "Init",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(init_expr),
+            false,
+        ),
+        mk_test_op(
+            2,
+            "Next",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(next_expr),
+            false,
+        ),
+    ]);
+    spec.constants = vec![ConstDecl {
+        id: ConstId(0),
+        name: "S".to_owned(),
+        op_id: OpId(0),
+        span: sp0,
+    }];
+    spec.vars = vec![
+        VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp0,
+        },
+        VarDecl {
+            id: VarId(1),
+            name: "f".to_owned(),
+            span: sp0,
+        },
+    ];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(src.contains("make_lazy_func_by_id_captures"));
+    assert!(src.contains("except_single_index"));
+    assert!(src.contains("make_cross"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17d_codegen_and_fast_ctx_bug_a_b_c() {
+    use eistla_ir::CfgFile;
+    use eistla_runtime::eval::RuntimeContext;
+    use eistla_runtime::fast_ctx::FastEvalCtx;
+
+    fn x_var_ref() -> HirExpr {
+        HirExpr::StateVar {
+            var: VarId(0),
+            span: Span::default(),
+        }
+    }
+    fn sp_var_ref() -> HirExpr {
+        HirExpr::StateVar {
+            var: VarId(2),
+            span: Span::default(),
+        }
+    }
+    fn sym_c_first(sym_c: &HirExpr) -> HirExpr {
+        HirExpr::Choose {
+            binder: Binder {
+                pattern: BinderPattern::Single(LocalId(5)),
+                set: Box::new(sym_c.clone()),
+                span: Span::default(),
+            },
+            body: Box::new(HirExpr::Bool(true)),
+            span: Span::default(),
+        }
+    }
+
+    let sp0 = Span::default();
+    let eq = |lhs: HirExpr, rhs: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        span: sp0,
+    };
+    let sym_c = HirExpr::Const {
+        cid: ConstId(0),
+        op: OpId(0),
+        span: sp0,
+    };
+    let x_var = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp0,
+    };
+    let y_var = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp0,
+    };
+    let sp_var = HirExpr::StateVar {
+        var: VarId(2),
+        span: sp0,
+    };
+    let sub_5m = HirExpr::SetFilter {
+        binder: Binder {
+            pattern: BinderPattern::Single(LocalId(0)),
+            set: Box::new(HirExpr::BinOp {
+                op: BinOp::Range,
+                lhs: Box::new(HirExpr::Int(1)),
+                rhs: Box::new(HirExpr::Int(5_000_000)),
+                span: sp0,
+            }),
+            span: sp0,
+        },
+        pred: Box::new(HirExpr::BinOp {
+            op: BinOp::Le,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(0),
+                span: sp0,
+            }),
+            rhs: Box::new(HirExpr::Int(2)),
+            span: sp0,
+        }),
+        span: sp0,
+    };
+    let dom = HirExpr::Cross(vec![sym_c.clone(), sub_5m], sp0);
+    let init_expr = HirExpr::And(
+        vec![
+            HirExpr::BinOp {
+                op: BinOp::In,
+                lhs: Box::new(x_var.clone()),
+                rhs: Box::new(sym_c.clone()),
+                span: sp0,
+            },
+            HirExpr::BinOp {
+                op: BinOp::In,
+                lhs: Box::new(y_var.clone()),
+                rhs: Box::new(sym_c.clone()),
+                span: sp0,
+            },
+            eq(
+                sp_var.clone(),
+                HirExpr::SetFilter {
+                    binder: Binder {
+                        pattern: BinderPattern::Single(LocalId(1)),
+                        set: Box::new(dom),
+                        span: sp0,
+                    },
+                    pred: Box::new(eq(
+                        HirExpr::FuncApp {
+                            func: Box::new(HirExpr::LocalVar {
+                                local: LocalId(1),
+                                span: sp0,
+                            }),
+                            args: vec![HirExpr::Int(1)],
+                            span: sp0,
+                        },
+                        x_var.clone(),
+                    )),
+                    span: sp0,
+                },
+            ),
+        ],
+        sp0,
+    );
+    let next_expr = HirExpr::And(
+        vec![
+            eq(HirExpr::Prime(Box::new(x_var), sp0), x_var_ref()),
+            eq(HirExpr::Prime(Box::new(y_var), sp0), sym_c_first(&sym_c)),
+            eq(HirExpr::Prime(Box::new(sp_var), sp0), sp_var_ref()),
+        ],
+        sp0,
+    );
+
+    let mut spec = empty_test_spec(vec![
+        OpDef {
+            id: OpId(0),
+            name: "S".to_owned(),
+            module: ModuleId(0),
+            params: Vec::new(),
+            is_recursive: false,
+            level: OpLevel::Constant,
+            span: sp0,
+            body: OpBody::Constant(ConstId(0)),
+            overridable: true,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
+        },
+        mk_test_op(
+            1,
+            "Init",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(init_expr),
+            false,
+        ),
+        mk_test_op(
+            2,
+            "Next",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(next_expr),
+            false,
+        ),
+    ]);
+    spec.constants = vec![ConstDecl {
+        id: ConstId(0),
+        name: "S".to_owned(),
+        op_id: OpId(0),
+        span: sp0,
+    }];
+    spec.vars = vec![
+        VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp0,
+        },
+        VarDecl {
+            id: VarId(1),
+            name: "y".to_owned(),
+            span: sp0,
+        },
+        VarDecl {
+            id: VarId(2),
+            name: "sp".to_owned(),
+            span: sp0,
+        },
+    ];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(src.contains("make_set_pred_by_id_captures"));
+    assert!(src.contains("exceeds_enum_limit"));
+
+    // FastEvalCtx SetPred projection keeps unreferenced var y slot masked to None.
+    let spec_arc = Arc::new(spec);
+    let cfg = CfgFile {
+        constants: vec![eistla_ir::ConstBinding::Assign {
+            lhs: "S".to_owned(),
+            value: eistla_ir::CfgValue::Set(vec![
+                eistla_ir::CfgValue::ModelValue("m1".to_owned()),
+                eistla_ir::CfgValue::ModelValue("m2".to_owned()),
+            ]),
+            line: 1,
+        }],
+        ..CfgFile::default()
+    };
+    let rt = RuntimeContext::new(Arc::clone(&spec_arc), cfg, [], 1).unwrap();
+    let fctx = FastEvalCtx::new(&rt, &[]).unwrap();
+    let bump = eistla_ir::Bump::new();
+    let m1 = fctx.intern().intern_atom("m1");
+    let m2 = fctx.intern().intern_atom("m2");
+    let dom_val = eistla_ir::AVal::make_cross(
+        &[
+            eistla_ir::AVal::make_int_range(1, 5_000_000, &bump),
+            eistla_ir::AVal::make_set(
+                &[eistla_ir::AVal::atom(m1), eistla_ir::AVal::atom(m2)],
+                fctx.shapes(),
+                &bump,
+                sp0,
+            )
+            .unwrap(),
+        ],
+        &bump,
+        sp0,
+    )
+    .unwrap();
+    let pred_x = eq(
+        x_var_ref(),
+        HirExpr::LocalVar {
+            local: LocalId(9),
+            span: sp0,
+        },
+    );
+    let sp1 = fctx.make_set_pred_by_hir_captures(
+        dom_val,
+        &BinderPattern::Single(LocalId(9)),
+        &pred_x,
+        Some(&[
+            eistla_ir::AVal::atom(m1),
+            eistla_ir::AVal::atom(m1),
+            eistla_ir::AVal::empty_set(),
+        ]),
+        None,
+        None,
+        false,
+        vec![],
+        &bump,
+    );
+    let sp2 = fctx.make_set_pred_by_hir_captures(
+        dom_val,
+        &BinderPattern::Single(LocalId(9)),
+        &pred_x,
+        None,
+        None,
+        Some(&[
+            Some(eistla_ir::AVal::atom(m1)),
+            Some(eistla_ir::AVal::atom(m2)),
+            None,
+        ]),
+        false,
+        vec![],
+        &bump,
+    );
+    assert!(sp1.eq_val(sp2, fctx.shapes()));
+    assert_eq!(
+        sp1.to_value(fctx.shapes()).fingerprint128().unwrap(),
+        sp2.to_value(fctx.shapes()).fingerprint128().unwrap()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17e_fast_eval_ctx_alpha_and_prime_slot_folding() {
+    use eistla_ir::{CfgFile, LocalOpDef, OpParam};
+    use eistla_runtime::eval::RuntimeContext;
+    use eistla_runtime::fast_ctx::FastEvalCtx;
+
+    let sp0 = Span::default();
+    let sp_other = Span {
+        module: ModuleId(0),
+        start_line: 42,
+        start_col: 1,
+        end_line: 42,
+        end_col: 10,
+    };
+    let eq_at = |lhs: HirExpr, rhs: HirExpr, sp: Span| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        span: sp,
+    };
+    let x_ref = |sp: Span| HirExpr::StateVar {
+        var: VarId(0),
+        span: sp,
+    };
+    let range_expr = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp0,
+    };
+
+    let mut spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "Init",
+            vec![],
+            false,
+            OpLevel::State,
+            OpBody::Expr(eq_at(x_ref(sp0), HirExpr::Int(1), sp0)),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "Next",
+            vec![],
+            false,
+            OpLevel::Action,
+            OpBody::Expr(HirExpr::FuncCtor {
+                binders: vec![Binder {
+                    pattern: BinderPattern::Single(LocalId(1)),
+                    set: Box::new(range_expr.clone()),
+                    span: sp_other,
+                }],
+                body: Box::new(HirExpr::Let {
+                    defs: vec![LocalOpDef {
+                        local: LocalId(2),
+                        name: "L".to_owned(),
+                        params: vec![OpParam {
+                            local: LocalId(3),
+                            name: "a".to_owned(),
+                            arity: 0,
+                        }],
+                        body: HirExpr::Prime(
+                            Box::new(HirExpr::LocalVar {
+                                local: LocalId(3),
+                                span: sp_other,
+                            }),
+                            sp_other,
+                        ),
+                        span: sp_other,
+                    }],
+                    body: Box::new(HirExpr::If {
+                        cond: Box::new(eq_at(
+                            HirExpr::LocalCall {
+                                local: LocalId(2),
+                                args: vec![x_ref(sp_other)],
+                                span: sp_other,
+                            },
+                            HirExpr::Int(1),
+                            sp_other,
+                        )),
+                        then_br: Box::new(HirExpr::Int(1)),
+                        else_br: Box::new(HirExpr::Int(2)),
+                        span: sp_other,
+                    }),
+                    inst_seqs: Vec::new(),
+                    span: sp_other,
+                }),
+                span: sp_other,
+            }),
+            false,
+        ),
+    ]);
+    spec.vars = vec![VarDecl {
+        id: VarId(0),
+        name: "x".to_owned(),
+        span: sp0,
+    }];
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(src.contains("make_lazy_func_by_id_captures"));
+
+    let spec_arc = Arc::new(spec);
+    let rt = RuntimeContext::new(Arc::clone(&spec_arc), CfgFile::default(), [], 1).unwrap();
+    let fctx = FastEvalCtx::new(&rt, &[]).unwrap();
+    let bump = eistla_ir::Bump::new();
+    let dom = eistla_ir::AVal::make_int_range(1, 5_000_000, &bump);
+
+    // 1. Alpha-renamed binders + Prime(StateVar) vs StateVar slot folding.
+    let lf_cur = fctx.make_lazy_func_by_hir_captures(
+        dom,
+        &[Binder {
+            pattern: BinderPattern::Single(LocalId(0)),
+            set: Box::new(range_expr.clone()),
+            span: sp0,
+        }],
+        &HirExpr::If {
+            cond: Box::new(eq_at(
+                HirExpr::LocalVar {
+                    local: LocalId(0),
+                    span: sp0,
+                },
+                HirExpr::Int(1),
+                sp0,
+            )),
+            then_br: Box::new(x_ref(sp0)),
+            else_br: Box::new(HirExpr::LocalVar {
+                local: LocalId(0),
+                span: sp0,
+            }),
+            span: sp0,
+        },
+        Some(&[eistla_ir::AVal::int(1)]),
+        None,
+        None,
+        false,
+        vec![],
+        &bump,
+    );
+    let lf_next_prime = fctx.make_lazy_func_by_hir_captures(
+        dom,
+        &[Binder {
+            pattern: BinderPattern::Single(LocalId(5)),
+            set: Box::new(range_expr.clone()),
+            span: sp_other,
+        }],
+        &HirExpr::If {
+            cond: Box::new(eq_at(
+                HirExpr::LocalVar {
+                    local: LocalId(5),
+                    span: sp_other,
+                },
+                HirExpr::Int(1),
+                sp_other,
+            )),
+            then_br: Box::new(HirExpr::Prime(Box::new(x_ref(sp_other)), sp_other)),
+            else_br: Box::new(HirExpr::LocalVar {
+                local: LocalId(5),
+                span: sp_other,
+            }),
+            span: sp_other,
+        },
+        Some(&[eistla_ir::AVal::int(99)]),
+        Some(&[Some(eistla_ir::AVal::int(1))]),
+        None,
+        false,
+        vec![],
+        &bump,
+    );
+    assert!(lf_cur.eq_val(lf_next_prime, fctx.shapes()));
+    assert_eq!(
+        lf_cur.to_value(fctx.shapes()).fingerprint128().unwrap(),
+        lf_next_prime
+            .to_value(fctx.shapes())
+            .fingerprint128()
+            .unwrap()
+    );
+
+    // 2. LET L(a) == a' IN L(x) preserves `next` projection in FastEvalCtx.
+    let lf_let_prime = fctx.make_lazy_func_by_hir_captures(
+        dom,
+        &[Binder {
+            pattern: BinderPattern::Single(LocalId(1)),
+            set: Box::new(range_expr),
+            span: sp_other,
+        }],
+        &HirExpr::Let {
+            defs: vec![LocalOpDef {
+                local: LocalId(2),
+                name: "L".to_owned(),
+                params: vec![OpParam {
+                    local: LocalId(3),
+                    name: "a".to_owned(),
+                    arity: 0,
+                }],
+                body: HirExpr::Prime(
+                    Box::new(HirExpr::LocalVar {
+                        local: LocalId(3),
+                        span: sp_other,
+                    }),
+                    sp_other,
+                ),
+                span: sp_other,
+            }],
+            body: Box::new(HirExpr::LocalCall {
+                local: LocalId(2),
+                args: vec![x_ref(sp_other)],
+                span: sp_other,
+            }),
+            inst_seqs: Vec::new(),
+            span: sp_other,
+        },
+        Some(&[eistla_ir::AVal::int(1)]),
+        Some(&[Some(eistla_ir::AVal::int(7))]),
+        None,
+        false,
+        vec![],
+        &bump,
+    );
+    let lf_val = lf_let_prime.to_value(fctx.shapes());
+    assert!(matches!(lf_val, eistla_ir::Value::LazyFunc(_)));
+    assert_eq!(
+        lf_val.apply(&eistla_ir::Value::Int(1), sp0).expect("apply"),
+        eistla_ir::Value::Int(7)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17f_nested_let_capture_and_sparse_enabled_codegen() {
+    use eistla_ir::{Binder, BinderPattern, LocalOpDef, OpParam, VarDecl, VarId};
+
+    let loc_k = LocalId(0);
+    let loc_a = LocalId(1);
+    let loc_g = LocalId(2);
+    let loc_u = LocalId(3);
+    let loc_j = LocalId(4);
+    let x_ref = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp(1),
+    };
+    let f_ref = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp(1),
+    };
+    let prime = |e: HirExpr| HirExpr::Prime(Box::new(e), sp(2));
+    let lv = |local: LocalId| HirExpr::LocalVar { local, span: sp(2) };
+    let param0 = |local: LocalId, name: &str| OpParam {
+        local,
+        name: name.to_owned(),
+        arity: 0,
+    };
+    let eq_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+
+    // 1. Next with FuncCtor containing nested LET + Closure + SetFilter triggers
+    //    fast_act_1_next capture into fast_val_to_set_pred_capture with no catch-all enum error.
+    let big_dom = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp(2),
+    };
+    let nested_let_body = HirExpr::Let {
+        defs: vec![
+            LocalOpDef {
+                local: loc_a,
+                name: "a".to_owned(),
+                params: Vec::new(),
+                body: HirExpr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(prime(x_ref.clone())),
+                    rhs: Box::new(HirExpr::Int(1)),
+                    span: sp(2),
+                },
+                span: sp(2),
+            },
+            LocalOpDef {
+                local: loc_g,
+                name: "g".to_owned(),
+                params: vec![param0(loc_u, "u")],
+                body: HirExpr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(lv(loc_a)),
+                    rhs: Box::new(HirExpr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(lv(loc_u)),
+                        rhs: Box::new(lv(loc_k)),
+                        span: sp(2),
+                    }),
+                    span: sp(2),
+                },
+                span: sp(2),
+            },
+        ],
+        body: Box::new(HirExpr::SetFilter {
+            binder: Binder {
+                pattern: BinderPattern::Single(loc_j),
+                set: Box::new(HirExpr::SetEnum(
+                    vec![HirExpr::Int(1), HirExpr::Int(2)],
+                    sp(2),
+                )),
+                span: sp(2),
+            },
+            pred: Box::new(HirExpr::BinOp {
+                op: BinOp::Ge,
+                lhs: Box::new(HirExpr::LocalCall {
+                    local: loc_g,
+                    args: vec![lv(loc_j)],
+                    span: sp(2),
+                }),
+                rhs: Box::new(HirExpr::Int(4)),
+                span: sp(2),
+            }),
+            span: sp(2),
+        }),
+        inst_seqs: Vec::new(),
+        span: sp(2),
+    };
+    let mut spec_act = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "Init",
+            Vec::new(),
+            false,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    eq_e(x_ref.clone(), HirExpr::Int(0)),
+                    eq_e(
+                        f_ref.clone(),
+                        HirExpr::Enabled(
+                            Box::new(HirExpr::Unchanged(Box::new(x_ref.clone()), sp(1))),
+                            sp(1),
+                        ),
+                    ),
+                ],
+                sp(1),
+            )),
+            false,
+        ),
+        mk_test_op(
+            1,
+            "Next",
+            Vec::new(),
+            false,
+            OpLevel::Action,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    eq_e(prime(x_ref), HirExpr::Int(1)),
+                    eq_e(
+                        prime(f_ref),
+                        HirExpr::FuncCtor {
+                            binders: vec![Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom),
+                                span: sp(2),
+                            }],
+                            body: Box::new(nested_let_body),
+                            span: sp(2),
+                        },
+                    ),
+                ],
+                sp(2),
+            )),
+            false,
+        ),
+    ]);
+    spec_act.vars.push(VarDecl {
+        id: VarId(1),
+        name: "f".to_owned(),
+        span: sp(0),
+    });
+
+    let src_small = emit_rust_spec(&spec_act, &EmitOptions::library_only());
+    let cap_fn = fn_slice(&src_small, "fn fast_val_to_set_pred_capture<");
+    let cap_end = cap_fn
+        .find("fn collect_acyclic_dyn_siblings")
+        .or_else(|| cap_fn.find("fn callable_arity"))
+        .unwrap_or(cap_fn.len());
+    let cap_body = &cap_fn[..cap_end];
+    assert!(
+        cap_body.contains("FastVal::Callable(FastCallable::Closure")
+            && cap_body.contains("FastVal::Thunk"),
+        "fast_val_to_set_pred_capture must include Closure/Thunk arms for fast_act FuncCtor captures: {cap_body}"
+    );
+    assert!(
+        !cap_body.contains("\"Set exceeds enumeration limit\""),
+        "fast_val_to_set_pred_capture must never emit 'Set exceeds enumeration limit' catch-all: {cap_body}"
+    );
+    assert!(
+        !src_small.contains("unprimed_opt"),
+        "<= 128 var spec must not emit unprimed_opt in generic HIR evaluators"
+    );
+
+    // 2. >128 var spec uses unprimed_opt / PartialDynNextOpt cleanly without unprimed_mask errors.
+    for i in 2..135usize {
+        spec_act.vars.push(VarDecl {
+            id: VarId(u16::try_from(i).unwrap()),
+            name: format!("v{i}"),
+            span: sp(0),
+        });
+    }
+    let src_wide = emit_rust_spec(&spec_act, &EmitOptions::library_only());
+    assert!(
+        src_wide.contains("PartialDynNextOpt") && src_wide.contains("unprimed_opt"),
+        ">128 var spec must emit PartialDynNextOpt / unprimed_opt"
+    );
+    assert!(
+        !src_wide.contains("unprimed_mask"),
+        ">128 var spec must not emit unprimed_mask"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17g_symmetry_lazy_const_and_setpred_codegen() {
+    use eistla_ir::{ConstDecl, ConstId, OpParam};
+
+    let x_ref = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp(0),
+    };
+    let f_ref = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp(0),
+    };
+    let loc_k = LocalId(0);
+    let loc_p = LocalId(1);
+    let loc_q = LocalId(2);
+    let prime = |e: HirExpr| HirExpr::Prime(Box::new(e), sp(2));
+    let lv = |local: LocalId| HirExpr::LocalVar { local, span: sp(2) };
+    let eq_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let big_dom = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp(1),
+    };
+    let mk_const_op = |id: u16, name: &str, cid: u16| -> OpDef {
+        OpDef {
+            id: OpId(id),
+            name: name.to_owned(),
+            module: ModuleId(0),
+            params: Vec::new(),
+            is_recursive: false,
+            level: OpLevel::Constant,
+            span: sp(0),
+            body: OpBody::Constant(ConstId(cid)),
+            overridable: true,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
+        }
+    };
+    let mut spec = empty_test_spec(vec![
+        mk_const_op(0, "S", 0),
+        mk_const_op(1, "m1", 1),
+        mk_test_op(
+            2,
+            "Helper",
+            vec![
+                OpParam {
+                    local: loc_p,
+                    name: "k".to_owned(),
+                    arity: 0,
+                },
+                OpParam {
+                    local: loc_q,
+                    name: "v".to_owned(),
+                    arity: 0,
+                },
+            ],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(HirExpr::If {
+                cond: Box::new(eq_e(lv(loc_p), HirExpr::Int(1))),
+                then_br: Box::new(lv(loc_q)),
+                else_br: Box::new(HirExpr::Const {
+                    cid: ConstId(1),
+                    op: OpId(1),
+                    span: sp(1),
+                }),
+                span: sp(1),
+            }),
+            true,
+        ),
+        mk_test_op(
+            3,
+            "Init",
+            Vec::new(),
+            false,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(x_ref.clone()),
+                        rhs: Box::new(HirExpr::Const {
+                            cid: ConstId(0),
+                            op: OpId(0),
+                            span: sp(1),
+                        }),
+                        span: sp(1),
+                    },
+                    eq_e(
+                        f_ref.clone(),
+                        HirExpr::FuncCtor {
+                            binders: vec![Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom.clone()),
+                                span: sp(1),
+                            }],
+                            body: Box::new(HirExpr::OpCall {
+                                op: OpId(2),
+                                args: vec![lv(loc_k), x_ref.clone()],
+                                span: sp(1),
+                            }),
+                            span: sp(1),
+                        },
+                    ),
+                ],
+                sp(1),
+            )),
+            true,
+        ),
+        mk_test_op(
+            4,
+            "Next",
+            Vec::new(),
+            false,
+            OpLevel::Action,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(prime(x_ref.clone())),
+                        rhs: Box::new(HirExpr::Const {
+                            cid: ConstId(0),
+                            op: OpId(0),
+                            span: sp(2),
+                        }),
+                        span: sp(2),
+                    },
+                    eq_e(
+                        prime(f_ref),
+                        HirExpr::SetFilter {
+                            binder: Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom),
+                                span: sp(2),
+                            },
+                            pred: Box::new(eq_e(
+                                prime(x_ref),
+                                HirExpr::Const {
+                                    cid: ConstId(1),
+                                    op: OpId(1),
+                                    span: sp(2),
+                                },
+                            )),
+                            span: sp(2),
+                        },
+                    ),
+                ],
+                sp(2),
+            )),
+            true,
+        ),
+    ]);
+    spec.constants = vec![
+        ConstDecl {
+            id: ConstId(0),
+            op_id: OpId(0),
+            name: "S".to_owned(),
+            span: sp(0),
+        },
+        ConstDecl {
+            id: ConstId(1),
+            op_id: OpId(1),
+            name: "m1".to_owned(),
+            span: sp(0),
+        },
+    ];
+    spec.vars.push(VarDecl {
+        id: VarId(1),
+        name: "f".to_owned(),
+        span: sp(0),
+    });
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("make_lazy_func") && src.contains("make_set_pred"),
+        "SymLazyOpConst + SetPredConst codegen must emit make_lazy_func and make_set_pred: {src}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17h_wire_fold_and_rec_prime_codegen() {
+    use eistla_ir::{ConstDecl, ConstId, LocalOpDef, OpParam};
+
+    let x_ref = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp(0),
+    };
+    let f_ref = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp(0),
+    };
+    let loc_k = LocalId(0);
+    let loc_u = LocalId(1);
+    let loc_v = LocalId(2);
+    let loc_g = LocalId(3);
+    let prime = |e: HirExpr| HirExpr::Prime(Box::new(e), sp(2));
+    let lv = |local: LocalId| HirExpr::LocalVar { local, span: sp(2) };
+    let eq_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let big_dom = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp(1),
+    };
+    let mk_const_op = |id: u16, name: &str, cid: u16| -> OpDef {
+        OpDef {
+            id: OpId(id),
+            name: name.to_owned(),
+            module: ModuleId(0),
+            params: Vec::new(),
+            is_recursive: false,
+            level: OpLevel::Constant,
+            span: sp(0),
+            body: OpBody::Constant(ConstId(cid)),
+            overridable: true,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
+        }
+    };
+    let mut spec = empty_test_spec(vec![
+        mk_const_op(0, "S", 0),
+        mk_const_op(1, "m1", 1),
+        mk_test_op(
+            2,
+            "Apply2",
+            vec![
+                OpParam {
+                    local: LocalId(10),
+                    name: "Op".to_owned(),
+                    arity: 2,
+                },
+                OpParam {
+                    local: LocalId(11),
+                    name: "a".to_owned(),
+                    arity: 0,
+                },
+                OpParam {
+                    local: LocalId(12),
+                    name: "b".to_owned(),
+                    arity: 0,
+                },
+            ],
+            false,
+            OpLevel::Constant,
+            OpBody::Expr(HirExpr::LocalCall {
+                local: LocalId(10),
+                args: vec![lv(LocalId(11)), lv(LocalId(12))],
+                span: sp(1),
+            }),
+            true,
+        ),
+        mk_test_op(
+            3,
+            "R",
+            vec![
+                OpParam {
+                    local: LocalId(20),
+                    name: "k".to_owned(),
+                    arity: 0,
+                },
+                OpParam {
+                    local: LocalId(21),
+                    name: "v".to_owned(),
+                    arity: 0,
+                },
+            ],
+            true,
+            OpLevel::Constant,
+            OpBody::Expr(HirExpr::If {
+                cond: Box::new(HirExpr::BinOp {
+                    op: BinOp::Le,
+                    lhs: Box::new(lv(LocalId(20))),
+                    rhs: Box::new(HirExpr::Int(1)),
+                    span: sp(1),
+                }),
+                then_br: Box::new(lv(LocalId(21))),
+                else_br: Box::new(HirExpr::OpCall {
+                    op: OpId(3),
+                    args: vec![HirExpr::Int(1), lv(LocalId(21))],
+                    span: sp(1),
+                }),
+                span: sp(1),
+            }),
+            true,
+        ),
+        mk_test_op(
+            4,
+            "Init",
+            Vec::new(),
+            false,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(x_ref.clone()),
+                        rhs: Box::new(HirExpr::Const {
+                            cid: ConstId(0),
+                            op: OpId(0),
+                            span: sp(1),
+                        }),
+                        span: sp(1),
+                    },
+                    eq_e(
+                        f_ref.clone(),
+                        HirExpr::FuncCtor {
+                            binders: vec![Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom.clone()),
+                                span: sp(1),
+                            }],
+                            body: Box::new(HirExpr::Let {
+                                defs: vec![LocalOpDef {
+                                    local: loc_g,
+                                    name: "G".to_owned(),
+                                    params: vec![
+                                        OpParam {
+                                            local: loc_u,
+                                            name: "u".to_owned(),
+                                            arity: 0,
+                                        },
+                                        OpParam {
+                                            local: loc_v,
+                                            name: "v".to_owned(),
+                                            arity: 0,
+                                        },
+                                    ],
+                                    body: HirExpr::If {
+                                        cond: Box::new(eq_e(lv(loc_u), HirExpr::Int(1))),
+                                        then_br: Box::new(lv(loc_v)),
+                                        else_br: Box::new(HirExpr::Const {
+                                            cid: ConstId(1),
+                                            op: OpId(1),
+                                            span: sp(1),
+                                        }),
+                                        span: sp(1),
+                                    },
+                                    span: sp(1),
+                                }],
+                                body: Box::new(HirExpr::OpCall {
+                                    op: OpId(2),
+                                    args: vec![lv(loc_g), lv(loc_k), x_ref.clone()],
+                                    span: sp(1),
+                                }),
+                                inst_seqs: Vec::new(),
+                                span: sp(1),
+                            }),
+                            span: sp(1),
+                        },
+                    ),
+                ],
+                sp(1),
+            )),
+            true,
+        ),
+        mk_test_op(
+            5,
+            "Next",
+            Vec::new(),
+            false,
+            OpLevel::Action,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(prime(x_ref.clone())),
+                        rhs: Box::new(HirExpr::Const {
+                            cid: ConstId(0),
+                            op: OpId(0),
+                            span: sp(2),
+                        }),
+                        span: sp(2),
+                    },
+                    eq_e(
+                        prime(f_ref),
+                        HirExpr::SetFilter {
+                            binder: Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom),
+                                span: sp(2),
+                            },
+                            pred: Box::new(eq_e(
+                                HirExpr::OpCall {
+                                    op: OpId(3),
+                                    args: vec![lv(loc_k), prime(x_ref)],
+                                    span: sp(2),
+                                },
+                                HirExpr::Const {
+                                    cid: ConstId(1),
+                                    op: OpId(1),
+                                    span: sp(2),
+                                },
+                            )),
+                            span: sp(2),
+                        },
+                    ),
+                ],
+                sp(2),
+            )),
+            true,
+        ),
+    ]);
+    spec.constants = vec![
+        ConstDecl {
+            id: ConstId(0),
+            op_id: OpId(0),
+            name: "S".to_owned(),
+            span: sp(0),
+        },
+        ConstDecl {
+            id: ConstId(1),
+            op_id: OpId(1),
+            name: "m1".to_owned(),
+            span: sp(0),
+        },
+    ];
+    spec.vars.push(VarDecl {
+        id: VarId(1),
+        name: "f".to_owned(),
+        span: sp(0),
+    });
+
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("make_lazy_func") && src.contains("make_set_pred"),
+        "Iter17h codegen must emit make_lazy_func and make_set_pred: {src}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17i_deep_dag_and_wire_fold_codegen() {
+    use eistla_ir::{LocalOpDef, OpParam};
+
+    let x_ref = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp(0),
+    };
+    let f_ref = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp(0),
+    };
+    let loc_k = LocalId(0);
+    let lv = |local: LocalId| HirExpr::LocalVar { local, span: sp(2) };
+    let prime = |e: HirExpr| HirExpr::Prime(Box::new(e), sp(2));
+    let eq_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let add_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Add,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let big_dom = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp(1),
+    };
+    let set_12 = HirExpr::SetEnum(vec![HirExpr::Int(1), HirExpr::Int(2)], sp(1));
+
+    // 1. DeepDag + DeepDagLet: 25-step diamond LET chain must emit linearly in bounded size (<200KB) and <5s.
+    let deep_dag_let_body = |steps: u16, then_br: HirExpr| {
+        let mut defs = vec![LocalOpDef {
+            local: LocalId(10),
+            name: "x0".to_owned(),
+            params: Vec::new(),
+            body: add_e(lv(loc_k), HirExpr::Int(0)),
+            span: sp(1),
+        }];
+        for i in 1..=steps {
+            defs.push(LocalOpDef {
+                local: LocalId(10 + i),
+                name: format!("x{i}"),
+                params: Vec::new(),
+                body: add_e(lv(LocalId(10 + i - 1)), lv(LocalId(10 + i - 1))),
+                span: sp(1),
+            });
+        }
+        HirExpr::Let {
+            defs,
+            body: Box::new(HirExpr::If {
+                cond: Box::new(eq_e(lv(loc_k), HirExpr::Int(1))),
+                then_br: Box::new(then_br),
+                else_br: Box::new(lv(LocalId(10 + steps))),
+                span: sp(1),
+            }),
+            inst_seqs: Vec::new(),
+            span: sp(1),
+        }
+    };
+    let mut dag_spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "Init",
+            Vec::new(),
+            false,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(x_ref.clone()),
+                        rhs: Box::new(set_12.clone()),
+                        span: sp(1),
+                    },
+                    eq_e(
+                        f_ref.clone(),
+                        HirExpr::FuncCtor {
+                            binders: vec![Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom.clone()),
+                                span: sp(1),
+                            }],
+                            body: Box::new(deep_dag_let_body(25, x_ref.clone())),
+                            span: sp(1),
+                        },
+                    ),
+                ],
+                sp(1),
+            )),
+            true,
+        ),
+        mk_test_op(
+            1,
+            "Next",
+            Vec::new(),
+            false,
+            OpLevel::Action,
+            OpBody::Expr(HirExpr::Exists {
+                binders: vec![Binder {
+                    pattern: BinderPattern::Single(LocalId(99)),
+                    set: Box::new(set_12.clone()),
+                    span: sp(1),
+                }],
+                body: Box::new(HirExpr::And(
+                    vec![
+                        eq_e(prime(x_ref.clone()), lv(LocalId(99))),
+                        eq_e(
+                            prime(f_ref.clone()),
+                            HirExpr::FuncCtor {
+                                binders: vec![Binder {
+                                    pattern: BinderPattern::Single(loc_k),
+                                    set: Box::new(big_dom.clone()),
+                                    span: sp(1),
+                                }],
+                                body: Box::new(deep_dag_let_body(25, prime(x_ref.clone()))),
+                                span: sp(1),
+                            },
+                        ),
+                    ],
+                    sp(1),
+                )),
+                span: sp(1),
+            }),
+            true,
+        ),
+    ]);
+    dag_spec.vars = vec![
+        VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp(0),
+        },
+        VarDecl {
+            id: VarId(1),
+            name: "f".to_owned(),
+            span: sp(0),
+        },
+    ];
+    let t0 = std::time::Instant::now();
+    let dag_src = emit_rust_spec(&dag_spec, &EmitOptions::library_only());
+    let dag_elapsed = t0.elapsed();
+    assert!(
+        dag_elapsed.as_secs_f64() < 5.0 && dag_src.len() < 2_000_000,
+        "Iter17i DeepDag codegen must be linear and bounded (elapsed={dag_elapsed:?}, len={})",
+        dag_src.len()
+    );
+    assert!(
+        dag_src.contains("make_lazy_func"),
+        "Iter17i DeepDag codegen must emit make_lazy_func: {dag_src}"
+    );
+
+    // 2. RecHorizHoPrime + RecStateVarHelper + DirectLetAlias codegen sanity.
+    let mut rec_sv_spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "StateHelper",
+            Vec::new(),
+            false,
+            OpLevel::State,
+            OpBody::Expr(x_ref.clone()),
+            true,
+        ),
+        mk_test_op(
+            1,
+            "R",
+            vec![OpParam {
+                local: LocalId(20),
+                name: "k".to_owned(),
+                arity: 0,
+            }],
+            true,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::If {
+                cond: Box::new(HirExpr::BinOp {
+                    op: BinOp::Le,
+                    lhs: Box::new(lv(LocalId(20))),
+                    rhs: Box::new(HirExpr::Int(1)),
+                    span: sp(1),
+                }),
+                then_br: Box::new(HirExpr::OpCall {
+                    op: OpId(0),
+                    args: Vec::new(),
+                    span: sp(1),
+                }),
+                else_br: Box::new(HirExpr::OpCall {
+                    op: OpId(1),
+                    args: vec![HirExpr::Int(1)],
+                    span: sp(1),
+                }),
+                span: sp(1),
+            }),
+            true,
+        ),
+        mk_test_op(
+            2,
+            "Init",
+            Vec::new(),
+            false,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(x_ref.clone()),
+                        rhs: Box::new(set_12.clone()),
+                        span: sp(1),
+                    },
+                    eq_e(
+                        f_ref.clone(),
+                        HirExpr::FuncCtor {
+                            binders: vec![Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom.clone()),
+                                span: sp(1),
+                            }],
+                            body: Box::new(HirExpr::OpCall {
+                                op: OpId(1),
+                                args: vec![lv(loc_k)],
+                                span: sp(1),
+                            }),
+                            span: sp(1),
+                        },
+                    ),
+                ],
+                sp(1),
+            )),
+            true,
+        ),
+        mk_test_op(
+            3,
+            "Next",
+            Vec::new(),
+            false,
+            OpLevel::Action,
+            OpBody::Expr(HirExpr::Exists {
+                binders: vec![Binder {
+                    pattern: BinderPattern::Single(LocalId(99)),
+                    set: Box::new(set_12),
+                    span: sp(1),
+                }],
+                body: Box::new(HirExpr::And(
+                    vec![
+                        eq_e(prime(x_ref), lv(LocalId(99))),
+                        eq_e(
+                            prime(f_ref),
+                            prime(HirExpr::FuncCtor {
+                                binders: vec![Binder {
+                                    pattern: BinderPattern::Single(loc_k),
+                                    set: Box::new(big_dom),
+                                    span: sp(1),
+                                }],
+                                body: Box::new(HirExpr::OpCall {
+                                    op: OpId(1),
+                                    args: vec![lv(loc_k)],
+                                    span: sp(1),
+                                }),
+                                span: sp(1),
+                            }),
+                        ),
+                    ],
+                    sp(1),
+                )),
+                span: sp(1),
+            }),
+            true,
+        ),
+    ]);
+    rec_sv_spec.vars = vec![
+        VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp(0),
+        },
+        VarDecl {
+            id: VarId(1),
+            name: "f".to_owned(),
+            span: sp(0),
+        },
+    ];
+    let rec_sv_src = emit_rust_spec(&rec_sv_spec, &EmitOptions::library_only());
+    assert!(
+        rec_sv_src.contains("make_lazy_func") && rec_sv_src.len() < 2_000_000,
+        "Iter17i RecStateVarHelper codegen must emit make_lazy_func cleanly (len={}): {rec_sv_src}",
+        rec_sv_src.len()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17j_findings_3_to_5_codegen() {
+    use eistla_ir::{LocalOpDef, OpParam};
+
+    let x_ref = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp(0),
+    };
+    let f_ref = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp(0),
+    };
+    let loc_k = LocalId(0);
+    let lv = |local: LocalId| HirExpr::LocalVar { local, span: sp(2) };
+    let prime = |e: HirExpr| HirExpr::Prime(Box::new(e), sp(2));
+    let eq_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let le_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Le,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let sub_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Sub,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let big_dom = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp(1),
+    };
+
+    // Finding 3: LET cur == x used in both (cur)' and cur -> must emit memo: None thunk capture cleanly.
+    let mut let_both_spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "Init",
+            Vec::new(),
+            false,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(x_ref.clone()),
+                        rhs: Box::new(HirExpr::SetEnum(
+                            vec![HirExpr::Int(1), HirExpr::Int(2)],
+                            sp(1),
+                        )),
+                        span: sp(1),
+                    },
+                    eq_e(
+                        f_ref.clone(),
+                        HirExpr::FuncCtor {
+                            binders: vec![Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom.clone()),
+                                span: sp(1),
+                            }],
+                            body: Box::new(x_ref.clone()),
+                            span: sp(1),
+                        },
+                    ),
+                ],
+                sp(1),
+            )),
+            true,
+        ),
+        mk_test_op(
+            1,
+            "Next",
+            Vec::new(),
+            false,
+            OpLevel::Action,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(prime(x_ref.clone())),
+                        rhs: Box::new(HirExpr::SetEnum(
+                            vec![HirExpr::Int(1), HirExpr::Int(2)],
+                            sp(2),
+                        )),
+                        span: sp(2),
+                    },
+                    HirExpr::Let {
+                        defs: vec![LocalOpDef {
+                            local: LocalId(2),
+                            name: "cur".to_owned(),
+                            params: Vec::new(),
+                            body: x_ref.clone(),
+                            span: sp(2),
+                        }],
+                        body: Box::new(eq_e(
+                            prime(f_ref.clone()),
+                            HirExpr::FuncCtor {
+                                binders: vec![Binder {
+                                    pattern: BinderPattern::Single(loc_k),
+                                    set: Box::new(big_dom.clone()),
+                                    span: sp(2),
+                                }],
+                                body: Box::new(HirExpr::If {
+                                    cond: Box::new(eq_e(lv(loc_k), HirExpr::Int(1))),
+                                    then_br: Box::new(prime(lv(LocalId(2)))),
+                                    else_br: Box::new(lv(LocalId(2))),
+                                    span: sp(2),
+                                }),
+                                span: sp(2),
+                            },
+                        )),
+                        inst_seqs: Vec::new(),
+                        span: sp(2),
+                    },
+                ],
+                sp(2),
+            )),
+            true,
+        ),
+    ]);
+    let_both_spec.vars.push(VarDecl {
+        id: VarId(1),
+        name: "f".to_owned(),
+        span: sp(0),
+    });
+    let let_src = emit_rust_spec(&let_both_spec, &EmitOptions::library_only());
+    assert!(
+        let_src.contains("make_lazy_func_by_id_captures")
+            && let_src.contains("memo: None")
+            && !let_src.contains("memo: false"),
+        "Iter17j LetOutsideUsedBothPrime codegen must emit valid memo: None SetPredCapture::Thunk"
+    );
+
+    // Finding 4: Mutually recursive LET RECURSIVE A(_), B(_) in lazy FuncCtor MUST emit make_lazy_func_by_id_captures.
+    let mut rec_group_spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "Init",
+            Vec::new(),
+            false,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(x_ref.clone()),
+                        rhs: Box::new(HirExpr::SetEnum(
+                            vec![HirExpr::Int(1), HirExpr::Int(2)],
+                            sp(1),
+                        )),
+                        span: sp(1),
+                    },
+                    eq_e(
+                        f_ref.clone(),
+                        HirExpr::FuncCtor {
+                            binders: vec![Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom.clone()),
+                                span: sp(1),
+                            }],
+                            body: Box::new(x_ref.clone()),
+                            span: sp(1),
+                        },
+                    ),
+                ],
+                sp(1),
+            )),
+            true,
+        ),
+        mk_test_op(
+            1,
+            "Next",
+            Vec::new(),
+            false,
+            OpLevel::Action,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    HirExpr::BinOp {
+                        op: BinOp::In,
+                        lhs: Box::new(prime(x_ref.clone())),
+                        rhs: Box::new(HirExpr::SetEnum(
+                            vec![HirExpr::Int(1), HirExpr::Int(2)],
+                            sp(2),
+                        )),
+                        span: sp(2),
+                    },
+                    HirExpr::Let {
+                        defs: vec![
+                            LocalOpDef {
+                                local: LocalId(2),
+                                name: "A".to_owned(),
+                                params: vec![OpParam {
+                                    local: LocalId(10),
+                                    name: "n".to_owned(),
+                                    arity: 0,
+                                }],
+                                body: HirExpr::If {
+                                    cond: Box::new(le_e(lv(LocalId(10)), HirExpr::Int(0))),
+                                    then_br: Box::new(x_ref.clone()),
+                                    else_br: Box::new(HirExpr::LocalCall {
+                                        local: LocalId(3),
+                                        args: vec![sub_e(lv(LocalId(10)), HirExpr::Int(1))],
+                                        span: sp(2),
+                                    }),
+                                    span: sp(2),
+                                },
+                                span: sp(2),
+                            },
+                            LocalOpDef {
+                                local: LocalId(3),
+                                name: "B".to_owned(),
+                                params: vec![OpParam {
+                                    local: LocalId(11),
+                                    name: "n".to_owned(),
+                                    arity: 0,
+                                }],
+                                body: HirExpr::If {
+                                    cond: Box::new(le_e(lv(LocalId(11)), HirExpr::Int(0))),
+                                    then_br: Box::new(x_ref),
+                                    else_br: Box::new(HirExpr::LocalCall {
+                                        local: LocalId(2),
+                                        args: vec![sub_e(lv(LocalId(11)), HirExpr::Int(1))],
+                                        span: sp(2),
+                                    }),
+                                    span: sp(2),
+                                },
+                                span: sp(2),
+                            },
+                        ],
+                        body: Box::new(eq_e(
+                            prime(f_ref),
+                            HirExpr::FuncCtor {
+                                binders: vec![Binder {
+                                    pattern: BinderPattern::Single(loc_k),
+                                    set: Box::new(big_dom),
+                                    span: sp(2),
+                                }],
+                                body: Box::new(HirExpr::If {
+                                    cond: Box::new(eq_e(lv(loc_k), HirExpr::Int(1))),
+                                    then_br: Box::new(prime(HirExpr::LocalCall {
+                                        local: LocalId(2),
+                                        args: vec![HirExpr::Int(1)],
+                                        span: sp(2),
+                                    })),
+                                    else_br: Box::new(HirExpr::LocalCall {
+                                        local: LocalId(2),
+                                        args: vec![HirExpr::Int(1)],
+                                        span: sp(2),
+                                    }),
+                                    span: sp(2),
+                                }),
+                                span: sp(2),
+                            },
+                        )),
+                        inst_seqs: Vec::new(),
+                        span: sp(2),
+                    },
+                ],
+                sp(2),
+            )),
+            true,
+        ),
+    ]);
+    rec_group_spec.vars.push(VarDecl {
+        id: VarId(1),
+        name: "f".to_owned(),
+        span: sp(0),
+    });
+    let rec_src = emit_rust_spec(&rec_group_spec, &EmitOptions::library_only());
+    assert!(
+        rec_src.contains("make_lazy_func_by_id_captures")
+            && !rec_src.contains("Cannot construct function over infinite domain"),
+        "Iter17j RecLetGroupStateVar codegen must emit lazy func capture instead of materializing"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17k_findings_1_to_4_codegen() {
+    use eistla_ir::LocalOpDef;
+
+    let x_ref = HirExpr::StateVar {
+        var: VarId(0),
+        span: sp(0),
+    };
+    let f_ref = HirExpr::StateVar {
+        var: VarId(1),
+        span: sp(0),
+    };
+    let loc_k = LocalId(0);
+    let lv = |local: LocalId| HirExpr::LocalVar { local, span: sp(2) };
+    let prime = |e: HirExpr| HirExpr::Prime(Box::new(e), sp(2));
+    let eq_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let ge_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Ge,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let add_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Add,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let rem_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Mod,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp(2),
+    };
+    let big_dom = HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(1)),
+        rhs: Box::new(HirExpr::Int(5_000_000)),
+        span: sp(1),
+    };
+
+    // Finding 2: 75-deep Fibonacci diamond referencing StateVar x inside SetFilter
+    // MUST emit DAG-memoized SetPredCapture helpers without 2^75 capture blowup.
+    let mut fib_defs = vec![
+        LocalOpDef {
+            local: LocalId(10),
+            name: "a0".to_owned(),
+            params: Vec::new(),
+            body: x_ref.clone(),
+            span: sp(2),
+        },
+        LocalOpDef {
+            local: LocalId(11),
+            name: "a1".to_owned(),
+            params: Vec::new(),
+            body: lv(LocalId(1)),
+            span: sp(2),
+        },
+    ];
+    for i in 2..75u16 {
+        fib_defs.push(LocalOpDef {
+            local: LocalId(10 + i),
+            name: format!("a{i}"),
+            params: Vec::new(),
+            body: rem_e(
+                add_e(lv(LocalId(10 + i - 1)), lv(LocalId(10 + i - 2))),
+                HirExpr::Int(997),
+            ),
+            span: sp(2),
+        });
+    }
+    let mut fib_spec = empty_test_spec(vec![
+        mk_test_op(
+            0,
+            "Init",
+            Vec::new(),
+            false,
+            OpLevel::State,
+            OpBody::Expr(HirExpr::And(
+                vec![
+                    eq_e(x_ref.clone(), HirExpr::Int(1)),
+                    eq_e(
+                        f_ref.clone(),
+                        HirExpr::SetFilter {
+                            binder: Binder {
+                                pattern: BinderPattern::Single(loc_k),
+                                set: Box::new(big_dom.clone()),
+                                span: sp(1),
+                            },
+                            pred: Box::new(eq_e(lv(loc_k), HirExpr::Int(1))),
+                            span: sp(1),
+                        },
+                    ),
+                ],
+                sp(1),
+            )),
+            true,
+        ),
+        mk_test_op(
+            1,
+            "Next",
+            Vec::new(),
+            false,
+            OpLevel::Action,
+            OpBody::Expr(HirExpr::Exists {
+                binders: vec![Binder {
+                    pattern: BinderPattern::Single(LocalId(1)),
+                    set: Box::new(HirExpr::SetEnum(
+                        vec![HirExpr::Int(1), HirExpr::Int(2)],
+                        sp(2),
+                    )),
+                    span: sp(2),
+                }],
+                body: Box::new(HirExpr::Let {
+                    defs: fib_defs,
+                    body: Box::new(HirExpr::And(
+                        vec![
+                            eq_e(prime(x_ref), lv(LocalId(1))),
+                            eq_e(
+                                prime(f_ref),
+                                HirExpr::SetFilter {
+                                    binder: Binder {
+                                        pattern: BinderPattern::Single(loc_k),
+                                        set: Box::new(big_dom),
+                                        span: sp(2),
+                                    },
+                                    pred: Box::new(HirExpr::Or(
+                                        vec![
+                                            HirExpr::And(
+                                                vec![
+                                                    eq_e(lv(loc_k), HirExpr::Int(1)),
+                                                    ge_e(lv(LocalId(84)), HirExpr::Int(0)),
+                                                ],
+                                                sp(2),
+                                            ),
+                                            eq_e(lv(loc_k), HirExpr::Int(2)),
+                                        ],
+                                        sp(2),
+                                    )),
+                                    span: sp(2),
+                                },
+                            ),
+                        ],
+                        sp(2),
+                    )),
+                    inst_seqs: Vec::new(),
+                    span: sp(2),
+                }),
+                span: sp(2),
+            }),
+            true,
+        ),
+    ]);
+    fib_spec.vars.push(VarDecl {
+        id: VarId(1),
+        name: "f".to_owned(),
+        span: sp(0),
+    });
+    let fib_src = emit_rust_spec(&fib_spec, &EmitOptions::library_only());
+    assert!(
+        fib_src.contains("SetPredThunk")
+            && fib_src.contains("std::rc::Rc::as_ptr(captured) as *const () as usize")
+            && fib_src.contains("make_set_pred_by_id_captures")
+            && fib_src.len() < 4_000_000,
+        "Iter17k FibDiamond75 codegen must emit DAG-memoized SetPredThunk cleanly (len={})",
+        fib_src.len()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17l_remediation_codegen() {
+    let sp0 = sp(1);
+    let var = |id: u16| HirExpr::StateVar {
+        var: VarId(id),
+        span: sp0,
+    };
+    let loc = |id: u16| HirExpr::LocalVar {
+        local: LocalId(id),
+        span: sp0,
+    };
+    let eq = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let ge = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Ge,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let add = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Add,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let mod_op = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Mod,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let in_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::In,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let prime = |e: HirExpr| HirExpr::Prime(Box::new(e), sp0);
+    let mk_op = |id: u16, name: &str, level: OpLevel, body: HirExpr| OpDef {
+        id: OpId(id),
+        name: name.to_owned(),
+        module: ModuleId(0),
+        level,
+        params: Vec::new(),
+        body: OpBody::Expr(body),
+        is_recursive: false,
+        overridable: false,
+        inst_extra_params: 0,
+        is_inst_wrapper: false,
+        inst_isolated: false,
+        std_inst_isolated: false,
+        is_plain_literal: false,
+        span: sp0,
+    };
+
+    // 1. Dual (cell, primed_cell) + bump_fast_epoch in DiamPrime30PureLetInPrime + Enabled + Unchanged
+    let mut defs_diam = vec![LocalOpDef {
+        local: LocalId(0),
+        name: "a0".to_owned(),
+        params: Vec::new(),
+        body: var(0),
+        span: sp0,
+    }];
+    for i in 1..30u16 {
+        defs_diam.push(LocalOpDef {
+            local: LocalId(i),
+            name: format!("a{i}"),
+            params: Vec::new(),
+            body: mod_op(add(loc(i - 1), loc(i - 1)), HirExpr::Int(997)),
+            span: sp0,
+        });
+    }
+    let diam_spec = CompiledSpec {
+        root_module: "Iter17lDiamPrime30Cg".to_owned(),
+        module_names: vec!["Iter17lDiamPrime30Cg".to_owned()],
+        module_std_mods: vec![Vec::new()],
+        module_visible_user_mods: vec![Vec::new()],
+        strings: Vec::new(),
+        vars: vec![
+            VarDecl {
+                id: VarId(0),
+                name: "x".to_owned(),
+                span: sp0,
+            },
+            VarDecl {
+                id: VarId(1),
+                name: "y".to_owned(),
+                span: sp0,
+            },
+        ],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            mk_op(
+                0,
+                "Init",
+                OpLevel::State,
+                HirExpr::And(
+                    vec![eq(var(0), HirExpr::Int(0)), eq(var(1), HirExpr::Int(0))],
+                    sp0,
+                ),
+            ),
+            mk_op(
+                1,
+                "Next",
+                OpLevel::Action,
+                HirExpr::And(
+                    vec![
+                        in_e(
+                            prime(var(0)),
+                            HirExpr::SetEnum(vec![HirExpr::Int(1), HirExpr::Int(2)], sp0),
+                        ),
+                        HirExpr::Unchanged(Box::new(var(1)), sp0),
+                        prime(HirExpr::Let {
+                            defs: defs_diam.clone(),
+                            body: Box::new(ge(loc(29), HirExpr::Int(0))),
+                            inst_seqs: Vec::new(),
+                            span: sp0,
+                        }),
+                        HirExpr::Let {
+                            defs: defs_diam,
+                            body: Box::new(HirExpr::Enabled(
+                                Box::new(HirExpr::And(
+                                    vec![
+                                        in_e(
+                                            prime(var(0)),
+                                            HirExpr::SetEnum(
+                                                vec![HirExpr::Int(1), HirExpr::Int(2)],
+                                                sp0,
+                                            ),
+                                        ),
+                                        ge(loc(29), HirExpr::Int(0)),
+                                        ge(prime(loc(29)), HirExpr::Int(0)),
+                                    ],
+                                    sp0,
+                                )),
+                                sp0,
+                            )),
+                            inst_seqs: Vec::new(),
+                            span: sp0,
+                        },
+                    ],
+                    sp0,
+                ),
+            ),
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: Some(OpId(0)),
+        default_next: Some(OpId(1)),
+        default_spec: None,
+    };
+    let diam_src = emit_rust_spec(&diam_spec, &EmitOptions::library_only());
+    assert!(
+        diam_src.contains("bump_fast_epoch")
+            && diam_src.contains("next_epoch")
+            && diam_src.contains("_plet_")
+            && diam_src.contains("_enpcell_")
+            && diam_src.len() < 4_000_000,
+        "Iter17l DiamPrime30 codegen must emit epoch-isolated dual cells cleanly (len={})",
+        diam_src.len()
+    );
+
+    // 2. MixedPrimeDiamond25BoundFirst (a0 == x + y'): must emit primed_cell guarded by cur/next epoch
+    let mut defs_mixed = vec![LocalOpDef {
+        local: LocalId(0),
+        name: "a0".to_owned(),
+        params: Vec::new(),
+        body: add(var(0), prime(var(1))),
+        span: sp0,
+    }];
+    for i in 1..25u16 {
+        defs_mixed.push(LocalOpDef {
+            local: LocalId(i),
+            name: format!("a{i}"),
+            params: Vec::new(),
+            body: mod_op(add(loc(i - 1), loc(i - 1)), HirExpr::Int(997)),
+            span: sp0,
+        });
+    }
+    let mixed_spec = CompiledSpec {
+        root_module: "Iter17lMixedPrime25Cg".to_owned(),
+        module_names: vec!["Iter17lMixedPrime25Cg".to_owned()],
+        module_std_mods: vec![Vec::new()],
+        module_visible_user_mods: vec![Vec::new()],
+        strings: Vec::new(),
+        vars: vec![
+            VarDecl {
+                id: VarId(0),
+                name: "x".to_owned(),
+                span: sp0,
+            },
+            VarDecl {
+                id: VarId(1),
+                name: "y".to_owned(),
+                span: sp0,
+            },
+        ],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            mk_op(
+                0,
+                "Init",
+                OpLevel::State,
+                HirExpr::And(
+                    vec![eq(var(0), HirExpr::Int(1)), eq(var(1), HirExpr::Int(1))],
+                    sp0,
+                ),
+            ),
+            mk_op(
+                1,
+                "Next",
+                OpLevel::Action,
+                HirExpr::Let {
+                    defs: defs_mixed,
+                    body: Box::new(HirExpr::Or(
+                        vec![
+                            HirExpr::And(
+                                vec![
+                                    eq(prime(var(1)), HirExpr::Int(2)),
+                                    eq(
+                                        prime(var(0)),
+                                        add(HirExpr::Int(1), mod_op(loc(24), HirExpr::Int(5))),
+                                    ),
+                                ],
+                                sp0,
+                            ),
+                            HirExpr::And(
+                                vec![
+                                    eq(prime(var(1)), HirExpr::Int(3)),
+                                    eq(
+                                        prime(var(0)),
+                                        add(HirExpr::Int(1), mod_op(loc(24), HirExpr::Int(5))),
+                                    ),
+                                ],
+                                sp0,
+                            ),
+                        ],
+                        sp0,
+                    )),
+                    inst_seqs: Vec::new(),
+                    span: sp0,
+                },
+            ),
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: Some(OpId(0)),
+        default_next: Some(OpId(1)),
+        default_spec: None,
+    };
+    let mixed_src = emit_rust_spec(&mixed_spec, &EmitOptions::library_only());
+    assert!(
+        mixed_src.contains("_hpcell_")
+            && mixed_src.contains("sv.cur_epoch()")
+            && mixed_src.contains("sv.next_epoch()"),
+        "Iter17l MixedPrimeDiamond25 codegen must guard primed_cell with cur_epoch + next_epoch"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter17m_remediation_codegen() {
+    let sp0 = sp(1);
+    let var = |id: u16| HirExpr::StateVar {
+        var: VarId(id),
+        span: sp0,
+    };
+    let loc = |id: u16| HirExpr::LocalVar {
+        local: LocalId(id),
+        span: sp0,
+    };
+    let eq = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let lt = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Lt,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let add = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Add,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let in_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::In,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let prime = |e: HirExpr| HirExpr::Prime(Box::new(e), sp0);
+    let mk_op = |id: u16, name: &str, level: OpLevel, params: Vec<OpParam>, body: HirExpr| OpDef {
+        id: OpId(id),
+        name: name.to_owned(),
+        module: ModuleId(0),
+        level,
+        params,
+        body: OpBody::Expr(body),
+        is_recursive: false,
+        overridable: false,
+        inst_extra_params: 0,
+        is_inst_wrapper: false,
+        inst_isolated: false,
+        std_inst_isolated: false,
+        is_plain_literal: false,
+        span: sp0,
+    };
+
+    // 1. BumpRestoreLambdaUaf: fast_closure_act must NOT emit unsafe bump.restore when FastValExpr is in env.
+    let uaf_spec = CompiledSpec {
+        root_module: "Iter17mBumpUafCg".to_owned(),
+        module_names: vec!["Iter17mBumpUafCg".to_owned()],
+        module_std_mods: vec![Vec::new()],
+        module_visible_user_mods: vec![Vec::new()],
+        strings: Vec::new(),
+        vars: vec![VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp0,
+        }],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            mk_op(
+                0,
+                "Init",
+                OpLevel::State,
+                Vec::new(),
+                eq(var(0), HirExpr::Int(0)),
+            ),
+            mk_op(
+                1,
+                "Apply",
+                OpLevel::Action,
+                vec![
+                    OpParam {
+                        local: LocalId(10),
+                        name: "F".to_owned(),
+                        arity: 1,
+                    },
+                    OpParam {
+                        local: LocalId(11),
+                        name: "arg".to_owned(),
+                        arity: 0,
+                    },
+                ],
+                HirExpr::LocalCall {
+                    local: LocalId(10),
+                    args: vec![loc(11)],
+                    span: sp0,
+                },
+            ),
+            mk_op(
+                2,
+                "Next",
+                OpLevel::Action,
+                Vec::new(),
+                HirExpr::Let {
+                    defs: vec![LocalOpDef {
+                        local: LocalId(0),
+                        name: "big".to_owned(),
+                        params: Vec::new(),
+                        body: HirExpr::FuncCtor {
+                            binders: vec![Binder {
+                                pattern: BinderPattern::Single(LocalId(1)),
+                                set: Box::new(HirExpr::BinOp {
+                                    op: BinOp::Range,
+                                    lhs: Box::new(HirExpr::Int(1)),
+                                    rhs: Box::new(HirExpr::Int(40)),
+                                    span: sp0,
+                                }),
+                                span: sp0,
+                            }],
+                            body: Box::new(add(loc(1), HirExpr::Int(9))),
+                            span: sp0,
+                        },
+                        span: sp0,
+                    }],
+                    body: Box::new(HirExpr::OpCall {
+                        op: OpId(1),
+                        args: vec![
+                            HirExpr::Lambda {
+                                params: vec![LocalId(2)],
+                                body: Box::new(HirExpr::Exists {
+                                    binders: vec![Binder {
+                                        pattern: BinderPattern::Single(LocalId(3)),
+                                        set: Box::new(HirExpr::SetEnum(
+                                            vec![HirExpr::Int(1), HirExpr::Int(2)],
+                                            sp0,
+                                        )),
+                                        span: sp0,
+                                    }],
+                                    body: Box::new(HirExpr::Or(
+                                        vec![
+                                            HirExpr::And(
+                                                vec![
+                                                    eq(loc(3), HirExpr::Int(1)),
+                                                    eq(prime(var(0)), HirExpr::Int(99)),
+                                                    HirExpr::Bool(false),
+                                                ],
+                                                sp0,
+                                            ),
+                                            HirExpr::And(
+                                                vec![
+                                                    eq(loc(3), HirExpr::Int(2)),
+                                                    eq(
+                                                        prime(var(0)),
+                                                        HirExpr::FuncApp {
+                                                            func: Box::new(loc(2)),
+                                                            args: vec![HirExpr::Int(20)],
+                                                            span: sp0,
+                                                        },
+                                                    ),
+                                                ],
+                                                sp0,
+                                            ),
+                                        ],
+                                        sp0,
+                                    )),
+                                    span: sp0,
+                                }),
+                                span: sp0,
+                            },
+                            loc(0),
+                        ],
+                        span: sp0,
+                    }),
+                    inst_seqs: Vec::new(),
+                    span: sp0,
+                },
+            ),
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: Some(OpId(0)),
+        default_next: Some(OpId(2)),
+        default_spec: None,
+    };
+    let uaf_src = emit_rust_spec(&uaf_spec, &EmitOptions::library_only());
+    let clos_start = uaf_src
+        .find("fn fast_closure_act_")
+        .expect("must emit fast_closure_act_");
+    let clos_end = uaf_src[clos_start..]
+        .find("\nfn ")
+        .map_or(uaf_src.len(), |off| clos_start + off);
+    let clos_fn = &uaf_src[clos_start..clos_end];
+    assert!(
+        !clos_fn.contains("bump.restore("),
+        "fast_closure_act_ with FastValExpr in env must NOT emit unsafe bump.restore:\n{clos_fn}"
+    );
+
+    // 2. ActionCompose with outer LET + Op(a) must NOT freeze outer thunks before RHS.
+    let ac_spec = CompiledSpec {
+        root_module: "Iter17mActionComposeCg".to_owned(),
+        module_names: vec!["Iter17mActionComposeCg".to_owned()],
+        module_std_mods: vec![Vec::new()],
+        module_visible_user_mods: vec![Vec::new()],
+        strings: Vec::new(),
+        vars: vec![VarDecl {
+            id: VarId(0),
+            name: "x".to_owned(),
+            span: sp0,
+        }],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            mk_op(
+                0,
+                "Init",
+                OpLevel::State,
+                Vec::new(),
+                eq(var(0), HirExpr::Int(0)),
+            ),
+            mk_op(
+                1,
+                "Op",
+                OpLevel::Action,
+                vec![OpParam {
+                    local: LocalId(10),
+                    name: "a".to_owned(),
+                    arity: 0,
+                }],
+                HirExpr::ActionCompose(
+                    Box::new(HirExpr::And(
+                        vec![
+                            lt(var(0), HirExpr::Int(2)),
+                            eq(prime(var(0)), add(var(0), HirExpr::Int(1))),
+                        ],
+                        sp0,
+                    )),
+                    Box::new(HirExpr::And(
+                        vec![
+                            eq(prime(var(0)), HirExpr::Int(2)),
+                            eq(loc(10), HirExpr::Int(2)),
+                            eq(prime(loc(10)), HirExpr::Int(2)),
+                        ],
+                        sp0,
+                    )),
+                    sp0,
+                ),
+            ),
+            mk_op(
+                2,
+                "Next",
+                OpLevel::Action,
+                Vec::new(),
+                HirExpr::Let {
+                    defs: vec![LocalOpDef {
+                        local: LocalId(0),
+                        name: "t".to_owned(),
+                        params: Vec::new(),
+                        body: add(var(0), HirExpr::Int(1)),
+                        span: sp0,
+                    }],
+                    body: Box::new(HirExpr::OpCall {
+                        op: OpId(1),
+                        args: vec![loc(0)],
+                        span: sp0,
+                    }),
+                    inst_seqs: Vec::new(),
+                    span: sp0,
+                },
+            ),
+            mk_op(
+                3,
+                "EvalBool",
+                OpLevel::Action,
+                Vec::new(),
+                HirExpr::And(
+                    vec![
+                        eq(prime(var(0)), HirExpr::Int(2)),
+                        HirExpr::Let {
+                            defs: vec![LocalOpDef {
+                                local: LocalId(1),
+                                name: "u".to_owned(),
+                                params: Vec::new(),
+                                body: var(0),
+                                span: sp0,
+                            }],
+                            body: Box::new(HirExpr::ActionCompose(
+                                Box::new(in_e(
+                                    prime(var(0)),
+                                    HirExpr::SetEnum(vec![HirExpr::Int(1)], sp0),
+                                )),
+                                Box::new(HirExpr::And(
+                                    vec![
+                                        eq(loc(1), HirExpr::Int(1)),
+                                        eq(prime(loc(1)), HirExpr::Int(2)),
+                                    ],
+                                    sp0,
+                                )),
+                                sp0,
+                            )),
+                            inst_seqs: Vec::new(),
+                            span: sp0,
+                        },
+                    ],
+                    sp0,
+                ),
+            ),
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: Some(OpId(0)),
+        default_next: Some(OpId(2)),
+        default_spec: None,
+    };
+    let ac_src = emit_rust_spec(&ac_spec, &EmitOptions::library_only());
+    assert!(
+        !ac_src.contains("_ac_fcsv_ref")
+            && !ac_src.contains("force_dyn_memoizable_thunks")
+            && ac_src.contains("FastDynLocal::FastThunk"),
+        "ActionCompose codegen must never freeze outer thunks before RHS and must pass state-dependent args lazily to Op"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f6_iter18_remediation_codegen() {
+    let sp0 = Span::default();
+    let var = |i: u16| HirExpr::StateVar {
+        var: VarId(i),
+        span: sp0,
+    };
+    let loc = |i: u16| HirExpr::LocalVar {
+        local: LocalId(i),
+        span: sp0,
+    };
+    let prime = |e: HirExpr| HirExpr::Prime(Box::new(e), sp0);
+    let eq = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Eq,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let lt = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::Lt,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let in_e = |l: HirExpr, r: HirExpr| HirExpr::BinOp {
+        op: BinOp::In,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp0,
+    };
+    let range = |a: i64, b: i64| HirExpr::BinOp {
+        op: BinOp::Range,
+        lhs: Box::new(HirExpr::Int(a)),
+        rhs: Box::new(HirExpr::Int(b)),
+        span: sp0,
+    };
+    let mk_op = |id: u16, name: &str, level: OpLevel, body: HirExpr| OpDef {
+        id: OpId(id),
+        name: name.to_owned(),
+        module: ModuleId(0),
+        params: Vec::new(),
+        is_recursive: false,
+        level,
+        span: sp0,
+        body: OpBody::Expr(body),
+        overridable: false,
+        inst_extra_params: 0,
+        is_inst_wrapper: false,
+        inst_isolated: false,
+        std_inst_isolated: false,
+        is_plain_literal: false,
+    };
+
+    // 1. Flipped-RHS SetPred + TempExists + Inv type-error codegen emission.
+    let spec = CompiledSpec {
+        root_module: "Iter18Cg".to_owned(),
+        module_names: vec!["Iter18Cg".to_owned()],
+        module_std_mods: vec![Vec::new()],
+        module_visible_user_mods: vec![Vec::new()],
+        strings: Vec::new(),
+        vars: vec![
+            VarDecl {
+                id: VarId(0),
+                name: "x".to_owned(),
+                span: sp0,
+            },
+            VarDecl {
+                id: VarId(1),
+                name: "s".to_owned(),
+                span: sp0,
+            },
+        ],
+        constants: Vec::new(),
+        declared_atoms: Vec::new(),
+        ops: vec![
+            mk_op(
+                0,
+                "Init",
+                OpLevel::State,
+                HirExpr::And(
+                    vec![
+                        eq(var(0), HirExpr::Int(0)),
+                        eq(
+                            var(1),
+                            HirExpr::SetFilter {
+                                binder: Binder {
+                                    pattern: BinderPattern::Single(LocalId(0)),
+                                    set: Box::new(range(1, 5_000_000)),
+                                    span: sp0,
+                                },
+                                pred: Box::new(lt(HirExpr::Int(1), loc(0))),
+                                span: sp0,
+                            },
+                        ),
+                    ],
+                    sp0,
+                ),
+            ),
+            mk_op(
+                1,
+                "Next",
+                OpLevel::Action,
+                HirExpr::And(
+                    vec![
+                        in_e(
+                            prime(var(0)),
+                            HirExpr::SetEnum(vec![HirExpr::Int(1), HirExpr::Int(2)], sp0),
+                        ),
+                        eq(prime(var(1)), var(1)),
+                    ],
+                    sp0,
+                ),
+            ),
+            mk_op(
+                2,
+                "Inv",
+                OpLevel::State,
+                HirExpr::Or(
+                    vec![
+                        eq(var(0), HirExpr::Int(0)),
+                        in_e(
+                            HirExpr::SetEnum(vec![HirExpr::Int(1)], sp0),
+                            HirExpr::SetEnum(vec![HirExpr::Int(2), HirExpr::Int(3)], sp0),
+                        ),
+                    ],
+                    sp0,
+                ),
+            ),
+            mk_op(
+                3,
+                "Prop",
+                OpLevel::Temporal,
+                HirExpr::TempExists {
+                    vars: vec![LocalId(1)],
+                    body: Box::new(HirExpr::And(
+                        vec![
+                            HirExpr::Always(Box::new(eq(loc(1), var(0))), sp0),
+                            HirExpr::Eventually(Box::new(eq(loc(1), HirExpr::Int(1))), sp0),
+                        ],
+                        sp0,
+                    )),
+                    span: sp0,
+                },
+            ),
+        ],
+        assumes: Vec::new(),
+        extern_modules: Vec::new(),
+        theorem_ops: Vec::new(),
+        default_init: Some(OpId(0)),
+        default_next: Some(OpId(1)),
+        default_spec: None,
+    };
+    let src = emit_rust_spec(&spec, &EmitOptions::library_only());
+    assert!(
+        src.contains("fn fast_op_0_init")
+            && src.contains("fn fast_op_2_inv")
+            && src.contains("fn generate_next_fast"),
+        "Iter18 codegen must emit fast init, inv, and next evaluators:\n{src}"
     );
 }

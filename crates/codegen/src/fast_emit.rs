@@ -27,9 +27,9 @@ use crate::opt::{
     ArgExtremum, Memo0SlotDep, MemoProj, PureFuncKey, RecLoopKind, SingletonChoose, SmallSetConst,
     SpecAnalysis, expr_can_div_mod_or_side_fx, expr_can_fail_or_side_fx,
     extract_pure_func_key_with_spec, find_licm_hoists,
-    forall_domain_prime_lhs_false_when_unchanged, try_argmax_choose_with_spec, try_const_small_set,
-    try_domain_func_ctor, try_filtered_domain_func_ctor, try_func_with, try_func_without,
-    try_singleton_choose, visit_expr_children,
+    forall_domain_prime_lhs_false_when_unchanged_guarded, try_argmax_choose_with_spec,
+    try_const_small_set, try_domain_func_ctor, try_filtered_domain_func_ctor, try_func_with,
+    try_func_without, try_singleton_choose, visit_expr_children,
 };
 
 const NUM_CGU_MODS: usize = 16;
@@ -73,6 +73,7 @@ struct OwnedClosure<'a> {
     is_thunk: bool,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct FastEmitter<'a> {
     spec: &'a CompiledSpec,
     struct_name: &'a str,
@@ -100,7 +101,13 @@ struct FastEmitter<'a> {
     box_action_targets: Vec<(u16, u16, String)>,
     box_inv_targets: Vec<(u16, u16, String)>,
     masked_inv_targets: Vec<(u16, String, String)>,
+    assume_targets: Vec<(usize, String)>,
     in_enabled_act: bool,
+    in_action_only: bool,
+    uses_reals: bool,
+    set_filter_ids: HashMap<(usize, usize), usize>,
+    func_ctor_ids: HashMap<(usize, usize), usize>,
+    rec_func_ids: HashMap<(usize, usize), usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -141,15 +148,21 @@ struct LocalEnv {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 enum LocalVarRepr {
     AValExpr(String),
     LazyHelper {
         cell: String,
+        primed_cell: String,
         helper_fn: String,
         captured_args: Vec<(String, String)>,
         memo_guard_in_pure: String,
         memo_guard_in_act: String,
         memo_flag: Option<String>,
+        primed_memo_guard_in_pure: String,
+        primed_memo_guard_in_act: String,
+        primed_memo_flag: Option<String>,
+        has_prime: bool,
         thunk_cid: usize,
         body_ptr: *const HirExpr,
         is_pure_total: bool,
@@ -167,6 +180,14 @@ impl LocalEnv {
             order: Vec::new(),
             func_entry_vals: HashMap::new(),
         }
+    }
+
+    fn can_restore_bump(&self) -> bool {
+        self.hoists.is_empty()
+            && !self.bindings.values().any(|r| match r {
+                LocalVarRepr::AValExpr(_) => false,
+                LocalVarRepr::LazyHelper { .. } | LocalVarRepr::FastValExpr(_) => true,
+            })
     }
 
     fn invalidate_func_cache_for(&mut self, id: LocalId) {
@@ -234,9 +255,18 @@ enum EvalMode {
 
 fn emit_thunk_unchanged_expr(expr: &HirExpr) -> Option<String> {
     match expr {
-        HirExpr::StateVar { var, .. } => Some(format!("solver.unchanged_var(VarId({}))", var.0)),
+        HirExpr::StateVar { var, span } => Some(format!(
+            "solver.unchanged_var(VarId({}), {})?",
+            var.0,
+            span_expr(*span)
+        )),
+        HirExpr::OpCall { op, args, span } if args.is_empty() => Some(format!(
+            "self.apply_unchanged_op_dyn(solver, OpId({}), {})?",
+            op.0,
+            span_expr(*span)
+        )),
         HirExpr::LocalVar { local, .. } => Some(format!(
-            "captured.iter().rev().find_map(|(k, v)| if k.0 == {} {{ if let FastVal::Thunk {{ id, captured, in_prime: false, .. }} = v {{ self.fast_thunk_unchanged(solver, *id, captured, depth + 1) }} else {{ None }} }} else {{ None }})?",
+            "match captured.iter().rev().find(|(k, _)| k.0 == {}) {{ Some((_, FastVal::Thunk {{ id, captured, in_prime: false, .. }})) => match self.fast_thunk_unchanged(solver, *id, captured, depth + 1)? {{ Some(b) => b, None => return Ok(None) }}, _ => return Ok(None) }}",
             local.0
         )),
         HirExpr::Tuple(items, _) if !items.is_empty() => {
@@ -248,6 +278,17 @@ fn emit_thunk_unchanged_expr(expr: &HirExpr) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn func_has_dependent_binders(binders: &[Binder]) -> bool {
+    let mut earlier_locals = Vec::new();
+    for (idx, b) in binders.iter().enumerate() {
+        if idx > 0 && earlier_locals.iter().any(|lid| b.set.uses_local(*lid)) {
+            return true;
+        }
+        push_pattern_locals(&b.pattern, &mut earlier_locals);
+    }
+    false
 }
 
 fn spec_has_op_var_alias(spec: &CompiledSpec) -> bool {
@@ -301,7 +342,49 @@ impl<'a> FastEmitter<'a> {
             box_action_targets: Vec::new(),
             box_inv_targets: Vec::new(),
             masked_inv_targets: Vec::new(),
+            assume_targets: Vec::new(),
             in_enabled_act: false,
+            in_action_only: false,
+            uses_reals: spec_uses_reals(spec),
+            set_filter_ids: eistla_ir::collect_spec_set_filters(spec)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (b, p))| {
+                    (
+                        (
+                            std::ptr::from_ref::<Binder>(b) as usize,
+                            std::ptr::from_ref::<HirExpr>(p) as usize,
+                        ),
+                        idx,
+                    )
+                })
+                .collect(),
+            func_ctor_ids: eistla_ir::collect_spec_func_ctors(spec)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (binders, body))| {
+                    (
+                        (
+                            binders.as_ptr() as usize,
+                            std::ptr::from_ref::<HirExpr>(body) as usize,
+                        ),
+                        idx,
+                    )
+                })
+                .collect(),
+            rec_func_ids: eistla_ir::collect_spec_rec_funcs(spec)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (_self_local, binders, body))| {
+                    (
+                        (
+                            binders.as_ptr() as usize,
+                            std::ptr::from_ref::<HirExpr>(body) as usize,
+                        ),
+                        idx,
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -499,6 +582,21 @@ impl<'a> FastEmitter<'a> {
                 self.collect_expr_closures(body);
                 self.collect_scope.truncate(saved);
             }
+            HirExpr::RecFunc {
+                self_local,
+                binders,
+                body,
+                ..
+            } => {
+                let saved = self.collect_scope.len();
+                for b in binders {
+                    self.collect_expr_closures(&b.set);
+                    push_pattern_locals(&b.pattern, &mut self.collect_scope);
+                }
+                self.collect_scope.push(*self_local);
+                self.collect_expr_closures(body);
+                self.collect_scope.truncate(saved);
+            }
             HirExpr::Choose { binder, body, .. }
             | HirExpr::SetFilter {
                 binder, pred: body, ..
@@ -532,6 +630,8 @@ impl<'a> FastEmitter<'a> {
                         a,
                         HirExpr::Bool(_)
                             | HirExpr::Int(_)
+                            | HirExpr::Real(_, _)
+                            | HirExpr::Unbounded(_)
                             | HirExpr::Str(_)
                             | HirExpr::BuiltinSet(_)
                             | HirExpr::OpRef { .. }
@@ -777,6 +877,18 @@ fn fast_unbound_var_err(spec: &CompiledSpec, idx: usize, span: Span) -> EvalErro
 #[cold]
 #[inline(never)]
 #[allow(dead_code)]
+fn fast_unbound_enabled_err(slot: u16, span: Span) -> EvalError {{
+    EvalError::new(
+        EvalErrorKind::UnboundVar {{
+            var: format!("enabled_slot#{{slot}}"),
+        }},
+        span,
+    )
+}}
+
+#[cold]
+#[inline(never)]
+#[allow(dead_code)]
 fn fast_frame_cold(err: EvalError, name: &'static str, span: Span) -> EvalError {{
     err.with_frame(name.to_owned(), span)
 }}
@@ -795,12 +907,14 @@ fn fast_visit_hir_children<'a, F: FnMut(&'a HirExpr)>(expr: &'a HirExpr, f: &mut
     match expr {{
         HirExpr::Bool(_)
         | HirExpr::Int(_)
+        | HirExpr::Real(_, _)
         | HirExpr::Str(_)
         | HirExpr::BuiltinSet(_)
         | HirExpr::StateVar {{ .. }}
         | HirExpr::LocalVar {{ .. }}
         | HirExpr::Const {{ .. }}
-        | HirExpr::OpRef {{ .. }} => {{}}
+        | HirExpr::OpRef {{ .. }}
+        | HirExpr::Unbounded(_) => {{}}
         HirExpr::OpCall {{ args, .. }}
         | HirExpr::LocalCall {{ args, .. }}
         | HirExpr::Builtin {{ args, .. }}
@@ -819,14 +933,21 @@ fn fast_visit_hir_children<'a, F: FnMut(&'a HirExpr)>(expr: &'a HirExpr, f: &mut
         | HirExpr::Prime(body, _)
         | HirExpr::Unchanged(body, _)
         | HirExpr::Enabled(body, _)
+        | HirExpr::EnabledVar {{ unprimed: body, .. }}
+        | HirExpr::EnabledScope {{ body, .. }}
         | HirExpr::Always(body, _)
-        | HirExpr::Eventually(body, _) => f(body),
+        | HirExpr::Eventually(body, _)
+        | HirExpr::TempForall {{ body, .. }}
+        | HirExpr::TempExists {{ body, .. }} => f(body),
         HirExpr::Implies(a, b, _)
         | HirExpr::Iff(a, b, _)
         | HirExpr::BinOp {{ lhs: a, rhs: b, .. }}
         | HirExpr::FuncSet {{ domain: a, codomain: b, .. }}
         | HirExpr::LeadsTo(a, b, _)
+        | HirExpr::ActionCompose(a, b, _)
+        | HirExpr::WhilePlus(a, b, _)
         | HirExpr::BoxAction {{ action: a, vars: b, .. }}
+        | HirExpr::AngleAction {{ action: a, vars: b, .. }}
         | HirExpr::WeakFairness {{ vars: a, action: b, .. }}
         | HirExpr::StrongFairness {{ vars: a, action: b, .. }} => {{
             f(a);
@@ -855,7 +976,8 @@ fn fast_visit_hir_children<'a, F: FnMut(&'a HirExpr)>(expr: &'a HirExpr, f: &mut
         HirExpr::Forall {{ binders, body, .. }}
         | HirExpr::Exists {{ binders, body, .. }}
         | HirExpr::SetMap {{ binders, expr: body, .. }}
-        | HirExpr::FuncCtor {{ binders, body, .. }} => {{
+        | HirExpr::FuncCtor {{ binders, body, .. }}
+        | HirExpr::RecFunc {{ binders, body, .. }} => {{
             for b in binders {{
                 f(&b.set);
             }}
@@ -890,10 +1012,22 @@ fn fast_visit_hir_children<'a, F: FnMut(&'a HirExpr)>(expr: &'a HirExpr, f: &mut
 }}"#
         );
 
+        let _ = writeln!(
+            self.out,
+            r"
+static FAST_EVAL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+#[allow(dead_code)]
+fn bump_fast_epoch() -> u64 {{
+    FAST_EVAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}}"
+        );
+
         if use_stack_partial {
             let _ = writeln!(
                 self.out,
-                r"
+                r#"
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct FastStateView<'s, 'a> {{
@@ -903,11 +1037,15 @@ struct FastStateView<'s, 'a> {{
     next_mask: u128,
     complete_cur: bool,
     complete_next: bool,
+    enabled_next: Option<(u32, &'s [Option<eistla_ir::AVal<'a>>])>,
+    enabled_cur: &'s [(u32, &'s [eistla_ir::AVal<'a>])],
+    cur_epoch: u64,
+    next_epoch: u64,
 }}
 
 impl<'s, 'a> FastStateView<'s, 'a> {{
     #[inline(always)]
-    const fn complete(
+    fn complete(
         cur: &'s [eistla_ir::AVal<'a>],
         next: Option<&'s [eistla_ir::AVal<'a>]>,
     ) -> Self {{
@@ -919,11 +1057,15 @@ impl<'s, 'a> FastStateView<'s, 'a> {{
             next_mask,
             complete_cur: true,
             complete_next: next.is_some(),
+            enabled_next: None,
+            enabled_cur: &[],
+            cur_epoch: bump_fast_epoch(),
+            next_epoch: if next.is_some() {{ bump_fast_epoch() }} else {{ 0 }},
         }}
     }}
 
     #[inline(always)]
-    const fn partial_init(partial: &'s [eistla_ir::AVal<'a>], bound_mask: u128) -> Self {{
+    fn partial_init(partial: &'s [eistla_ir::AVal<'a>], bound_mask: u128) -> Self {{
         Self {{
             cur: partial,
             next: None,
@@ -931,11 +1073,15 @@ impl<'s, 'a> FastStateView<'s, 'a> {{
             next_mask: 0,
             complete_cur: false,
             complete_next: false,
+            enabled_next: None,
+            enabled_cur: &[],
+            cur_epoch: 1,
+            next_epoch: 0,
         }}
     }}
 
     #[inline(always)]
-    const fn partial_next(
+    fn partial_next(
         cur: &'s [eistla_ir::AVal<'a>],
         partial: &'s [eistla_ir::AVal<'a>],
         bound_mask: u128,
@@ -947,6 +1093,165 @@ impl<'s, 'a> FastStateView<'s, 'a> {{
             next_mask: bound_mask,
             complete_cur: true,
             complete_next: false,
+            enabled_next: None,
+            enabled_cur: &[],
+            cur_epoch: bump_fast_epoch(),
+            next_epoch: bump_fast_epoch(),
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn partial_next_masked(
+        cur: &'s [eistla_ir::AVal<'a>],
+        cur_mask: u128,
+        complete_cur: bool,
+        partial: &'s [eistla_ir::AVal<'a>],
+        bound_mask: u128,
+    ) -> Self {{
+        Self {{
+            cur,
+            next: Some(partial),
+            cur_mask,
+            next_mask: bound_mask,
+            complete_cur,
+            complete_next: false,
+            enabled_next: None,
+            enabled_cur: &[],
+            cur_epoch: bump_fast_epoch(),
+            next_epoch: bump_fast_epoch(),
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn complete_masked(
+        cur: &'s [eistla_ir::AVal<'a>],
+        cur_mask: u128,
+        complete_cur: bool,
+    ) -> Self {{
+        Self {{
+            cur,
+            next: None,
+            cur_mask,
+            next_mask: 0,
+            complete_cur,
+            complete_next: false,
+            enabled_next: None,
+            enabled_cur: &[],
+            cur_epoch: bump_fast_epoch(),
+            next_epoch: 0,
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn with_enabled_next(
+        mut self,
+        enabled_next: Option<(u32, &'s [Option<eistla_ir::AVal<'a>>])>,
+    ) -> Self {{
+        self.enabled_next = enabled_next;
+        self
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn with_enabled_cur(
+        mut self,
+        enabled_cur: &'s [(u32, &'s [eistla_ir::AVal<'a>])],
+    ) -> Self {{
+        self.enabled_cur = enabled_cur;
+        if !enabled_cur.is_empty() {{
+            self.cur_epoch = bump_fast_epoch();
+        }}
+        self
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    const fn with_epochs(mut self, cur_epoch: u64, next_epoch: u64) -> Self {{
+        self.cur_epoch = cur_epoch;
+        self.next_epoch = next_epoch;
+        self
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    const fn cur_epoch(&self) -> u64 {{
+        self.cur_epoch
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    const fn next_epoch(&self) -> u64 {{
+        self.next_epoch
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn with_cur_replace(&self, mid: &'s [eistla_ir::AVal<'a>]) -> Option<Self> {{
+        let next = self.next?;
+        Some(Self {{
+            cur: mid,
+            next: Some(next),
+            cur_mask: u128::MAX,
+            next_mask: self.next_mask,
+            complete_cur: true,
+            complete_next: self.complete_next,
+            enabled_next: self.enabled_next,
+            enabled_cur: self.enabled_cur,
+            cur_epoch: bump_fast_epoch(),
+            next_epoch: bump_fast_epoch(),
+        }})
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn has_enabled_scope(&self, scope_id: u32, slot: u16) -> bool {{
+        matches!(
+            self.enabled_next,
+            Some((sid, slots)) if sid == scope_id && matches!(slots.get(usize::from(slot)).copied(), Some(Some(_)))
+        )
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn get_enabled_var(
+        &self,
+        scope_id: u32,
+        slot: u16,
+        span: Span,
+    ) -> EvalResult<eistla_ir::AVal<'a>> {{
+        if let Some((sid, slots)) = self.enabled_next
+            && sid == scope_id
+            && let Some(Some(v)) = slots.get(usize::from(slot)).copied()
+        {{
+            Ok(v)
+        }} else {{
+            Err(fast_unbound_enabled_err(slot, span))
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn has_enabled_cur(&self, scope_id: u32) -> bool {{
+        self.enabled_cur.iter().any(|(sid, _)| *sid == scope_id)
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn get_enabled_cur(
+        &self,
+        scope_id: u32,
+        slot: u16,
+        span: Span,
+    ) -> EvalResult<eistla_ir::AVal<'a>> {{
+        if let Some((_, slots)) = self.enabled_cur.iter().rev().find(|(sid, _)| *sid == scope_id)
+            && let Some(&v) = slots.get(usize::from(slot))
+        {{
+            Ok(v)
+        }} else {{
+            Err(fast_unbound_enabled_err(slot, span))
         }}
     }}
 
@@ -956,7 +1261,13 @@ impl<'s, 'a> FastStateView<'s, 'a> {{
     }}
 
     #[inline(always)]
-    fn eq_vars_direct(&self, shapes: &eistla_ir::ShapeTable, vars: &[usize]) -> Option<bool> {{
+    fn eq_vars_direct(
+        &self,
+        shapes: &eistla_ir::ShapeTable,
+        vars: &[usize],
+        lhs_is_primed: bool,
+        span: Span,
+    ) -> Option<EvalResult<bool>> {{
         if !self.complete_cur || !self.complete_next {{
             return None;
         }}
@@ -964,11 +1275,18 @@ impl<'s, 'a> FastStateView<'s, 'a> {{
         for &vi in vars {{
             let &vc = self.cur.get(vi)?;
             let &vn = next.get(vi)?;
-            if !vc.eq_val(vn, shapes) {{
-                return Some(false);
+            let eq_res = if lhs_is_primed {{
+                vn.tla_expr_eq(vc, shapes, span)
+            }} else {{
+                vc.tla_expr_eq(vn, shapes, span)
+            }};
+            match eq_res {{
+                Ok(true) => {{}}
+                Ok(false) => return Some(Ok(false)),
+                Err(e) => return Some(Err(e)),
             }}
         }}
-        Some(true)
+        Some(Ok(true))
     }}
 
     #[inline(always)]
@@ -1041,15 +1359,76 @@ impl<'s, 'a> FastStateView<'s, 'a> {{
         }}
         Ok(())
     }}
-}}"
+
+    #[inline]
+    #[allow(dead_code)]
+    fn enabled_unprimed_parts(
+        &self,
+        n_vars: usize,
+        in_prime: bool,
+        span: Span,
+    ) -> EvalResult<(Vec<eistla_ir::AVal<'a>>, u128, bool)> {{
+        if in_prime {{
+            let Some(nxt) = self.next else {{
+                let msg = if self.complete_cur {{
+                    "Missing primed state for ENABLED"
+                }} else {{
+                    "Primed variable referenced during Init evaluation"
+                }};
+                return Err(fast_overflow_err(span, msg));
+            }};
+            let mut out = nxt.to_vec();
+            if out.len() < n_vars {{
+                out.resize(n_vars, eistla_ir::AVal::bool_val(false));
+            }}
+            Ok((out, self.next_mask, self.complete_next))
+        }} else {{
+            let mut out = self.cur.to_vec();
+            if out.len() < n_vars {{
+                out.resize(n_vars, eistla_ir::AVal::bool_val(false));
+            }}
+            Ok((out, self.cur_mask, self.complete_cur))
+        }}
+    }}
+
+    #[allow(dead_code)]
+    #[allow(clippy::type_complexity)]
+    fn to_set_pred_parts(
+        &self,
+        n_vars: usize,
+    ) -> (
+        Option<Vec<eistla_ir::AVal<'a>>>,
+        Option<Vec<Option<eistla_ir::AVal<'a>>>>,
+        Option<Vec<Option<eistla_ir::AVal<'a>>>>,
+    ) {{
+        if !self.complete_cur {{
+            let mut slots = Vec::with_capacity(n_vars);
+            for i in 0..n_vars {{
+                let bound = i < 128 && ((self.cur_mask >> i) & 1) != 0;
+                slots.push(if bound {{ Some(self.cur[i]) }} else {{ None }});
+            }}
+            return (None, None, Some(slots));
+        }}
+        let cur = Some(self.cur.to_vec());
+        let next = self.next.map(|ns| {{
+            let mut slots = Vec::with_capacity(n_vars);
+            for i in 0..n_vars {{
+                let bound = self.complete_next || (i < 128 && ((self.next_mask >> i) & 1) != 0);
+                slots.push(if bound {{ Some(ns[i]) }} else {{ None }});
+            }}
+            slots
+        }});
+        (cur, next, None)
+    }}
+}}"#
             );
         } else {
             let _ = writeln!(
                 self.out,
-                r"
+                r#"
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
-enum FastStateView<'s, 'a> {{
+enum FastStateViewKind<'s, 'a> {{
     Complete {{
         cur: &'s [eistla_ir::AVal<'a>],
         next: Option<&'s [eistla_ir::AVal<'a>]>,
@@ -1058,38 +1437,229 @@ enum FastStateView<'s, 'a> {{
         cur: &'s [eistla_ir::AVal<'a>],
         partial: &'s [Option<eistla_ir::AVal<'a>>],
     }},
+    PartialDynNextOpt {{
+        cur_opt: &'s [Option<eistla_ir::AVal<'a>>],
+        partial: &'s [Option<eistla_ir::AVal<'a>>],
+    }},
     PartialDynInit {{
         partial: &'s [Option<eistla_ir::AVal<'a>>],
     }},
 }}
 
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct FastStateView<'s, 'a> {{
+    kind: FastStateViewKind<'s, 'a>,
+    enabled_next: Option<(u32, &'s [Option<eistla_ir::AVal<'a>>])>,
+    enabled_cur: &'s [(u32, &'s [eistla_ir::AVal<'a>])],
+    cur_epoch: u64,
+    next_epoch: u64,
+}}
+
 impl<'s, 'a> FastStateView<'s, 'a> {{
     #[inline]
-    const fn complete(
+    fn complete(
         cur: &'s [eistla_ir::AVal<'a>],
         next: Option<&'s [eistla_ir::AVal<'a>]>,
     ) -> Self {{
-        Self::Complete {{ cur, next }}
+        Self {{
+            kind: FastStateViewKind::Complete {{ cur, next }},
+            enabled_next: None,
+            enabled_cur: &[],
+            cur_epoch: bump_fast_epoch(),
+            next_epoch: if next.is_some() {{ bump_fast_epoch() }} else {{ 0 }},
+        }}
+    }}
+
+    #[inline]
+    fn partial_dyn_next(
+        cur: &'s [eistla_ir::AVal<'a>],
+        partial: &'s [Option<eistla_ir::AVal<'a>>],
+    ) -> Self {{
+        Self {{
+            kind: FastStateViewKind::PartialDynNext {{ cur, partial }},
+            enabled_next: None,
+            enabled_cur: &[],
+            cur_epoch: bump_fast_epoch(),
+            next_epoch: bump_fast_epoch(),
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn partial_dyn_next_opt(
+        cur_opt: &'s [Option<eistla_ir::AVal<'a>>],
+        partial: &'s [Option<eistla_ir::AVal<'a>>],
+    ) -> Self {{
+        Self {{
+            kind: FastStateViewKind::PartialDynNextOpt {{ cur_opt, partial }},
+            enabled_next: None,
+            enabled_cur: &[],
+            cur_epoch: bump_fast_epoch(),
+            next_epoch: bump_fast_epoch(),
+        }}
+    }}
+
+    #[inline]
+    fn partial_dyn_init(partial: &'s [Option<eistla_ir::AVal<'a>>]) -> Self {{
+        Self {{
+            kind: FastStateViewKind::PartialDynInit {{ partial }},
+            enabled_next: None,
+            enabled_cur: &[],
+            cur_epoch: 1,
+            next_epoch: 0,
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn with_enabled_next(
+        mut self,
+        enabled_next: Option<(u32, &'s [Option<eistla_ir::AVal<'a>>])>,
+    ) -> Self {{
+        self.enabled_next = enabled_next;
+        self
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn with_enabled_cur(
+        mut self,
+        enabled_cur: &'s [(u32, &'s [eistla_ir::AVal<'a>])],
+    ) -> Self {{
+        self.enabled_cur = enabled_cur;
+        if !enabled_cur.is_empty() {{
+            self.cur_epoch = bump_fast_epoch();
+        }}
+        self
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    const fn with_epochs(mut self, cur_epoch: u64, next_epoch: u64) -> Self {{
+        self.cur_epoch = cur_epoch;
+        self.next_epoch = next_epoch;
+        self
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    const fn cur_epoch(&self) -> u64 {{
+        self.cur_epoch
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    const fn next_epoch(&self) -> u64 {{
+        self.next_epoch
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn with_cur_replace(&self, mid: &'s [eistla_ir::AVal<'a>]) -> Option<Self> {{
+        match self.kind {{
+            FastStateViewKind::Complete {{ next: Some(next), .. }} => Some(Self {{
+                kind: FastStateViewKind::Complete {{ cur: mid, next: Some(next) }},
+                enabled_next: self.enabled_next,
+                enabled_cur: self.enabled_cur,
+                cur_epoch: bump_fast_epoch(),
+                next_epoch: bump_fast_epoch(),
+            }}),
+            FastStateViewKind::PartialDynNext {{ partial, .. }} => Some(Self {{
+                kind: FastStateViewKind::PartialDynNext {{ cur: mid, partial }},
+                enabled_next: self.enabled_next,
+                enabled_cur: self.enabled_cur,
+                cur_epoch: bump_fast_epoch(),
+                next_epoch: bump_fast_epoch(),
+            }}),
+            _ => None,
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn has_enabled_scope(&self, scope_id: u32, slot: u16) -> bool {{
+        matches!(
+            self.enabled_next,
+            Some((sid, slots)) if sid == scope_id && matches!(slots.get(usize::from(slot)).copied(), Some(Some(_)))
+        )
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn get_enabled_var(
+        &self,
+        scope_id: u32,
+        slot: u16,
+        span: Span,
+    ) -> EvalResult<eistla_ir::AVal<'a>> {{
+        if let Some((sid, slots)) = self.enabled_next
+            && sid == scope_id
+            && let Some(Some(v)) = slots.get(usize::from(slot)).copied()
+        {{
+            Ok(v)
+        }} else {{
+            Err(fast_unbound_enabled_err(slot, span))
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn has_enabled_cur(&self, scope_id: u32) -> bool {{
+        self.enabled_cur.iter().any(|(sid, _)| *sid == scope_id)
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn get_enabled_cur(
+        &self,
+        scope_id: u32,
+        slot: u16,
+        span: Span,
+    ) -> EvalResult<eistla_ir::AVal<'a>> {{
+        if let Some((_, slots)) = self.enabled_cur.iter().rev().find(|(sid, _)| *sid == scope_id)
+            && let Some(&v) = slots.get(usize::from(slot))
+        {{
+            Ok(v)
+        }} else {{
+            Err(fast_unbound_enabled_err(slot, span))
+        }}
     }}
 
     #[inline]
     const fn has_complete_cur(&self) -> bool {{
-        matches!(self, Self::Complete {{ .. }} | Self::PartialDynNext {{ .. }})
+        matches!(
+            self.kind,
+            FastStateViewKind::Complete {{ .. }} | FastStateViewKind::PartialDynNext {{ .. }}
+        )
     }}
 
     #[inline]
-    fn eq_vars_direct(&self, shapes: &eistla_ir::ShapeTable, vars: &[usize]) -> Option<bool> {{
-        let Self::Complete {{ cur, next: Some(next) }} = *self else {{
+    fn eq_vars_direct(
+        &self,
+        shapes: &eistla_ir::ShapeTable,
+        vars: &[usize],
+        lhs_is_primed: bool,
+        span: Span,
+    ) -> Option<EvalResult<bool>> {{
+        let FastStateViewKind::Complete {{ cur, next: Some(next) }} = self.kind else {{
             return None;
         }};
         for &vi in vars {{
             let &vc = cur.get(vi)?;
             let &vn = next.get(vi)?;
-            if !vc.eq_val(vn, shapes) {{
-                return Some(false);
+            let eq_res = if lhs_is_primed {{
+                vn.tla_expr_eq(vc, shapes, span)
+            }} else {{
+                vc.tla_expr_eq(vn, shapes, span)
+            }};
+            match eq_res {{
+                Ok(true) => {{}}
+                Ok(false) => return Some(Ok(false)),
+                Err(e) => return Some(Err(e)),
             }}
         }}
-        Some(true)
+        Some(Ok(true))
     }}
 
     #[inline]
@@ -1121,22 +1691,29 @@ impl<'s, 'a> FastStateView<'s, 'a> {{
         span: Span,
     ) -> EvalResult<eistla_ir::AVal<'a>> {{
         let idx = usize::from(var.0);
-        match *self {{
-            Self::Complete {{ cur, next }} => {{
+        match self.kind {{
+            FastStateViewKind::Complete {{ cur, next }} => {{
                 if in_prime {{
                     next.and_then(|n| n.get(idx)).copied()
                 }} else {{
                     cur.get(idx).copied()
                 }}
             }}
-            Self::PartialDynNext {{ cur, partial }} => {{
+            FastStateViewKind::PartialDynNext {{ cur, partial }} => {{
                 if in_prime {{
                     partial.get(idx).copied().flatten()
                 }} else {{
                     cur.get(idx).copied()
                 }}
             }}
-            Self::PartialDynInit {{ partial }} => {{
+            FastStateViewKind::PartialDynNextOpt {{ cur_opt, partial }} => {{
+                if in_prime {{
+                    partial.get(idx).copied().flatten()
+                }} else {{
+                    cur_opt.get(idx).copied().flatten()
+                }}
+            }}
+            FastStateViewKind::PartialDynInit {{ partial }} => {{
                 if in_prime {{
                     None
                 }} else {{
@@ -1166,7 +1743,98 @@ impl<'s, 'a> FastStateView<'s, 'a> {{
         }}
         Ok(())
     }}
-}}"
+
+    #[inline]
+    #[allow(dead_code)]
+    fn enabled_unprimed_parts(
+        &self,
+        n_vars: usize,
+        in_prime: bool,
+        span: Span,
+        out_buf: &mut Vec<eistla_ir::AVal<'a>>,
+        out_opt: &mut Vec<Option<eistla_ir::AVal<'a>>>,
+    ) -> EvalResult<bool> {{
+        out_buf.clear();
+        out_opt.clear();
+        match self.kind {{
+            FastStateViewKind::Complete {{ cur, next }} => {{
+                if in_prime {{
+                    let Some(nxt) = next else {{
+                        return Err(fast_overflow_err(span, "Missing primed state for ENABLED"));
+                    }};
+                    out_buf.extend_from_slice(nxt);
+                }} else {{
+                    out_buf.extend_from_slice(cur);
+                }}
+                Ok(false)
+            }}
+            FastStateViewKind::PartialDynNext {{ cur, partial }} => {{
+                if in_prime {{
+                    out_opt.extend_from_slice(partial);
+                    if out_opt.len() < n_vars {{
+                        out_opt.resize(n_vars, None);
+                    }}
+                    out_buf.resize(n_vars, eistla_ir::AVal::bool_val(false));
+                    Ok(true)
+                }} else {{
+                    out_buf.extend_from_slice(cur);
+                    Ok(false)
+                }}
+            }}
+            FastStateViewKind::PartialDynNextOpt {{ cur_opt, partial }} => {{
+                let src = if in_prime {{ partial }} else {{ cur_opt }};
+                out_opt.extend_from_slice(src);
+                if out_opt.len() < n_vars {{
+                    out_opt.resize(n_vars, None);
+                }}
+                out_buf.resize(n_vars, eistla_ir::AVal::bool_val(false));
+                Ok(true)
+            }}
+            FastStateViewKind::PartialDynInit {{ partial }} => {{
+                if in_prime {{
+                    return Err(fast_overflow_err(
+                        span,
+                        "Primed variable referenced during Init evaluation",
+                    ));
+                }}
+                out_opt.extend_from_slice(partial);
+                if out_opt.len() < n_vars {{
+                    out_opt.resize(n_vars, None);
+                }}
+                out_buf.resize(n_vars, eistla_ir::AVal::bool_val(false));
+                Ok(true)
+            }}
+        }}
+    }}
+
+    #[allow(dead_code)]
+    #[allow(clippy::type_complexity)]
+    fn to_set_pred_parts(
+        &self,
+        _n_vars: usize,
+    ) -> (
+        Option<Vec<eistla_ir::AVal<'a>>>,
+        Option<Vec<Option<eistla_ir::AVal<'a>>>>,
+        Option<Vec<Option<eistla_ir::AVal<'a>>>>,
+    ) {{
+        match self.kind {{
+            FastStateViewKind::Complete {{ cur, next }} => (
+                Some(cur.to_vec()),
+                next.map(|ns| ns.iter().copied().map(Some).collect()),
+                None,
+            ),
+            FastStateViewKind::PartialDynNext {{ cur, partial }} => {{
+                (Some(cur.to_vec()), Some(partial.to_vec()), None)
+            }}
+            FastStateViewKind::PartialDynNextOpt {{ cur_opt, partial }} => {{
+                (None, Some(partial.to_vec()), Some(cur_opt.to_vec()))
+            }}
+            FastStateViewKind::PartialDynInit {{ partial }} => {{
+                (None, None, Some(partial.to_vec()))
+            }}
+        }}
+    }}
+}}"#
             );
         }
 
@@ -1191,8 +1859,10 @@ enum FastVal<'a> {{
     Thunk {{
         id: usize,
         captured: &'a [(LocalId, FastVal<'a>)],
-        memo: Option<&'a std::cell::Cell<Option<eistla_ir::AVal<'a>>>>,
+        memo: Option<&'a std::cell::Cell<Option<(u64, eistla_ir::AVal<'a>)>>>,
+        primed_memo: Option<&'a std::cell::Cell<Option<(u64, u64, Option<u32>, eistla_ir::AVal<'a>)>>>,
         in_prime: bool,
+        enabled_scope_id: Option<u32>,
     }},
     Callable(FastCallable<'a>),
 }}
@@ -1216,11 +1886,20 @@ fn isolate_enabled_fast_caps<'a>(
 fn isolate_enabled_fast_val<'a>(bump: &'a eistla_ir::Bump, val: FastVal<'a>) -> FastVal<'a> {{
     match val {{
         FastVal::Val(v) => FastVal::Val(v),
-        FastVal::Thunk {{ id, captured, .. }} => FastVal::Thunk {{
+        FastVal::Thunk {{
+            id,
+            captured,
+            memo,
+            primed_memo,
+            enabled_scope_id,
+            ..
+        }} => FastVal::Thunk {{
             id,
             captured: isolate_enabled_fast_caps(bump, captured),
-            memo: None,
+            memo: memo.map(|_| bump.alloc_cell(None)),
+            primed_memo: primed_memo.map(|_| bump.alloc_cell(None)),
             in_prime: false,
+            enabled_scope_id,
         }},
         FastVal::Callable(FastCallable::Op(op)) => FastVal::Callable(FastCallable::Op(op)),
         FastVal::Callable(FastCallable::Closure {{ id, captured }}) => {{
@@ -1268,6 +1947,9 @@ fn fast_type_err(span: Span, msg: &str) -> EvalError {{
 #[allow(dead_code)]
 #[inline]
 fn fast_pow(a: i64, b: i64, span: Span) -> EvalResult<i64> {{
+    if a == 0 && b == 0 {{
+        return Err(fast_overflow_err(span, "0^0 is undefined."));
+    }}
     if b < 0 {{
         return Err(fast_type_err(
             span,
@@ -1294,12 +1976,40 @@ fn fast_bind_pattern<'a>(
             Ok(())
         }}
         BinderPattern::Tuple(ids) => {{
-            let seq = elem.as_seq(span)?;
+            if ids.is_empty() {{
+                return Err(fast_type_err(span, "Argument mismatch in operator application (empty tuple binder <<>>)"));
+            }}
+            let owned_chars: Vec<eistla_ir::AVal<'a>>;
+            let seq: &[eistla_ir::AVal<'a>] = if let Some(chars) = elem.try_str_utf16_chars() {{
+                owned_chars = chars;
+                &owned_chars
+            }} else {{
+                elem.as_seq(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+            }};
             if seq.len() != ids.len() {{
                 return Err(fast_type_err(span, "Tuple pattern length mismatch"));
             }}
             for (&id, &v) in ids.iter().zip(seq.iter()) {{
                 out.push((id, FastVal::Val(v)));
+            }}
+            Ok(())
+        }}
+        BinderPattern::NestedTuple(pats) => {{
+            if pats.is_empty() {{
+                return Err(fast_type_err(span, "Argument mismatch in operator application (empty tuple binder <<>>)"));
+            }}
+            let owned_chars: Vec<eistla_ir::AVal<'a>>;
+            let seq: &[eistla_ir::AVal<'a>] = if let Some(chars) = elem.try_str_utf16_chars() {{
+                owned_chars = chars;
+                &owned_chars
+            }} else {{
+                elem.as_seq(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+            }};
+            if seq.len() != pats.len() {{
+                return Err(fast_type_err(span, "Tuple pattern length mismatch"));
+            }}
+            for (sub, &v) in pats.iter().zip(seq.iter()) {{
+                fast_bind_pattern(sub, v, span, out)?;
             }}
             Ok(())
         }}
@@ -1312,6 +2022,25 @@ fn fast_bind_pattern<'a>(
             let _ = write!(
                 self.out,
                 r#"
+#[allow(dead_code)]
+struct FastInitStateView<'r, 'a> {{
+    partial: &'r [eistla_ir::AVal<'a>],
+    bound_mask: u128,
+    shapes: &'r eistla_ir::ShapeTable,
+}}
+
+impl eistla_ir::TlcInitStateProvider for FastInitStateView<'_, '_> {{
+    fn partial_init_state(&self) -> Vec<(usize, eistla_ir::Value)> {{
+        let mut out = Vec::new();
+        for idx in 0..self.partial.len() {{
+            if idx < 128 && ((self.bound_mask >> idx) & 1) != 0 {{
+                out.push((idx, self.partial[idx].to_value(self.shapes)));
+            }}
+        }}
+        out
+    }}
+}}
+
 struct FastActSolver<'r, 'c, 's, 'a> {{
     eval: &'r {sname},
     ctx: &'a eistla_runtime::FastEvalCtx<'c>,
@@ -1319,11 +2048,31 @@ struct FastActSolver<'r, 'c, 's, 'a> {{
     cache: Option<&'r mut eistla_runtime::StateCache<'s, 'a>>,
     is_init: bool,
     unprimed: &'r [eistla_ir::AVal<'a>],
+    #[allow(dead_code)]
+    unprimed_mask: u128,
+    #[allow(dead_code)]
+    unprimed_complete: bool,
     partial: [eistla_ir::AVal<'a>; {n_vars}],
     bound_mask: u128,
     assigned_mask: u128,
+    #[allow(dead_code)]
+    enabled_scope_id: Option<u32>,
+    #[allow(dead_code)]
+    enabled_partial: Vec<Option<eistla_ir::AVal<'a>>>,
+    #[allow(dead_code)]
+    enabled_trail: Vec<usize>,
+    #[allow(dead_code)]
+    enabled_cur: Vec<(u32, &'r [eistla_ir::AVal<'a>])>,
     cur_action: Option<(&'static str, Span)>,
+    #[allow(dead_code)]
+    action_frozen: bool,
     depth: usize,
+    #[allow(dead_code)]
+    emit_epoch: std::cell::Cell<u64>,
+    #[allow(dead_code)]
+    cur_epoch: u64,
+    #[allow(dead_code)]
+    next_epoch: u64,
 }}
 
 impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
@@ -1342,21 +2091,58 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
             cache,
             is_init,
             unprimed,
+            unprimed_mask: u128::MAX,
+            unprimed_complete: true,
             partial: [eistla_ir::AVal::bool_val(false); {n_vars}],
             bound_mask: 0,
             assigned_mask: 0,
+            enabled_scope_id: None,
+            enabled_partial: Vec::new(),
+            enabled_trail: Vec::new(),
+            enabled_cur: Vec::new(),
             cur_action: None,
+            action_frozen: false,
             depth: 0,
+            emit_epoch: std::cell::Cell::new(0),
+            cur_epoch: if is_init {{ 1 }} else {{ bump_fast_epoch() }},
+            next_epoch: if is_init {{ 0 }} else {{ bump_fast_epoch() }},
         }}
     }}
 
     #[inline]
     fn sv(&self) -> FastStateView<'_, 'a> {{
-        if self.is_init {{
+        let base = if self.is_init {{
             FastStateView::partial_init(&self.partial, self.bound_mask)
         }} else {{
-            FastStateView::partial_next(self.unprimed, &self.partial, self.bound_mask)
-        }}
+            FastStateView::partial_next_masked(
+                self.unprimed,
+                self.unprimed_mask,
+                self.unprimed_complete,
+                &self.partial,
+                self.bound_mask,
+            )
+        }};
+        let base = if self.enabled_cur.is_empty() {{
+            base
+        }} else {{
+            base.with_enabled_cur(&self.enabled_cur)
+        }};
+        let sv = if let Some(sid) = self.enabled_scope_id {{
+            base.with_enabled_next(Some((sid, &self.enabled_partial)))
+        }} else {{
+            base
+        }};
+        sv.with_epochs(self.cur_epoch, self.next_epoch)
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn init_state_view(&self) -> Option<FastInitStateView<'_, 'a>> {{
+        self.is_init.then(|| FastInitStateView {{
+            partial: &self.partial,
+            bound_mask: self.bound_mask,
+            shapes: self.ctx.shapes(),
+        }})
     }}
 
     #[inline]
@@ -1367,28 +2153,120 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
         FastStateView<'_, 'a>,
         Option<&mut eistla_runtime::StateCache<'s, 'a>>,
     ) {{
-        let sv = if self.is_init {{
+        let base = if self.is_init {{
             FastStateView::partial_init(&self.partial, self.bound_mask)
         }} else {{
-            FastStateView::partial_next(self.unprimed, &self.partial, self.bound_mask)
+            FastStateView::partial_next_masked(
+                self.unprimed,
+                self.unprimed_mask,
+                self.unprimed_complete,
+                &self.partial,
+                self.bound_mask,
+            )
         }};
-        (sv, self.cache.as_deref_mut())
+        let base = if self.enabled_cur.is_empty() {{
+            base
+        }} else {{
+            base.with_enabled_cur(&self.enabled_cur)
+        }};
+        let sv = if let Some(sid) = self.enabled_scope_id {{
+            base.with_enabled_next(Some((sid, &self.enabled_partial)))
+        }} else {{
+            base
+        }};
+        (sv.with_epochs(self.cur_epoch, self.next_epoch), self.cache.as_deref_mut())
     }}
 
     #[inline]
-    const fn mark(&self) -> (u128, u128) {{
-        (self.bound_mask, self.assigned_mask)
+    #[allow(dead_code)]
+    fn split_sv_cache_and_init(
+        &mut self,
+    ) -> (
+        FastStateView<'_, 'a>,
+        Option<&mut eistla_runtime::StateCache<'s, 'a>>,
+        Option<FastInitStateView<'_, 'a>>,
+    ) {{
+        let init_v = self.is_init.then(|| FastInitStateView {{
+            partial: &self.partial,
+            bound_mask: self.bound_mask,
+            shapes: self.ctx.shapes(),
+        }});
+        let base = if self.is_init {{
+            FastStateView::partial_init(&self.partial, self.bound_mask)
+        }} else {{
+            FastStateView::partial_next_masked(
+                self.unprimed,
+                self.unprimed_mask,
+                self.unprimed_complete,
+                &self.partial,
+                self.bound_mask,
+            )
+        }};
+        let base = if self.enabled_cur.is_empty() {{
+            base
+        }} else {{
+            base.with_enabled_cur(&self.enabled_cur)
+        }};
+        let sv = if let Some(sid) = self.enabled_scope_id {{
+            base.with_enabled_next(Some((sid, &self.enabled_partial)))
+        }} else {{
+            base
+        }};
+        (sv.with_epochs(self.cur_epoch, self.next_epoch), self.cache.as_deref_mut(), init_v)
+    }}
+
+    #[inline]
+    fn mark(&self) -> (u128, u128, usize) {{
+        (self.bound_mask, self.assigned_mask, self.enabled_trail.len())
     }}
 
     #[inline(always)]
-    const fn rollback(&mut self, mark: (u128, u128)) {{
+    fn rollback(&mut self, mark: (u128, u128, usize)) {{
+        let changed = self.bound_mask != mark.0 || self.assigned_mask != mark.1 || self.enabled_trail.len() > mark.2;
         self.bound_mask = mark.0;
         self.assigned_mask = mark.1;
+        while self.enabled_trail.len() > mark.2 {{
+            if let Some(idx) = self.enabled_trail.pop() {{
+                self.enabled_partial[idx] = None;
+            }}
+        }}
+        if changed && !self.is_init {{
+            self.next_epoch = bump_fast_epoch();
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn cache_write_epoch(&self) -> u64 {{
+        self.cache.as_ref().map_or(0, |c| c.write_epoch())
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn emit_epoch(&self) -> u64 {{
+        self.emit_epoch.get()
     }}
 
     #[inline(always)]
     fn is_bound(&self, idx: usize) -> bool {{
         idx < 128 && ((self.bound_mask >> idx) & 1) != 0
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn all_targets_bound(&self) -> bool {{
+        if self.enabled_scope_id.is_some() {{
+            self.enabled_partial.iter().all(Option::is_some)
+        }} else {{
+            let full_mask: u128 = if {n_vars} == 0 {{
+                0
+            }} else if {n_vars} == 128 {{
+                u128::MAX
+            }} else {{
+                (1u128 << {n_vars}) - 1
+            }};
+            (self.bound_mask & full_mask) == full_mask
+        }}
     }}
 
     #[inline(always)]
@@ -1398,31 +2276,186 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
         self.partial[idx] = val;
         self.bound_mask |= bit;
         self.assigned_mask |= bit;
-    }}
-
-    #[inline(always)]
-    fn unchanged_var(&mut self, var: VarId) -> bool {{
-        let idx = usize::from(var.0);
-        let bit = 1u128 << idx;
-        let cur_val = self.unprimed[idx];
-        if (self.bound_mask & bit) == 0 {{
-            self.partial[idx] = cur_val;
-            self.bound_mask |= bit;
-            true
-        }} else {{
-            self.partial[idx].eq_val(cur_val, self.ctx.shapes())
+        if !self.is_init {{
+            self.next_epoch = bump_fast_epoch();
         }}
     }}
 
     #[inline(always)]
     #[allow(dead_code)]
-    fn unchanged_vars(&mut self, vars: &[VarId]) -> bool {{
-        for &var in vars {{
-            if !self.unchanged_var(var) {{
-                return false;
+    fn bind_slot(&mut self, idx: usize, val: eistla_ir::AVal<'a>) {{
+        let bit = 1u128 << idx;
+        self.partial[idx] = val;
+        self.bound_mask |= bit;
+        self.assigned_mask |= bit;
+        if !self.is_init {{
+            self.next_epoch = bump_fast_epoch();
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn get_bound(&self, idx: usize) -> Option<eistla_ir::AVal<'a>> {{
+        if self.is_bound(idx) {{
+            Some(self.partial[idx])
+        }} else {{
+            None
+        }}
+    }}
+
+    #[allow(dead_code)]
+    fn copy_bound_to_vec(&self, out: &mut Vec<eistla_ir::AVal<'a>>, span: Span) -> EvalResult<()> {{
+        out.clear();
+        if self.enabled_scope_id.is_some() {{
+            for (idx, opt) in self.enabled_partial.iter().enumerate() {{
+                let val = (*opt).ok_or_else(|| fast_unbound_enabled_err(u16::try_from(idx).unwrap_or(0), span))?;
+                out.push(val);
+            }}
+        }} else {{
+            for idx in 0..self.eval.spec.vars.len() {{
+                let val = self.get_bound(idx).ok_or_else(|| fast_unbound_var_err(&self.eval.spec, idx, span))?;
+                out.push(val);
             }}
         }}
-        true
+        Ok(())
+    }}
+
+    #[allow(dead_code)]
+    fn copy_partial_from<'r2, 'c2, 's2>(&mut self, other: &FastActSolver<'r2, 'c2, 's2, 'a>)
+    where
+        'r2: 'r,
+    {{
+        self.partial = other.partial;
+        self.bound_mask = other.bound_mask;
+        self.assigned_mask = other.assigned_mask;
+        self.enabled_scope_id = other.enabled_scope_id;
+        self.enabled_partial.clone_from(&other.enabled_partial);
+        self.enabled_cur.clear();
+        self.enabled_cur.extend(other.enabled_cur.iter().map(|&(sid, s)| (sid, s)));
+        self.cur_epoch = bump_fast_epoch();
+        self.next_epoch = if self.is_init {{ 0 }} else {{ bump_fast_epoch() }};
+    }}
+
+    #[allow(dead_code)]
+    fn copy_bound_from<'r2, 'c2, 's2>(&mut self, other: &FastActSolver<'r2, 'c2, 's2, 'a>) {{
+        if self.enabled_scope_id.is_some() {{
+            for (idx, opt) in other.enabled_partial.iter().enumerate() {{
+                let slot = u16::try_from(idx).unwrap_or(0);
+                if !self.is_enabled_bound(slot)
+                    && let Some(val) = *opt
+                {{
+                    self.bind_enabled_slot(slot, val);
+                }}
+            }}
+        }} else {{
+            for idx in 0..self.eval.spec.vars.len() {{
+                if !self.is_bound(idx)
+                    && let Some(val) = other.get_bound(idx)
+                {{
+                    self.bind_slot(idx, val);
+                }}
+            }}
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn is_enabled_bound(&self, slot: u16) -> bool {{
+        let idx = usize::from(slot);
+        self.enabled_partial.get(idx).is_some_and(Option::is_some)
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn bind_enabled_slot(&mut self, slot: u16, val: eistla_ir::AVal<'a>) {{
+        let idx = usize::from(slot);
+        if idx < self.enabled_partial.len() {{
+            self.enabled_partial[idx] = Some(val);
+            self.enabled_trail.push(idx);
+            if !self.is_init {{
+                self.next_epoch = bump_fast_epoch();
+            }}
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn unchanged_enabled_slot(
+        &mut self,
+        slot: u16,
+        cur_val: eistla_ir::AVal<'a>,
+        span: Span,
+    ) -> EvalResult<bool> {{
+        let idx = usize::from(slot);
+        let Some(entry) = self.enabled_partial.get_mut(idx) else {{
+            return Ok(false);
+        }};
+        match *entry {{
+            None => {{
+                *entry = Some(cur_val);
+                self.enabled_trail.push(idx);
+                if !self.is_init {{
+                    self.next_epoch = bump_fast_epoch();
+                }}
+                Ok(true)
+            }}
+            Some(existing) => cur_val.tla_expr_eq(existing, self.ctx.shapes(), span),
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn is_dyn_target_unbound(&self, target: FastDynAssignTarget) -> bool {{
+        match target {{
+            FastDynAssignTarget::SpecVar(v) => !self.is_bound(usize::from(v.0)),
+            FastDynAssignTarget::EnabledSlot(scope_id, slot) => {{
+                self.enabled_scope_id == Some(scope_id) && !self.is_enabled_bound(slot)
+            }}
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn bind_dyn_target(&mut self, target: FastDynAssignTarget, val: eistla_ir::AVal<'a>) {{
+        match target {{
+            FastDynAssignTarget::SpecVar(v) => self.bind_var(v, val),
+            FastDynAssignTarget::EnabledSlot(scope_id, slot) => {{
+                if self.enabled_scope_id == Some(scope_id) {{
+                    self.bind_enabled_slot(slot, val);
+                }}
+            }}
+        }}
+    }}
+
+    #[inline(always)]
+    fn unchanged_var(&mut self, var: VarId, span: Span) -> EvalResult<bool> {{
+        let idx = usize::from(var.0);
+        let bit = 1u128 << idx;
+        if !self.unprimed_complete && (self.unprimed_mask & bit) == 0 {{
+            return Err(fast_unbound_var_err(&self.eval.spec, idx, span));
+        }}
+        let cur_val = self.unprimed[idx];
+        if (self.bound_mask & bit) == 0 {{
+            self.partial[idx] = cur_val;
+            self.bound_mask |= bit;
+            if !self.is_init {{
+                self.next_epoch = bump_fast_epoch();
+            }}
+            Ok(true)
+        }} else {{
+            cur_val.tla_expr_eq(self.partial[idx], self.ctx.shapes(), span)
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn unchanged_vars(&mut self, vars: &[VarId], span: Span) -> EvalResult<bool> {{
+        for &var in vars {{
+            if !self.unchanged_var(var, span)? {{
+                return Ok(false);
+            }}
+        }}
+        Ok(true)
     }}
 
     #[inline]
@@ -1456,6 +2489,81 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
         }}
         "<unknown>"
     }}
+
+    #[allow(dead_code)]
+    #[allow(clippy::type_complexity)]
+    fn to_set_pred_parts(
+        &self,
+        n_vars: usize,
+    ) -> (
+        Option<Vec<eistla_ir::AVal<'a>>>,
+        Option<Vec<Option<eistla_ir::AVal<'a>>>>,
+        Option<Vec<Option<eistla_ir::AVal<'a>>>>,
+    ) {{
+        let mut slots = Vec::with_capacity(n_vars);
+        for i in 0..n_vars {{
+            slots.push(if self.is_bound(i) {{ Some(self.partial[i]) }} else {{ None }});
+        }}
+        if self.is_init {{
+            (None, None, Some(slots))
+        }} else {{
+            (Some(self.unprimed.to_vec()), Some(slots), None)
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn frontier_progress_token(&self) -> (u128, usize) {{
+        (self.bound_mask, self.enabled_trail.len())
+    }}
+
+    #[allow(dead_code)]
+    fn snapshot_frontier(&self) -> FastFrontierEntry<'a> {{
+        FastFrontierEntry {{
+            partial: self.partial,
+            bound_mask: self.bound_mask,
+            assigned_mask: self.assigned_mask,
+            enabled_partial: self.enabled_partial.clone(),
+            cur_action: self.cur_action,
+        }}
+    }}
+
+    #[allow(dead_code)]
+    fn apply_frontier_entry(&mut self, entry: &FastFrontierEntry<'a>) {{
+        let new_mask = entry.bound_mask & !self.bound_mask;
+        for idx in 0..{n_vars} {{
+            if idx < 128 && ((new_mask >> idx) & 1) != 0 {{
+                self.partial[idx] = entry.partial[idx];
+            }}
+        }}
+        self.bound_mask |= entry.bound_mask;
+        self.assigned_mask = (self.assigned_mask & !new_mask) | (entry.assigned_mask & new_mask);
+        if self.enabled_scope_id.is_some() {{
+            for (idx, opt) in entry.enabled_partial.iter().enumerate() {{
+                if idx < self.enabled_partial.len()
+                    && self.enabled_partial[idx].is_none()
+                    && let Some(val) = *opt
+                {{
+                    self.enabled_partial[idx] = Some(val);
+                    self.enabled_trail.push(idx);
+                }}
+            }}
+        }}
+        self.cur_action = entry.cur_action;
+        if !self.is_init {{
+            self.next_epoch = bump_fast_epoch();
+        }}
+    }}
+}}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+struct FastFrontierEntry<'a> {{
+    partial: [eistla_ir::AVal<'a>; {n_vars}],
+    bound_mask: u128,
+    assigned_mask: u128,
+    enabled_partial: Vec<Option<eistla_ir::AVal<'a>>>,
+    cur_action: Option<(&'static str, Span)>,
 }}
 "#
             );
@@ -1463,6 +2571,24 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
             let _ = write!(
                 self.out,
                 r#"
+#[allow(dead_code)]
+struct FastInitStateView<'r, 'a> {{
+    partial: &'r [Option<eistla_ir::AVal<'a>>],
+    shapes: &'r eistla_ir::ShapeTable,
+}}
+
+impl eistla_ir::TlcInitStateProvider for FastInitStateView<'_, '_> {{
+    fn partial_init_state(&self) -> Vec<(usize, eistla_ir::Value)> {{
+        let mut out = Vec::new();
+        for (idx, opt) in self.partial.iter().enumerate() {{
+            if let Some(av) = opt {{
+                out.push((idx, av.to_value(self.shapes)));
+            }}
+        }}
+        out
+    }}
+}}
+
 struct FastActSolver<'r, 'c, 's, 'a> {{
     eval: &'r {sname},
     ctx: &'a eistla_runtime::FastEvalCtx<'c>,
@@ -1470,11 +2596,29 @@ struct FastActSolver<'r, 'c, 's, 'a> {{
     cache: Option<&'r mut eistla_runtime::StateCache<'s, 'a>>,
     is_init: bool,
     unprimed: &'r [eistla_ir::AVal<'a>],
+    #[allow(dead_code)]
+    unprimed_opt: Option<&'r [Option<eistla_ir::AVal<'a>>]>,
     partial: Vec<Option<eistla_ir::AVal<'a>>>,
     trail: Vec<usize>,
     assigned: Vec<bool>,
+    #[allow(dead_code)]
+    enabled_scope_id: Option<u32>,
+    #[allow(dead_code)]
+    enabled_partial: Vec<Option<eistla_ir::AVal<'a>>>,
+    #[allow(dead_code)]
+    enabled_trail: Vec<usize>,
+    #[allow(dead_code)]
+    enabled_cur: Vec<(u32, &'r [eistla_ir::AVal<'a>])>,
     cur_action: Option<(&'static str, Span)>,
+    #[allow(dead_code)]
+    action_frozen: bool,
     depth: usize,
+    #[allow(dead_code)]
+    emit_epoch: std::cell::Cell<u64>,
+    #[allow(dead_code)]
+    cur_epoch: u64,
+    #[allow(dead_code)]
+    next_epoch: u64,
 }}
 
 impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
@@ -1493,26 +2637,52 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
             cache,
             is_init,
             unprimed,
+            unprimed_opt: None,
             partial: vec![None; {n_vars}],
             trail: Vec::new(),
             assigned: vec![false; {n_vars}],
+            enabled_scope_id: None,
+            enabled_partial: Vec::new(),
+            enabled_trail: Vec::new(),
+            enabled_cur: Vec::new(),
             cur_action: None,
+            action_frozen: false,
             depth: 0,
+            emit_epoch: std::cell::Cell::new(0),
+            cur_epoch: if is_init {{ 1 }} else {{ bump_fast_epoch() }},
+            next_epoch: if is_init {{ 0 }} else {{ bump_fast_epoch() }},
         }}
     }}
 
     #[inline]
     fn sv(&self) -> FastStateView<'_, 'a> {{
-        if self.is_init {{
-            FastStateView::PartialDynInit {{
-                partial: &self.partial,
-            }}
+        let base = if self.is_init {{
+            FastStateView::partial_dyn_init(&self.partial)
+        }} else if let Some(cur_opt) = self.unprimed_opt {{
+            FastStateView::partial_dyn_next_opt(cur_opt, &self.partial)
         }} else {{
-            FastStateView::PartialDynNext {{
-                cur: self.unprimed,
-                partial: &self.partial,
-            }}
-        }}
+            FastStateView::partial_dyn_next(self.unprimed, &self.partial)
+        }};
+        let base = if self.enabled_cur.is_empty() {{
+            base
+        }} else {{
+            base.with_enabled_cur(&self.enabled_cur)
+        }};
+        let sv = if let Some(sid) = self.enabled_scope_id {{
+            base.with_enabled_next(Some((sid, &self.enabled_partial)))
+        }} else {{
+            base
+        }};
+        sv.with_epochs(self.cur_epoch, self.next_epoch)
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn init_state_view(&self) -> Option<FastInitStateView<'_, 'a>> {{
+        self.is_init.then(|| FastInitStateView {{
+            partial: &self.partial,
+            shapes: self.ctx.shapes(),
+        }})
     }}
 
     #[inline]
@@ -1523,32 +2693,93 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
         FastStateView<'_, 'a>,
         Option<&mut eistla_runtime::StateCache<'s, 'a>>,
     ) {{
-        let sv = if self.is_init {{
-            FastStateView::PartialDynInit {{
-                partial: &self.partial,
-            }}
+        let base = if self.is_init {{
+            FastStateView::partial_dyn_init(&self.partial)
+        }} else if let Some(cur_opt) = self.unprimed_opt {{
+            FastStateView::partial_dyn_next_opt(cur_opt, &self.partial)
         }} else {{
-            FastStateView::PartialDynNext {{
-                cur: self.unprimed,
-                partial: &self.partial,
-            }}
+            FastStateView::partial_dyn_next(self.unprimed, &self.partial)
         }};
-        (sv, self.cache.as_deref_mut())
+        let base = if self.enabled_cur.is_empty() {{
+            base
+        }} else {{
+            base.with_enabled_cur(&self.enabled_cur)
+        }};
+        let sv = if let Some(sid) = self.enabled_scope_id {{
+            base.with_enabled_next(Some((sid, &self.enabled_partial)))
+        }} else {{
+            base
+        }};
+        (sv.with_epochs(self.cur_epoch, self.next_epoch), self.cache.as_deref_mut())
     }}
 
     #[inline]
-    fn mark(&self) -> usize {{
-        self.trail.len()
+    #[allow(dead_code)]
+    fn split_sv_cache_and_init(
+        &mut self,
+    ) -> (
+        FastStateView<'_, 'a>,
+        Option<&mut eistla_runtime::StateCache<'s, 'a>>,
+        Option<FastInitStateView<'_, 'a>>,
+    ) {{
+        let init_v = self.is_init.then(|| FastInitStateView {{
+            partial: &self.partial,
+            shapes: self.ctx.shapes(),
+        }});
+        let base = if self.is_init {{
+            FastStateView::partial_dyn_init(&self.partial)
+        }} else if let Some(cur_opt) = self.unprimed_opt {{
+            FastStateView::partial_dyn_next_opt(cur_opt, &self.partial)
+        }} else {{
+            FastStateView::partial_dyn_next(self.unprimed, &self.partial)
+        }};
+        let base = if self.enabled_cur.is_empty() {{
+            base
+        }} else {{
+            base.with_enabled_cur(&self.enabled_cur)
+        }};
+        let sv = if let Some(sid) = self.enabled_scope_id {{
+            base.with_enabled_next(Some((sid, &self.enabled_partial)))
+        }} else {{
+            base
+        }};
+        (sv.with_epochs(self.cur_epoch, self.next_epoch), self.cache.as_deref_mut(), init_v)
+    }}
+
+    #[inline]
+    fn mark(&self) -> (usize, usize) {{
+        (self.trail.len(), self.enabled_trail.len())
     }}
 
     #[inline(always)]
-    fn rollback(&mut self, mark: usize) {{
-        while self.trail.len() > mark {{
+    fn rollback(&mut self, mark: (usize, usize)) {{
+        let changed = self.trail.len() > mark.0 || self.enabled_trail.len() > mark.1;
+        while self.trail.len() > mark.0 {{
             if let Some(idx) = self.trail.pop() {{
                 self.partial[idx] = None;
                 self.assigned[idx] = false;
             }}
         }}
+        while self.enabled_trail.len() > mark.1 {{
+            if let Some(idx) = self.enabled_trail.pop() {{
+                self.enabled_partial[idx] = None;
+            }}
+        }}
+        if changed && !self.is_init {{
+            self.next_epoch = bump_fast_epoch();
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn cache_write_epoch(&self) -> u64 {{
+        self.cache.as_ref().map_or(0, |c| c.write_epoch())
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn emit_epoch(&self) -> u64 {{
+        self.emit_epoch.get()
     }}
 
     #[inline(always)]
@@ -1557,38 +2788,202 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
     }}
 
     #[inline(always)]
+    #[allow(dead_code)]
+    fn all_targets_bound(&self) -> bool {{
+        if self.enabled_scope_id.is_some() {{
+            self.enabled_partial.iter().all(Option::is_some)
+        }} else {{
+            self.partial.iter().all(Option::is_some)
+        }}
+    }}
+
+    #[inline(always)]
     fn bind_var(&mut self, var: VarId, val: eistla_ir::AVal<'a>) {{
         let idx = usize::from(var.0);
         self.partial[idx] = Some(val);
         self.assigned[idx] = true;
         self.trail.push(idx);
-    }}
-
-    #[inline(always)]
-    fn unchanged_var(&mut self, var: VarId) -> bool {{
-        let idx = usize::from(var.0);
-        let cur_val = self.unprimed[idx];
-        match self.partial[idx] {{
-            None => {{
-                self.partial[idx] = Some(cur_val);
-                self.assigned[idx] = false;
-                self.trail.push(idx);
-                true
-            }}
-            Some(existing) => existing.eq_val(cur_val, self.ctx.shapes()),
+        if !self.is_init {{
+            self.next_epoch = bump_fast_epoch();
         }}
     }}
 
     #[inline(always)]
     #[allow(dead_code)]
-    fn unchanged_vars(&mut self, vars: &[VarId]) -> bool {{
-        self.trail.reserve(vars.len());
-        for &var in vars {{
-            if !self.unchanged_var(var) {{
-                return false;
+    fn bind_slot(&mut self, idx: usize, val: eistla_ir::AVal<'a>) {{
+        self.partial[idx] = Some(val);
+        self.assigned[idx] = true;
+        self.trail.push(idx);
+        if !self.is_init {{
+            self.next_epoch = bump_fast_epoch();
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn get_bound(&self, idx: usize) -> Option<eistla_ir::AVal<'a>> {{
+        self.partial[idx]
+    }}
+
+    #[allow(dead_code)]
+    fn copy_bound_to_vec(&self, out: &mut Vec<eistla_ir::AVal<'a>>, span: Span) -> EvalResult<()> {{
+        out.clear();
+        if self.enabled_scope_id.is_some() {{
+            for (idx, opt) in self.enabled_partial.iter().enumerate() {{
+                let val = (*opt).ok_or_else(|| fast_unbound_enabled_err(u16::try_from(idx).unwrap_or(0), span))?;
+                out.push(val);
+            }}
+        }} else {{
+            for idx in 0..self.eval.spec.vars.len() {{
+                let val = self.get_bound(idx).ok_or_else(|| fast_unbound_var_err(&self.eval.spec, idx, span))?;
+                out.push(val);
             }}
         }}
-        true
+        Ok(())
+    }}
+
+    #[allow(dead_code)]
+    fn copy_partial_from<'r2, 'c2, 's2>(&mut self, other: &FastActSolver<'r2, 'c2, 's2, 'a>)
+    where
+        'r2: 'r,
+    {{
+        self.partial.clone_from(&other.partial);
+        self.assigned.clone_from(&other.assigned);
+        self.enabled_scope_id = other.enabled_scope_id;
+        self.enabled_partial.clone_from(&other.enabled_partial);
+        self.enabled_cur.clear();
+        self.enabled_cur.extend(other.enabled_cur.iter().map(|&(sid, s)| (sid, s)));
+        self.cur_epoch = bump_fast_epoch();
+        self.next_epoch = if self.is_init {{ 0 }} else {{ bump_fast_epoch() }};
+    }}
+
+    #[allow(dead_code)]
+    fn copy_bound_from<'r2, 'c2, 's2>(&mut self, other: &FastActSolver<'r2, 'c2, 's2, 'a>) {{
+        if self.enabled_scope_id.is_some() {{
+            for (idx, opt) in other.enabled_partial.iter().enumerate() {{
+                let slot = u16::try_from(idx).unwrap_or(0);
+                if !self.is_enabled_bound(slot)
+                    && let Some(val) = *opt
+                {{
+                    self.bind_enabled_slot(slot, val);
+                }}
+            }}
+        }} else {{
+            for idx in 0..self.eval.spec.vars.len() {{
+                if !self.is_bound(idx)
+                    && let Some(val) = other.get_bound(idx)
+                {{
+                    self.bind_slot(idx, val);
+                }}
+            }}
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn is_enabled_bound(&self, slot: u16) -> bool {{
+        let idx = usize::from(slot);
+        self.enabled_partial.get(idx).is_some_and(Option::is_some)
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn bind_enabled_slot(&mut self, slot: u16, val: eistla_ir::AVal<'a>) {{
+        let idx = usize::from(slot);
+        if idx < self.enabled_partial.len() {{
+            self.enabled_partial[idx] = Some(val);
+            self.enabled_trail.push(idx);
+            if !self.is_init {{
+                self.next_epoch = bump_fast_epoch();
+            }}
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn unchanged_enabled_slot(
+        &mut self,
+        slot: u16,
+        cur_val: eistla_ir::AVal<'a>,
+        span: Span,
+    ) -> EvalResult<bool> {{
+        let idx = usize::from(slot);
+        let Some(entry) = self.enabled_partial.get_mut(idx) else {{
+            return Ok(false);
+        }};
+        match *entry {{
+            None => {{
+                *entry = Some(cur_val);
+                self.enabled_trail.push(idx);
+                if !self.is_init {{
+                    self.next_epoch = bump_fast_epoch();
+                }}
+                Ok(true)
+            }}
+            Some(existing) => cur_val.tla_expr_eq(existing, self.ctx.shapes(), span),
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn is_dyn_target_unbound(&self, target: FastDynAssignTarget) -> bool {{
+        match target {{
+            FastDynAssignTarget::SpecVar(v) => !self.is_bound(usize::from(v.0)),
+            FastDynAssignTarget::EnabledSlot(scope_id, slot) => {{
+                self.enabled_scope_id == Some(scope_id) && !self.is_enabled_bound(slot)
+            }}
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn bind_dyn_target(&mut self, target: FastDynAssignTarget, val: eistla_ir::AVal<'a>) {{
+        match target {{
+            FastDynAssignTarget::SpecVar(v) => self.bind_var(v, val),
+            FastDynAssignTarget::EnabledSlot(scope_id, slot) => {{
+                if self.enabled_scope_id == Some(scope_id) {{
+                    self.bind_enabled_slot(slot, val);
+                }}
+            }}
+        }}
+    }}
+
+    #[inline(always)]
+    fn unchanged_var(&mut self, var: VarId, span: Span) -> EvalResult<bool> {{
+        let idx = usize::from(var.0);
+        let cur_val = if let Some(cur_opt) = self.unprimed_opt {{
+            cur_opt
+                .get(idx)
+                .copied()
+                .flatten()
+                .ok_or_else(|| fast_unbound_var_err(&self.eval.spec, idx, span))?
+        }} else {{
+            self.unprimed[idx]
+        }};
+        match self.partial[idx] {{
+            None => {{
+                self.partial[idx] = Some(cur_val);
+                self.assigned[idx] = false;
+                self.trail.push(idx);
+                if !self.is_init {{
+                    self.next_epoch = bump_fast_epoch();
+                }}
+                Ok(true)
+            }}
+            Some(existing) => cur_val.tla_expr_eq(existing, self.ctx.shapes(), span),
+        }}
+    }}
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn unchanged_vars(&mut self, vars: &[VarId], span: Span) -> EvalResult<bool> {{
+        self.trail.reserve(vars.len());
+        for &var in vars {{
+            if !self.unchanged_var(var, span)? {{
+                return Ok(false);
+            }}
+        }}
+        Ok(true)
     }}
 
     fn compute_changed_vars(&self) -> u128 {{
@@ -1617,6 +3012,76 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
         }}
         "<unknown>"
     }}
+
+    #[allow(dead_code)]
+    #[allow(clippy::type_complexity)]
+    fn to_set_pred_parts(
+        &self,
+        _n_vars: usize,
+    ) -> (
+        Option<Vec<eistla_ir::AVal<'a>>>,
+        Option<Vec<Option<eistla_ir::AVal<'a>>>>,
+        Option<Vec<Option<eistla_ir::AVal<'a>>>>,
+    ) {{
+        if self.is_init {{
+            (None, None, Some(self.partial.clone()))
+        }} else {{
+            (Some(self.unprimed.to_vec()), Some(self.partial.clone()), None)
+        }}
+    }}
+
+    #[inline]
+    #[allow(dead_code)]
+    fn frontier_progress_token(&self) -> (usize, usize) {{
+        (self.trail.len(), self.enabled_trail.len())
+    }}
+
+    #[allow(dead_code)]
+    fn snapshot_frontier(&self) -> FastFrontierEntry<'a> {{
+        FastFrontierEntry {{
+            partial: self.partial.clone(),
+            assigned: self.assigned.clone(),
+            enabled_partial: self.enabled_partial.clone(),
+            cur_action: self.cur_action,
+        }}
+    }}
+
+    #[allow(dead_code)]
+    fn apply_frontier_entry(&mut self, entry: &FastFrontierEntry<'a>) {{
+        for (idx, opt) in entry.partial.iter().enumerate() {{
+            if self.partial[idx].is_none()
+                && let Some(val) = *opt
+            {{
+                self.partial[idx] = Some(val);
+                self.assigned[idx] = entry.assigned[idx];
+                self.trail.push(idx);
+            }}
+        }}
+        if self.enabled_scope_id.is_some() {{
+            for (idx, opt) in entry.enabled_partial.iter().enumerate() {{
+                if idx < self.enabled_partial.len()
+                    && self.enabled_partial[idx].is_none()
+                    && let Some(val) = *opt
+                {{
+                    self.enabled_partial[idx] = Some(val);
+                    self.enabled_trail.push(idx);
+                }}
+            }}
+        }}
+        self.cur_action = entry.cur_action;
+        if !self.is_init {{
+            self.next_epoch = bump_fast_epoch();
+        }}
+    }}
+}}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+struct FastFrontierEntry<'a> {{
+    partial: Vec<Option<eistla_ir::AVal<'a>>>,
+    assigned: Vec<bool>,
+    enabled_partial: Vec<Option<eistla_ir::AVal<'a>>>,
+    cur_action: Option<(&'static str, Span)>,
 }}
 "#
             );
@@ -1628,12 +3093,262 @@ impl<'r, 'c, 's, 'a> FastActSolver<'r, 'c, 's, 'a> {{
     #[allow(clippy::too_many_lines)]
     fn emit_generic_hir_evaluators(&mut self) {
         let sname = self.struct_name;
+        let use_mask = self.spec.vars.len() <= 128;
+        let dyn_enabled_sub = if use_mask {
+            "let (cur_buf_store, mask, complete) = sv.enabled_unprimed_parts(self.spec.vars.len(), in_prime, *span)?;
+                let mut sub = FastActSolver::new(self, ctx, bump, sub_cache, false, &cur_buf_store);
+                sub.unprimed_mask = mask;
+                sub.unprimed_complete = complete;"
+        } else {
+            "let mut cur_buf_store = Vec::with_capacity(self.spec.vars.len());
+                let mut sub_opt_store: Vec<Option<eistla_ir::AVal<'a>>> = Vec::new();
+                let use_opt = sv.enabled_unprimed_parts(self.spec.vars.len(), in_prime, *span, &mut cur_buf_store, &mut sub_opt_store)?;
+                let mut sub = FastActSolver::new(self, ctx, bump, sub_cache, false, &cur_buf_store);
+                if use_opt {
+                    sub.unprimed_opt = Some(&sub_opt_store);
+                }"
+        };
+        let dyn_ac_copy_a = if use_mask {
+            "solver_a.unprimed_mask = st.solver.unprimed_mask;
+                solver_a.unprimed_complete = st.solver.unprimed_complete;"
+        } else {
+            "solver_a.unprimed_opt = st.solver.unprimed_opt;"
+        };
+        let dyn_ac_copy_b = if use_mask {
+            "sb.unprimed_mask = st.solver.unprimed_mask;
+                            sb.unprimed_complete = st.solver.unprimed_complete;"
+        } else {
+            "sb.unprimed_opt = st.solver.unprimed_opt;"
+        };
         let _ = writeln!(
             self.out,
             r#"
 #[allow(dead_code)]
-type FastDynSharedMemos<'a> =
-    std::rc::Rc<[std::rc::Rc<std::cell::Cell<Option<eistla_ir::AVal<'a>>>>]>;
+fn solve_conj_compiled<'r, 'c, 's, 'a>(
+    solver: &mut FastActSolver<'r, 'c, 's, 'a>,
+    num_items: usize,
+    step: &dyn Fn(
+        usize,
+        &mut FastActSolver<'r, 'c, 's, 'a>,
+        &mut dyn FnMut(&mut FastActSolver<'r, 'c, 's, 'a>) -> EvalResult<bool>,
+    ) -> EvalResult<bool>,
+    cont: &mut dyn FnMut(&mut FastActSolver<'r, 'c, 's, 'a>) -> EvalResult<bool>,
+) -> EvalResult<bool> {{
+    let indices: Vec<usize> = (0..num_items).collect();
+    solve_conj_compiled_rec(solver, &indices, 0, &[], None, step, cont)
+}}
+
+#[allow(dead_code)]
+fn solve_conj_compiled_rec<'r, 'c, 's, 'a>(
+    solver: &mut FastActSolver<'r, 'c, 's, 'a>,
+    items: &[usize],
+    idx: usize,
+    deferred: &[usize],
+    last_err: Option<EvalError>,
+    step: &dyn Fn(
+        usize,
+        &mut FastActSolver<'r, 'c, 's, 'a>,
+        &mut dyn FnMut(&mut FastActSolver<'r, 'c, 's, 'a>) -> EvalResult<bool>,
+    ) -> EvalResult<bool>,
+    cont: &mut dyn FnMut(&mut FastActSolver<'r, 'c, 's, 'a>) -> EvalResult<bool>,
+) -> EvalResult<bool> {{
+    if idx == items.len() {{
+        if deferred.is_empty() {{
+            return cont(solver);
+        }}
+        if deferred.len() >= items.len() {{
+            return Err(last_err.expect("deferred non-empty implies error"));
+        }}
+        return solve_conj_compiled_rec(solver, deferred, 0, &[], None, step, cont);
+    }}
+    let mark = solver.mark();
+    let saved_action = solver.cur_action;
+    let mut progressed = false;
+    let res = step(items[idx], solver, &mut |s| {{
+        progressed = true;
+        solve_conj_compiled_rec(s, items, idx + 1, deferred, last_err.clone(), step, cont)
+    }});
+    match res {{
+        Ok(keep) => Ok(keep),
+        Err(err)
+            if !progressed
+                && matches!(err.kind, EvalErrorKind::UnboundVar {{ .. }})
+                && (idx + 1 < items.len() || !deferred.is_empty() || items.len() > 1) =>
+        {{
+            solver.cur_action = saved_action;
+            solver.rollback(mark);
+            let mut next_deferred = deferred.to_vec();
+            next_deferred.push(items[idx]);
+            solve_conj_compiled_rec(solver, items, idx + 1, &next_deferred, Some(err), step, cont)
+        }}
+        Err(err) => Err(err),
+    }}
+}}
+
+#[allow(dead_code)]
+fn solve_forall_compiled<'r, 'c, 's, 'a>(
+    solver: &mut FastActSolver<'r, 'c, 's, 'a>,
+    run_binders: &mut dyn FnMut(
+        &mut FastActSolver<'r, 'c, 's, 'a>,
+        &mut Vec<FastFrontierEntry<'a>>,
+        &mut Vec<FastFrontierEntry<'a>>,
+        &mut usize,
+    ) -> EvalResult<bool>,
+    cont: &mut dyn FnMut(&mut FastActSolver<'r, 'c, 's, 'a>) -> EvalResult<bool>,
+) -> EvalResult<bool> {{
+    let mut frontier = vec![solver.snapshot_frontier()];
+    let mut scratch = Vec::new();
+    let mut bound_epoch = 0usize;
+    run_binders(solver, &mut frontier, &mut scratch, &mut bound_epoch)?;
+    for entry in &frontier {{
+        let mark = solver.mark();
+        let saved_action = solver.cur_action;
+        solver.apply_frontier_entry(entry);
+        let res = cont(solver);
+        solver.cur_action = saved_action;
+        solver.rollback(mark);
+        if !res? {{
+            return Ok(false);
+        }}
+    }}
+    Ok(true)
+}}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+fn solve_forall_frontier_step<'r, 'c, 's, 'a>(
+    solver: &mut FastActSolver<'r, 'c, 's, 'a>,
+    idx: usize,
+    can_restore_bump: bool,
+    span: Span,
+    frontier: &mut Vec<FastFrontierEntry<'a>>,
+    scratch: &mut Vec<FastFrontierEntry<'a>>,
+    bound_epoch: &mut usize,
+    eval_set: &mut dyn FnMut(&mut FastActSolver<'r, 'c, 's, 'a>) -> EvalResult<eistla_ir::AVal<'a>>,
+    on_elem: &mut dyn FnMut(
+        &mut FastActSolver<'r, 'c, 's, 'a>,
+        eistla_ir::AVal<'_>,
+        &mut Vec<FastFrontierEntry<'a>>,
+        &mut Vec<FastFrontierEntry<'a>>,
+        &mut usize,
+    ) -> EvalResult<bool>,
+) -> EvalResult<bool> {{
+    if idx > 0 && frontier.len() > 1 {{
+        let old_frontier = std::mem::take(frontier);
+        let mut merged = Vec::with_capacity(old_frontier.len());
+        for entry in old_frontier {{
+            let mut sub = vec![entry];
+            let mut sub_scratch = Vec::new();
+            if solve_forall_frontier_step(
+                solver,
+                idx,
+                can_restore_bump,
+                span,
+                &mut sub,
+                &mut sub_scratch,
+                bound_epoch,
+                eval_set,
+                on_elem,
+            )? {{
+                merged.extend(sub);
+            }}
+        }}
+        *frontier = merged;
+        return Ok(!frontier.is_empty());
+    }}
+    let set_val = {{
+        let mark = solver.mark();
+        let saved_action = solver.cur_action;
+        if let Some(entry) = frontier.first() {{
+            solver.apply_frontier_entry(entry);
+        }}
+        let sv = eval_set(solver);
+        solver.cur_action = saved_action;
+        solver.rollback(mark);
+        sv?
+    }};
+    if !set_val.allows_empty_cross_enum(solver.ctx.shapes(), span) {{
+        return Err(EvalError::new(
+            EvalErrorKind::InfiniteSet {{
+                message: "Attempted to enumerate an infinite set".to_owned(),
+            }},
+            span,
+        ));
+    }}
+    let mut keep_going = true;
+    set_val.for_each_elem_scoped(solver.ctx.shapes(), solver.bump, span, |_, elem| {{
+        let bcp = can_restore_bump.then(|| solver.bump.checkpoint());
+        let ce = solver.cache_write_epoch();
+        let ee = solver.emit_epoch();
+        let pre_epoch = *bound_epoch;
+        let ok = on_elem(solver, elem, frontier, scratch, bound_epoch)?;
+        if let Some(bcp) = bcp
+            && *bound_epoch == pre_epoch
+            && !solver.bump.is_immortal()
+            && solver.cache_write_epoch() == ce
+            && solver.emit_epoch() == ee
+        {{
+            // SAFETY: No frontier binding, cache write, or emitted state outlives `bcp`.
+            unsafe {{ solver.bump.restore(bcp); }}
+        }}
+        if !ok {{
+            keep_going = false;
+        }}
+        Ok(ok)
+    }})?;
+    Ok(keep_going && !frontier.is_empty())
+}}
+
+#[allow(dead_code)]
+fn solve_forall_frontier_leaf<'r, 'c, 's, 'a>(
+    solver: &mut FastActSolver<'r, 'c, 's, 'a>,
+    frontier: &mut Vec<FastFrontierEntry<'a>>,
+    scratch: &mut Vec<FastFrontierEntry<'a>>,
+    bound_epoch: &mut usize,
+    solve_body: &mut dyn FnMut(
+        &mut FastActSolver<'r, 'c, 's, 'a>,
+        &mut dyn FnMut(&mut FastActSolver<'r, 'c, 's, 'a>) -> EvalResult<bool>,
+    ) -> EvalResult<bool>,
+) -> EvalResult<bool> {{
+    scratch.clear();
+    for entry in frontier.iter() {{
+        let mark = solver.mark();
+        let saved_action = solver.cur_action;
+        solver.apply_frontier_entry(entry);
+        let base_tok = solver.frontier_progress_token();
+        let res = solve_body(solver, &mut |s| {{
+            if s.frontier_progress_token() != base_tok {{
+                *bound_epoch = bound_epoch.wrapping_add(1);
+            }}
+            scratch.push(s.snapshot_frontier());
+            Ok(true)
+        }});
+        solver.cur_action = saved_action;
+        solver.rollback(mark);
+        res?;
+    }}
+    std::mem::swap(frontier, scratch);
+    Ok(!frontier.is_empty())
+}}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum FastDynAssignTarget {{
+    SpecVar(VarId),
+    EnabledSlot(u32, u16),
+}}
+
+#[allow(dead_code)]
+type FastDynUnprimedSlot<'a> = std::rc::Rc<std::cell::Cell<Option<(u64, eistla_ir::AVal<'a>)>>>;
+
+#[allow(dead_code)]
+type FastDynPrimedSlot<'a> = std::rc::Rc<std::cell::Cell<Option<(u64, u64, Option<u32>, eistla_ir::AVal<'a>)>>>;
+
+#[allow(dead_code)]
+type FastDynSharedMemos<'a> = std::rc::Rc<[(
+    FastDynUnprimedSlot<'a>,
+    FastDynPrimedSlot<'a>,
+)]>;
 
 #[allow(dead_code)]
 type FastDynSharedActive = std::rc::Rc<[std::cell::Cell<bool>]>;
@@ -1667,16 +3382,42 @@ enum FastDynLocal<'e, 'a> {{
         shared_memos: Option<FastDynSharedMemos<'a>>,
         active_slot: Option<(FastDynSharedActive, usize)>,
         in_prime: bool,
-        memoize: bool,
-        memo: std::rc::Rc<std::cell::Cell<Option<eistla_ir::AVal<'a>>>>,
+        can_unfold: bool,
+        memoize_unprimed: bool,
+        memoize_primed: bool,
+        enabled_scope_id: Option<u32>,
+        memo: FastDynUnprimedSlot<'a>,
+        primed_memo: FastDynPrimedSlot<'a>,
     }},
     FastThunk {{
         id: usize,
         captured: &'a [(LocalId, FastVal<'a>)],
-        memo: Option<&'a std::cell::Cell<Option<eistla_ir::AVal<'a>>>>,
+        memo: Option<&'a std::cell::Cell<Option<(u64, eistla_ir::AVal<'a>)>>>,
+        primed_memo: Option<&'a std::cell::Cell<Option<(u64, u64, Option<u32>, eistla_ir::AVal<'a>)>>>,
         in_prime: bool,
+        enabled_scope_id: Option<u32>,
     }},
     Call(FastDynCall<'e, 'a>),
+}}
+
+#[allow(dead_code)]
+fn filter_dyn_locals_for_expr<'e, 'a>(
+    expr: &HirExpr,
+    locals: &[(LocalId, FastDynLocal<'e, 'a>)],
+) -> std::rc::Rc<[(LocalId, FastDynLocal<'e, 'a>)]> {{
+    let mut seen = Vec::new();
+    let mut kept_rev = Vec::new();
+    for (id, val) in locals.iter().rev() {{
+        if seen.contains(id) {{
+            continue;
+        }}
+        seen.push(*id);
+        if expr.uses_local(*id) {{
+            kept_rev.push((*id, val.clone()));
+        }}
+    }}
+    kept_rev.reverse();
+    std::rc::Rc::from(kept_rev)
 }}
 
 #[allow(dead_code)]
@@ -1708,11 +3449,15 @@ enum FastDynCall<'e, 'a> {{
 }}
 
 #[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 fn push_dyn_recursive_siblings<'e, 'a>(
     siblings: &'e [LocalOpDef],
     base_captured: &[(LocalId, FastDynLocal<'e, 'a>)],
     in_prime: bool,
-    memoize: bool,
+    can_unfold: bool,
+    memoize_unprimed: bool,
+    memoize_primed: bool,
+    enabled_scope_id: Option<u32>,
     existing_memos: Option<&FastDynSharedMemos<'a>>,
     existing_active: Option<&FastDynSharedActive>,
     out: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
@@ -1721,7 +3466,10 @@ fn push_dyn_recursive_siblings<'e, 'a>(
         std::rc::Rc::clone(m)
     }} else {{
         (0..siblings.len())
-            .map(|_| std::rc::Rc::new(std::cell::Cell::new(None)))
+            .map(|_| (
+                std::rc::Rc::new(std::cell::Cell::new(None)),
+                std::rc::Rc::new(std::cell::Cell::new(None)),
+            ))
             .collect::<Vec<_>>()
             .into()
     }};
@@ -1760,8 +3508,12 @@ fn push_dyn_recursive_siblings<'e, 'a>(
                     shared_memos: Some(std::rc::Rc::clone(&memos)),
                     active_slot: Some((std::rc::Rc::clone(&active), idx)),
                     in_prime,
-                    memoize,
-                    memo: std::rc::Rc::clone(&memos[idx]),
+                    can_unfold,
+                    memoize_unprimed,
+                    memoize_primed,
+                    enabled_scope_id,
+                    memo: std::rc::Rc::clone(&memos[idx].0),
+                    primed_memo: std::rc::Rc::clone(&memos[idx].1),
                 }},
             ));
         }}
@@ -1775,13 +3527,89 @@ fn dyn_bind_pattern<'e, 'a>(
     span: Span,
     out: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
 ) -> EvalResult<()> {{
+    dyn_bind_pattern_mode(pat, elem, span, out, true)
+}}
+
+#[allow(dead_code)]
+fn dyn_bind_pattern_strict<'e, 'a>(
+    pat: &BinderPattern,
+    elem: eistla_ir::AVal<'a>,
+    span: Span,
+    out: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
+) -> EvalResult<()> {{
+    dyn_bind_pattern_mode(pat, elem, span, out, false)
+}}
+
+#[allow(dead_code)]
+fn dyn_bind_pattern_strict_scoped<'e, 'a, 'tmp>(
+    pat: &BinderPattern,
+    elem: eistla_ir::AVal<'tmp>,
+    dst_bump: &'a eistla_ir::Bump,
+    span: Span,
+    out: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
+) -> EvalResult<()> {{
+    match pat {{
+        BinderPattern::Single(id) => {{
+            out.push((*id, FastDynLocal::Val(elem.clone_in(dst_bump))));
+            Ok(())
+        }}
+        BinderPattern::Tuple(ids) => {{
+            if ids.is_empty() {{
+                return Err(fast_type_err(span, "Argument mismatch in operator application (empty tuple binder <<>>)"));
+            }}
+            let seq = elem.as_seq(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
+            if seq.len() != ids.len() {{
+                return Err(fast_type_err(span, "Tuple pattern length mismatch"));
+            }}
+            for (&id, &v) in ids.iter().zip(seq.iter()) {{
+                out.push((id, FastDynLocal::Val(v.clone_in(dst_bump))));
+            }}
+            Ok(())
+        }}
+        BinderPattern::NestedTuple(pats) => {{
+            if pats.is_empty() {{
+                return Err(fast_type_err(span, "Argument mismatch in operator application (empty tuple binder <<>>)"));
+            }}
+            let seq = elem.as_seq(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
+            if seq.len() != pats.len() {{
+                return Err(fast_type_err(span, "Tuple pattern length mismatch"));
+            }}
+            for (sub, &v) in pats.iter().zip(seq.iter()) {{
+                dyn_bind_pattern_strict_scoped(sub, v, dst_bump, span, out)?;
+            }}
+            Ok(())
+        }}
+    }}
+}}
+
+#[allow(dead_code)]
+fn dyn_bind_pattern_mode<'e, 'a>(
+    pat: &BinderPattern,
+    elem: eistla_ir::AVal<'a>,
+    span: Span,
+    out: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
+    allow_str: bool,
+) -> EvalResult<()> {{
     match pat {{
         BinderPattern::Single(id) => {{
             out.push((*id, FastDynLocal::Val(elem)));
             Ok(())
         }}
         BinderPattern::Tuple(ids) => {{
-            let seq = elem.as_seq(span)?;
+            if ids.is_empty() {{
+                return Err(fast_type_err(span, "Argument mismatch in operator application (empty tuple binder <<>>)"));
+            }}
+            let owned_chars: Vec<eistla_ir::AVal<'a>>;
+            let seq: &[eistla_ir::AVal<'a>] = if allow_str {{
+                if let Some(chars) = elem.try_str_utf16_chars() {{
+                    owned_chars = chars;
+                    &owned_chars
+                }} else {{
+                    elem.as_seq(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                }}
+            }} else {{
+                elem.as_seq(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+            }};
             if seq.len() != ids.len() {{
                 return Err(fast_type_err(span, "Tuple pattern length mismatch"));
             }}
@@ -1790,7 +3618,55 @@ fn dyn_bind_pattern<'e, 'a>(
             }}
             Ok(())
         }}
+        BinderPattern::NestedTuple(pats) => {{
+            if pats.is_empty() {{
+                return Err(fast_type_err(span, "Argument mismatch in operator application (empty tuple binder <<>>)"));
+            }}
+            let owned_chars: Vec<eistla_ir::AVal<'a>>;
+            let seq: &[eistla_ir::AVal<'a>] = if allow_str {{
+                if let Some(chars) = elem.try_str_utf16_chars() {{
+                    owned_chars = chars;
+                    &owned_chars
+                }} else {{
+                    elem.as_seq(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                }}
+            }} else {{
+                elem.as_seq(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+            }};
+            if seq.len() != pats.len() {{
+                return Err(fast_type_err(span, "Tuple pattern length mismatch"));
+            }}
+            for (sub, &v) in pats.iter().zip(seq.iter()) {{
+                dyn_bind_pattern_mode(sub, v, span, out, allow_str)?;
+            }}
+            Ok(())
+        }}
     }}
+}}
+
+#[allow(dead_code)]
+fn push_dyn_pattern_locals(pat: &BinderPattern, out: &mut Vec<LocalId>) {{
+    match pat {{
+        BinderPattern::Single(lid) => out.push(*lid),
+        BinderPattern::Tuple(ids) => out.extend_from_slice(ids),
+        BinderPattern::NestedTuple(pats) => {{
+            for sub in pats {{
+                push_dyn_pattern_locals(sub, out);
+            }}
+        }}
+    }}
+}}
+
+#[allow(dead_code)]
+fn func_binders_are_dependent(binders: &[Binder]) -> bool {{
+    let mut earlier_locals = Vec::new();
+    for (idx, b) in binders.iter().enumerate() {{
+        if idx > 0 && earlier_locals.iter().any(|lid| b.set.uses_local(*lid)) {{
+            return true;
+        }}
+        push_dyn_pattern_locals(&b.pattern, &mut earlier_locals);
+    }}
+    false
 }}
 
 impl {sname} {{
@@ -1817,13 +3693,36 @@ impl {sname} {{
                 shared_memos,
                 active_slot,
                 in_prime,
-                memoize,
+                can_unfold,
+                memoize_unprimed,
+                memoize_primed,
+                enabled_scope_id,
                 memo,
+                primed_memo,
             }} => {{
                 let eff_in_prime = call_in_prime || *in_prime;
-                let can_memo = *memoize && !eff_in_prime;
-                if can_memo
-                    && let Some(cached) = memo.get()
+                let eff_sv = if sv.enabled_next.is_some_and(|(sid, _)| *enabled_scope_id != Some(sid)) {{
+                    sv.with_enabled_next(None)
+                }} else {{
+                    *sv
+                }};
+                let sv_scope = eff_sv.enabled_next.map(|(sid, _)| sid);
+                let use_unprimed = *memoize_unprimed && !eff_in_prime && eff_sv.cur_epoch() != 0;
+                let use_primed = *memoize_primed
+                    && (eff_in_prime || !*memoize_unprimed)
+                    && eff_sv.cur_epoch() != 0
+                    && eff_sv.next_epoch() != 0;
+                if use_unprimed
+                    && let Some((ce, cached)) = memo.get()
+                    && ce == eff_sv.cur_epoch()
+                {{
+                    return Ok(FastVal::Val(cached));
+                }}
+                if use_primed
+                    && let Some((ce, ne, es, cached)) = primed_memo.get()
+                    && ce == eff_sv.cur_epoch()
+                    && ne == eff_sv.next_epoch()
+                    && es == sv_scope
                 {{
                     return Ok(FastVal::Val(cached));
                 }}
@@ -1836,6 +3735,7 @@ impl {sname} {{
                 }} else {{
                     None
                 }};
+                let can_memo = use_unprimed || use_primed;
                 let mut sub = captured.to_vec();
                 if !siblings.is_empty() {{
                     let memo_arg = if can_memo {{
@@ -1847,15 +3747,20 @@ impl {sname} {{
                         siblings,
                         captured,
                         eff_in_prime,
-                        can_memo,
+                        *can_unfold,
+                        *memoize_unprimed,
+                        *memoize_primed,
+                        *enabled_scope_id,
                         memo_arg,
                         active_slot.as_ref().map(|(a, _)| a),
                         &mut sub,
                     );
                 }}
-                let v = self.eval_hir_dyn(ctx, bump, cache, expr, sv, eff_in_prime, &mut sub, depth + 1)?;
-                if can_memo {{
-                    memo.set(Some(v));
+                let v = self.eval_hir_dyn(ctx, bump, cache, expr, &eff_sv, eff_in_prime, &mut sub, depth + 1)?;
+                if use_unprimed {{
+                    memo.set(Some((eff_sv.cur_epoch(), v)));
+                }} else if use_primed {{
+                    primed_memo.set(Some((eff_sv.cur_epoch(), eff_sv.next_epoch(), sv_scope, v)));
                 }}
                 Ok(FastVal::Val(v))
             }}
@@ -1863,12 +3768,16 @@ impl {sname} {{
                 id,
                 captured,
                 memo,
+                primed_memo,
                 in_prime: tip,
+                enabled_scope_id,
             }} => Ok(FastVal::Thunk {{
                 id: *id,
                 captured: *captured,
                 memo: if call_in_prime {{ None }} else {{ *memo }},
+                primed_memo: *primed_memo,
                 in_prime: call_in_prime || *tip,
+                enabled_scope_id: *enabled_scope_id,
             }}),
             FastDynLocal::Call(FastDynCall::Op(op)) => Ok(FastVal::Callable(FastCallable::Op(*op))),
             FastDynLocal::Call(FastDynCall::FastClosure {{ id, captured }}) => {{
@@ -1893,12 +3802,14 @@ impl {sname} {{
         match expr {{
             HirExpr::Bool(_)
             | HirExpr::Int(_)
+            | HirExpr::Real(_, _)
             | HirExpr::Str(_)
             | HirExpr::BuiltinSet(_)
             | HirExpr::StateVar {{ .. }}
             | HirExpr::LocalVar {{ .. }}
             | HirExpr::Const {{ .. }}
-            | HirExpr::OpRef {{ .. }} => {{}}
+            | HirExpr::OpRef {{ .. }}
+            | HirExpr::Unbounded(_) => {{}}
             HirExpr::OpCall {{ args, .. }}
             | HirExpr::LocalCall {{ args, .. }}
             | HirExpr::Builtin {{ args, .. }}
@@ -1917,14 +3828,21 @@ impl {sname} {{
             | HirExpr::Prime(body, _)
             | HirExpr::Unchanged(body, _)
             | HirExpr::Enabled(body, _)
+            | HirExpr::EnabledVar {{ unprimed: body, .. }}
+            | HirExpr::EnabledScope {{ body, .. }}
             | HirExpr::Always(body, _)
-            | HirExpr::Eventually(body, _) => f(body),
+            | HirExpr::Eventually(body, _)
+            | HirExpr::TempForall {{ body, .. }}
+            | HirExpr::TempExists {{ body, .. }} => f(body),
             HirExpr::Implies(a, b, _)
             | HirExpr::Iff(a, b, _)
             | HirExpr::BinOp {{ lhs: a, rhs: b, .. }}
             | HirExpr::FuncSet {{ domain: a, codomain: b, .. }}
             | HirExpr::LeadsTo(a, b, _)
+            | HirExpr::ActionCompose(a, b, _)
+            | HirExpr::WhilePlus(a, b, _)
             | HirExpr::BoxAction {{ action: a, vars: b, .. }}
+            | HirExpr::AngleAction {{ action: a, vars: b, .. }}
             | HirExpr::WeakFairness {{ vars: a, action: b, .. }}
             | HirExpr::StrongFairness {{ vars: a, action: b, .. }} => {{
                 f(a);
@@ -1953,7 +3871,8 @@ impl {sname} {{
             HirExpr::Forall {{ binders, body, .. }}
             | HirExpr::Exists {{ binders, body, .. }}
             | HirExpr::SetMap {{ binders, expr: body, .. }}
-            | HirExpr::FuncCtor {{ binders, body, .. }} => {{
+            | HirExpr::FuncCtor {{ binders, body, .. }}
+        | HirExpr::RecFunc {{ binders, body, .. }} => {{
                 for b in binders {{
                     f(&b.set);
                 }}
@@ -1993,7 +3912,54 @@ impl {sname} {{
             HirExpr::Prime(_, _)
             | HirExpr::Unchanged(_, _)
             | HirExpr::Enabled(_, _)
+            | HirExpr::EnabledScope {{ .. }}
+            | HirExpr::ActionCompose(_, _, _)
             | HirExpr::LocalCall {{ .. }} => false,
+            HirExpr::Builtin {{
+                op: BuiltinOp::Print
+                    | BuiltinOp::PrintT
+                    | BuiltinOp::Assert
+                    | BuiltinOp::AssertEq
+                    | BuiltinOp::AssertError
+                    | BuiltinOp::TLCModelValue
+                    | BuiltinOp::RandomSubset
+                    | BuiltinOp::RandomSetOfSubsets
+                    | BuiltinOp::TestRandomSetOfSubsets
+                    | BuiltinOp::JavaTime
+                    | BuiltinOp::TLCEval
+                    | BuiltinOp::TLCDefer
+                    | BuiltinOp::ToolboxTETrace
+                    | BuiltinOp::ToolboxTEPosition
+                    | BuiltinOp::TLCGet
+                    | BuiltinOp::TLCSet
+                    | BuiltinOp::TLCGetOrDefault
+                    | BuiltinOp::Trace
+                    | BuiltinOp::CounterExample
+                    | BuiltinOp::PickSuccessor
+                    | BuiltinOp::TLCCache
+                    | BuiltinOp::JsonSerialize
+                    | BuiltinOp::JsonDeserialize
+                    | BuiltinOp::NdJsonSerialize
+                    | BuiltinOp::NdJsonDeserialize
+                    | BuiltinOp::CBORSerialize
+                    | BuiltinOp::CBORDeserialize
+                    | BuiltinOp::FromCBOR
+                    | BuiltinOp::DotDiGraph
+                    | BuiltinOp::IOSerialize
+                    | BuiltinOp::IODeserialize
+                    | BuiltinOp::Serialize
+                    | BuiltinOp::Deserialize
+                    | BuiltinOp::IOExec
+                    | BuiltinOp::IOEnvExec
+                    | BuiltinOp::IOExecTemplate
+                    | BuiltinOp::IOEnvExecTemplate
+                    | BuiltinOp::IOEnv
+                    | BuiltinOp::CSVWrite
+                    | BuiltinOp::CSVWriteRecord
+                    | BuiltinOp::CSVRead
+                    | BuiltinOp::CSVRecords,
+                ..
+            }} => false,
             HirExpr::Const {{ op, .. }} => {{
                 ctx.resolve_op(*op) == *op || ctx.op_is_state_or_const(*op)
             }}
@@ -2005,6 +3971,72 @@ impl {sname} {{
                 let mut ok = true;
                 Self::visit_hir_children_dyn(expr, &mut |c| {{
                     if ok && !Self::expr_can_memo_dyn(ctx, c) {{
+                        ok = false;
+                    }}
+                }});
+                ok
+            }}
+        }}
+    }}
+
+    fn expr_can_memo_primed_dyn(ctx: &eistla_runtime::FastEvalCtx<'_>, expr: &HirExpr) -> bool {{
+        match expr {{
+            HirExpr::Builtin {{
+                op: BuiltinOp::Print
+                    | BuiltinOp::PrintT
+                    | BuiltinOp::Assert
+                    | BuiltinOp::AssertEq
+                    | BuiltinOp::AssertError
+                    | BuiltinOp::TLCModelValue
+                    | BuiltinOp::RandomSubset
+                    | BuiltinOp::RandomSetOfSubsets
+                    | BuiltinOp::TestRandomSetOfSubsets
+                    | BuiltinOp::JavaTime
+                    | BuiltinOp::TLCEval
+                    | BuiltinOp::TLCDefer
+                    | BuiltinOp::ToolboxTETrace
+                    | BuiltinOp::ToolboxTEPosition
+                    | BuiltinOp::TLCGet
+                    | BuiltinOp::TLCSet
+                    | BuiltinOp::TLCGetOrDefault
+                    | BuiltinOp::Trace
+                    | BuiltinOp::CounterExample
+                    | BuiltinOp::PickSuccessor
+                    | BuiltinOp::TLCCache
+                    | BuiltinOp::JsonSerialize
+                    | BuiltinOp::JsonDeserialize
+                    | BuiltinOp::NdJsonSerialize
+                    | BuiltinOp::NdJsonDeserialize
+                    | BuiltinOp::CBORSerialize
+                    | BuiltinOp::CBORDeserialize
+                    | BuiltinOp::FromCBOR
+                    | BuiltinOp::DotDiGraph
+                    | BuiltinOp::IOSerialize
+                    | BuiltinOp::IODeserialize
+                    | BuiltinOp::Serialize
+                    | BuiltinOp::Deserialize
+                    | BuiltinOp::IOExec
+                    | BuiltinOp::IOEnvExec
+                    | BuiltinOp::IOExecTemplate
+                    | BuiltinOp::IOEnvExecTemplate
+                    | BuiltinOp::IOEnv
+                    | BuiltinOp::CSVWrite
+                    | BuiltinOp::CSVWriteRecord
+                    | BuiltinOp::CSVRead
+                    | BuiltinOp::CSVRecords,
+                ..
+            }} => false,
+            HirExpr::Const {{ op, .. }} => {{
+                ctx.resolve_op(*op) == *op || ctx.can_memo_arg(*op, true)
+            }}
+            HirExpr::OpCall {{ op, args, .. }} => {{
+                ctx.can_memo_arg(*op, true)
+                    && args.iter().all(|a| Self::expr_can_memo_primed_dyn(ctx, a))
+            }}
+            _ => {{
+                let mut ok = true;
+                Self::visit_hir_children_dyn(expr, &mut |c| {{
+                    if ok && !Self::expr_can_memo_primed_dyn(ctx, c) {{
                         ok = false;
                     }}
                 }});
@@ -2046,51 +4078,76 @@ impl {sname} {{
                 self.eval_hir_dyn(ctx, bump, cache, expr, sv, in_prime, locals, depth)?,
             )),
             HirExpr::StateVar {{ .. }} => {{
-                let memoize = !in_prime && sv.has_complete_cur();
+                let memoize_unprimed = sv.has_complete_cur();
+                let memoize_primed = sv.cur_epoch() != 0;
                 Ok(FastDynLocal::Thunk {{
                     expr,
-                    captured: std::rc::Rc::from(locals.as_slice()),
+                    captured: filter_dyn_locals_for_expr(expr, locals),
                     siblings: &[],
                     shared_memos: None,
                     active_slot: None,
                     in_prime,
-                    memoize,
+                    can_unfold: !in_prime && !memoize_unprimed,
+                    memoize_unprimed,
+                    memoize_primed,
+                    enabled_scope_id: sv.enabled_next.map(|(sid, _)| sid),
                     memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                    primed_memo: std::rc::Rc::new(std::cell::Cell::new(None)),
                 }})
             }}
             HirExpr::Const {{ cid, op, .. }} => {{
                 if ctx.resolve_op(*op) == *op && let Some(v) = ctx.const_aval(*cid) {{
                     return Ok(FastDynLocal::Val(v));
                 }}
-                let memoize = !in_prime && sv.has_complete_cur() && Self::expr_can_memo_dyn(ctx, expr);
+                let memoize_unprimed = sv.has_complete_cur() && Self::expr_can_memo_dyn(ctx, expr);
+                let memoize_primed = sv.cur_epoch() != 0 && Self::expr_can_memo_primed_dyn(ctx, expr);
                 Ok(FastDynLocal::Thunk {{
                     expr,
-                    captured: std::rc::Rc::from(locals.as_slice()),
+                    captured: filter_dyn_locals_for_expr(expr, locals),
                     siblings: &[],
                     shared_memos: None,
                     active_slot: None,
                     in_prime,
-                    memoize,
+                    can_unfold: !in_prime && !memoize_unprimed,
+                    memoize_unprimed,
+                    memoize_primed,
+                    enabled_scope_id: sv.enabled_next.map(|(sid, _)| sid),
                     memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                    primed_memo: std::rc::Rc::new(std::cell::Cell::new(None)),
                 }})
             }}
             _ => {{
-                let memoize = !in_prime
-                    && sv.has_complete_cur()
-                    && !locals.iter().any(|(_, b)| matches!(
+                let filtered = filter_dyn_locals_for_expr(expr, locals);
+                let memoize_unprimed = sv.has_complete_cur()
+                    && !in_prime
+                    && !filtered.iter().any(|(_, b)| matches!(
                         b,
-                        FastDynLocal::Thunk {{ memoize: false, .. }} | FastDynLocal::FastThunk {{ memo: None, .. }}
+                        FastDynLocal::Thunk {{ memoize_unprimed: false, .. }}
+                            | FastDynLocal::Thunk {{ in_prime: true, .. }}
+                            | FastDynLocal::FastThunk {{ memo: None, .. }}
+                            | FastDynLocal::FastThunk {{ in_prime: true, .. }}
                     ))
                     && Self::expr_can_memo_dyn(ctx, expr);
+                let memoize_primed = sv.cur_epoch() != 0
+                    && !filtered.iter().any(|(_, b)| matches!(
+                        b,
+                        FastDynLocal::Thunk {{ memoize_primed: false, .. }}
+                            | FastDynLocal::FastThunk {{ memo: None, primed_memo: None, .. }}
+                    ))
+                    && Self::expr_can_memo_primed_dyn(ctx, expr);
                 Ok(FastDynLocal::Thunk {{
                     expr,
-                    captured: std::rc::Rc::from(locals.as_slice()),
+                    captured: filtered,
                     siblings: &[],
                     shared_memos: None,
                     active_slot: None,
                     in_prime,
-                    memoize,
+                    can_unfold: !in_prime && !memoize_unprimed,
+                    memoize_unprimed,
+                    memoize_primed,
+                    enabled_scope_id: sv.enabled_next.map(|(sid, _)| sid),
                     memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                    primed_memo: std::rc::Rc::new(std::cell::Cell::new(None)),
                 }})
             }}
         }}
@@ -2172,16 +4229,16 @@ impl {sname} {{
                         }}),
                     ));
                 }} else {{
-                    let memo_arg = if in_prime {{
-                        None
-                    }} else {{
-                        shared_memos.as_ref()
-                    }};
+                    let can_p = Self::expr_can_memo_primed_dyn(ctx, &def.body);
+                    let memo_arg = shared_memos.as_ref();
                     push_dyn_recursive_siblings(
                         siblings,
                         &base_captured,
                         in_prime,
-                        !in_prime,
+                        false,
+                        false,
+                        can_p,
+                        sv.enabled_next.map(|(sid, _)| sid),
                         memo_arg,
                         shared_active.as_ref(),
                         &mut sub,
@@ -2340,15 +4397,19 @@ impl {sname} {{
                     locals.push((p.local, dl));
                 }}
                 let _saved_action = st.solver.cur_action;
+                let _saved_frozen = st.solver.action_frozen;
+                let mut _updated_solver_action = false;
                 if !st.solver.is_init
-                    && st.solver.cur_action.is_none()
+                    && !st.solver.action_frozen
                     && def.level == OpLevel::Action
-                    && !matches!(
-                        expr,
-                        HirExpr::Or(_, _) | HirExpr::And(_, _) | HirExpr::Exists {{ .. }}
-                    )
                 {{
                     st.solver.cur_action = fast_op_name_span(resolved);
+                    eistla_ir::set_tlc_solver_action(st.solver.cur_action.map(|(n, sp)| eistla_ir::TlcActionInfo {{
+                        name: n.to_owned(),
+                        span: Some(sp),
+                        context: None,
+                    }}));
+                    _updated_solver_action = true;
                 }}
                 let saved_depth = st.solver.depth;
                 st.solver.depth += 1;
@@ -2360,13 +4421,22 @@ impl {sname} {{
                     keep
                 }});
                 st.solver.depth = saved_depth;
+                if _updated_solver_action {{
+                    eistla_ir::set_tlc_solver_action(_saved_action.map(|(n, sp)| eistla_ir::TlcActionInfo {{
+                        name: n.to_owned(),
+                        span: Some(sp),
+                        context: None,
+                    }}));
+                }}
                 st.solver.cur_action = _saved_action;
+                st.solver.action_frozen = _saved_frozen;
                 st.locals = outer;
                 res.map_err(|err| err.with_frame(def.name.clone(), span))
             }}
             _ => {{
                 let _ok = {{
-                    let (sv, cache) = st.solver.split_sv_cache();
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                     self.eval_op_dyn_with_dargs(ctx, bump, cache, resolved, args, &sv, false, span, depth)?
                         .as_bool(span)?
                 }};
@@ -2375,7 +4445,8 @@ impl {sname} {{
         }}
     }}
 
-    fn disable_dyn_thunk_memo_local<'e, 'a>(
+    fn rebase_enabled_prime_dyn_local<'e, 'a>(
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
         bump: &'a eistla_ir::Bump,
         item: &FastDynLocal<'e, 'a>,
     ) -> FastDynLocal<'e, 'a> {{
@@ -2386,65 +4457,216 @@ impl {sname} {{
                 captured,
                 siblings,
                 active_slot,
+                can_unfold,
+                memoize_primed,
+                enabled_scope_id,
                 ..
-            }} => FastDynLocal::Thunk {{
-                expr,
-                captured: std::rc::Rc::from(Self::disable_dyn_thunk_memo(bump, captured)),
-                siblings,
-                shared_memos: None,
-                active_slot: active_slot.clone(),
-                in_prime: false,
-                memoize: false,
-                memo: std::rc::Rc::new(std::cell::Cell::new(None)),
-            }},
-            FastDynLocal::FastThunk {{ id, captured, .. }} => FastDynLocal::FastThunk {{
-                id: *id,
-                captured: isolate_enabled_fast_caps(bump, *captured),
-                memo: None,
-                in_prime: false,
-            }},
-            FastDynLocal::Call(FastDynCall::Op(op)) => FastDynLocal::Call(FastDynCall::Op(*op)),
-            FastDynLocal::Call(FastDynCall::FastClosure {{ id, captured }}) => {{
-                FastDynLocal::Call(FastDynCall::FastClosure {{
-                    id: *id,
-                    captured: isolate_enabled_fast_caps(bump, *captured),
-                }})
-            }}
-            FastDynLocal::Call(FastDynCall::Lambda {{
-                params,
-                body,
-                captured,
-            }}) => FastDynLocal::Call(FastDynCall::Lambda {{
-                params,
-                body,
-                captured: Self::disable_dyn_thunk_memo(bump, captured),
-            }}),
-            FastDynLocal::Call(FastDynCall::LocalOp {{
-                def,
-                captured,
-                siblings,
-                shared_active,
-                ..
-            }}) => {{
-                FastDynLocal::Call(FastDynCall::LocalOp {{
-                    def,
-                    captured: Self::disable_dyn_thunk_memo(bump, captured),
+            }} => {{
+                let rebased_caps: std::rc::Rc<[(LocalId, FastDynLocal<'e, 'a>)]> =
+                    std::rc::Rc::from(Self::rebase_enabled_prime_dyn_locals(ctx, bump, captured));
+                let cur_ok = Self::expr_can_memo_dyn(ctx, expr)
+                    && !rebased_caps.iter().any(|(_, b)| matches!(
+                        b,
+                        FastDynLocal::Thunk {{ memoize_unprimed: false, .. }}
+                            | FastDynLocal::FastThunk {{ memo: None, .. }}
+                    ));
+                FastDynLocal::Thunk {{
+                    expr,
+                    captured: rebased_caps,
                     siblings,
                     shared_memos: None,
-                    shared_active: shared_active.clone(),
-                }})
+                    active_slot: active_slot.clone(),
+                    in_prime: false,
+                    can_unfold: *can_unfold,
+                    memoize_unprimed: *memoize_primed && cur_ok,
+                    memoize_primed: *memoize_primed,
+                    enabled_scope_id: *enabled_scope_id,
+                    memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                    primed_memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                }}
             }}
+            FastDynLocal::FastThunk {{ id, captured, memo, primed_memo, enabled_scope_id, .. }} => FastDynLocal::FastThunk {{
+                id: *id,
+                captured: isolate_enabled_fast_caps(bump, *captured),
+                memo: memo.map(|_| bump.alloc_cell(None)),
+                primed_memo: primed_memo.map(|_| bump.alloc_cell(None)),
+                in_prime: false,
+                enabled_scope_id: *enabled_scope_id,
+            }},
+            FastDynLocal::Call(FastDynCall::Op(op)) => FastDynLocal::Call(FastDynCall::Op(*op)),
+            FastDynLocal::Call(FastDynCall::FastClosure {{ id, captured }}) => FastDynLocal::Call(FastDynCall::FastClosure {{
+                id: *id,
+                captured: isolate_enabled_fast_caps(bump, *captured),
+            }}),
+            FastDynLocal::Call(FastDynCall::Lambda {{ params, body, captured }}) => FastDynLocal::Call(FastDynCall::Lambda {{
+                params,
+                body,
+                captured: Self::rebase_enabled_prime_dyn_locals(ctx, bump, captured),
+            }}),
+            FastDynLocal::Call(FastDynCall::LocalOp {{ def, captured, siblings, shared_active, .. }}) => FastDynLocal::Call(FastDynCall::LocalOp {{
+                def,
+                captured: Self::rebase_enabled_prime_dyn_locals(ctx, bump, captured),
+                siblings,
+                shared_memos: None,
+                shared_active: shared_active.clone(),
+            }}),
         }}
     }}
 
-    fn disable_dyn_thunk_memo<'e, 'a>(
+    fn rebase_enabled_prime_dyn_locals<'e, 'a>(
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
         bump: &'a eistla_ir::Bump,
         locals: &[(LocalId, FastDynLocal<'e, 'a>)],
     ) -> Vec<(LocalId, FastDynLocal<'e, 'a>)> {{
         locals
             .iter()
-            .map(|(id, v)| (*id, Self::disable_dyn_thunk_memo_local(bump, v)))
+            .map(|(id, v)| (*id, Self::rebase_enabled_prime_dyn_local(ctx, bump, v)))
             .collect()
+    }}
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_dyn_local_id<'e, 'a>(
+        &'e self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        bump: &'a eistla_ir::Bump,
+        cache: Option<&mut eistla_runtime::StateCache<'_, 'a>>,
+        local: LocalId,
+        span: Span,
+        sv: &FastStateView<'_, 'a>,
+        in_prime: bool,
+        locals: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
+        depth: usize,
+    ) -> EvalResult<eistla_ir::AVal<'a>> {{
+        let found = locals
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == local)
+            .map(|(_, v)| v.clone());
+        match found {{
+            Some(FastDynLocal::Val(v)) => Ok(v),
+            Some(FastDynLocal::Thunk {{
+                expr: te,
+                captured,
+                siblings,
+                shared_memos,
+                active_slot,
+                in_prime: tip,
+                can_unfold,
+                memoize_unprimed,
+                memoize_primed,
+                enabled_scope_id,
+                memo,
+                primed_memo,
+            }}) => {{
+                let eff_in_prime = in_prime || tip;
+                let eff_sv = if sv.enabled_next.is_some_and(|(sid, _)| enabled_scope_id != Some(sid)) {{
+                    sv.with_enabled_next(None)
+                }} else {{
+                    *sv
+                }};
+                let sv_scope = eff_sv.enabled_next.map(|(sid, _)| sid);
+                let use_unprimed = memoize_unprimed && !eff_in_prime && eff_sv.cur_epoch() != 0;
+                let use_primed = memoize_primed
+                    && (eff_in_prime || !memoize_unprimed)
+                    && eff_sv.cur_epoch() != 0
+                    && eff_sv.next_epoch() != 0;
+                if use_unprimed
+                    && let Some((ce, cached)) = memo.get()
+                    && ce == eff_sv.cur_epoch()
+                {{
+                    return Ok(cached);
+                }}
+                if use_primed
+                    && let Some((ce, ne, es, cached)) = primed_memo.get()
+                    && ce == eff_sv.cur_epoch()
+                    && ne == eff_sv.next_epoch()
+                    && es == sv_scope
+                {{
+                    return Ok(cached);
+                }}
+                let _active_guard = if let Some((ref act, idx)) = active_slot {{
+                    if act[idx].get() {{
+                        return Err(fast_depth_err(span));
+                    }}
+                    act[idx].set(true);
+                    Some(FastDynActiveGuard(&act[idx]))
+                }} else {{
+                    None
+                }};
+                if depth > MAX_RECURSION_DEPTH {{
+                    return Err(fast_depth_err(span));
+                }}
+                let can_memo = use_unprimed || use_primed;
+                let mut sub = captured.to_vec();
+                if !siblings.is_empty() {{
+                    let memo_arg = if can_memo {{
+                        shared_memos.as_ref()
+                    }} else {{
+                        None
+                    }};
+                    push_dyn_recursive_siblings(
+                        siblings,
+                        &captured,
+                        eff_in_prime,
+                        can_unfold,
+                        memoize_unprimed,
+                        memoize_primed,
+                        enabled_scope_id,
+                        memo_arg,
+                        active_slot.as_ref().map(|(a, _)| a),
+                        &mut sub,
+                    );
+                }}
+                let val = self.eval_hir_dyn(ctx, bump, cache, te, &eff_sv, eff_in_prime, &mut sub, depth + 1)?;
+                if use_unprimed {{
+                    memo.set(Some((eff_sv.cur_epoch(), val)));
+                }} else if use_primed {{
+                    primed_memo.set(Some((eff_sv.cur_epoch(), eff_sv.next_epoch(), sv_scope, val)));
+                }}
+                Ok(val)
+            }}
+            Some(FastDynLocal::FastThunk {{
+                id,
+                captured,
+                memo,
+                primed_memo,
+                in_prime: tip,
+                enabled_scope_id,
+            }}) => {{
+                if depth > MAX_RECURSION_DEPTH {{
+                    return Err(fast_depth_err(span));
+                }}
+                self.resolve_fast_val(
+                    ctx,
+                    bump,
+                    cache,
+                    FastVal::Thunk {{
+                        id,
+                        captured,
+                        memo,
+                        primed_memo,
+                        in_prime: tip,
+                        enabled_scope_id,
+                    }},
+                    sv,
+                    in_prime,
+                    span,
+                    depth,
+                )
+            }}
+            Some(FastDynLocal::Call(_)) => Err(fast_type_err(
+                span,
+                "Higher-order operator parameter used as a value",
+            )),
+            None => Err(EvalError::new(
+                EvalErrorKind::EvalFailure {{
+                    message: format!("Unbound local variable {{local:?}}"),
+                }},
+                span,
+            )),
+        }}
     }}
 
     #[cold]
@@ -2467,102 +4689,21 @@ impl {sname} {{
             HirExpr::Str(s) => Ok(eistla_ir::AVal::str_id(*s)),
             HirExpr::BuiltinSet(bs) => Ok(eistla_ir::AVal::make_builtin_set(*bs, bump)),
             HirExpr::StateVar {{ var, span }} => sv.get_var(&self.spec, *var, in_prime, *span),
-            HirExpr::LocalVar {{ local, span }} => {{
-                let found = locals
-                    .iter()
-                    .rev()
-                    .find(|(id, _)| id == local)
-                    .map(|(_, v)| v.clone());
-                match found {{
-                    Some(FastDynLocal::Val(v)) => Ok(v),
-                    Some(FastDynLocal::Thunk {{
-                        expr: te,
-                        captured,
-                        siblings,
-                        shared_memos,
-                        active_slot,
-                        in_prime: tip,
-                        memoize,
-                        memo,
-                    }}) => {{
-                        let eff_in_prime = in_prime || tip;
-                        let can_memo = memoize && !eff_in_prime;
-                        if can_memo
-                            && let Some(cached) = memo.get()
-                        {{
-                            return Ok(cached);
-                        }}
-                        let _active_guard = if let Some((ref act, idx)) = active_slot {{
-                            if act[idx].get() {{
-                                return Err(fast_depth_err(*span));
-                            }}
-                            act[idx].set(true);
-                            Some(FastDynActiveGuard(&act[idx]))
-                        }} else {{
-                            None
-                        }};
-                        if depth > MAX_RECURSION_DEPTH {{
-                            return Err(fast_depth_err(*span));
-                        }}
-                        let mut sub = captured.to_vec();
-                        if !siblings.is_empty() {{
-                            let memo_arg = if can_memo {{
-                                shared_memos.as_ref()
-                            }} else {{
-                                None
-                            }};
-                            push_dyn_recursive_siblings(
-                                siblings,
-                                &captured,
-                                eff_in_prime,
-                                can_memo,
-                                memo_arg,
-                                active_slot.as_ref().map(|(a, _)| a),
-                                &mut sub,
-                            );
-                        }}
-                        let val = self.eval_hir_dyn(ctx, bump, cache, te, sv, eff_in_prime, &mut sub, depth + 1)?;
-                        if can_memo {{
-                            memo.set(Some(val));
-                        }}
-                        Ok(val)
+            HirExpr::EnabledVar {{ scope_id, slot, unprimed, span }} => {{
+                if in_prime {{
+                    if sv.has_enabled_scope(*scope_id, *slot) {{
+                        return sv.get_enabled_var(*scope_id, *slot, *span);
                     }}
-                    Some(FastDynLocal::FastThunk {{
-                        id,
-                        captured,
-                        memo,
-                        in_prime: tip,
-                    }}) => {{
-                        if depth > MAX_RECURSION_DEPTH {{
-                            return Err(fast_depth_err(*span));
-                        }}
-                        self.resolve_fast_val(
-                            ctx,
-                            bump,
-                            cache,
-                            FastVal::Thunk {{
-                                id,
-                                captured,
-                                memo,
-                                in_prime: tip,
-                            }},
-                            sv,
-                            in_prime,
-                            *span,
-                            depth,
-                        )
-                    }}
-                    Some(FastDynLocal::Call(_)) => Err(fast_type_err(
-                        *span,
-                        "Higher-order operator parameter used as a value",
-                    )),
-                    None => Err(EvalError::new(
-                        EvalErrorKind::EvalFailure {{
-                            message: format!("Unbound local variable {{local:?}}"),
-                        }},
-                        *span,
-                    )),
+                }} else if sv.has_enabled_cur(*scope_id) {{
+                    return sv.get_enabled_cur(*scope_id, *slot, *span);
                 }}
+                self.eval_hir_dyn(ctx, bump, cache, unprimed, sv, in_prime, locals, depth)
+            }}
+            HirExpr::EnabledScope {{ body, .. }} => {{
+                self.eval_hir_dyn(ctx, bump, cache, body, sv, in_prime, locals, depth)
+            }}
+            HirExpr::LocalVar {{ local, span }} => {{
+                self.eval_dyn_local_id(ctx, bump, cache, *local, *span, sv, in_prime, locals, depth)
             }}
             HirExpr::Const {{ cid, op, span }} => {{
                 let resolved = ctx.resolve_op(*op);
@@ -2636,12 +4777,12 @@ impl {sname} {{
                 "Operator reference or LAMBDA cannot be evaluated as a plain value",
             )),
             HirExpr::Not(inner, span) => {{
-                let b = self.eval_hir_dyn(ctx, bump, cache, inner, sv, in_prime, locals, depth)?.as_bool(*span)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, inner, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
                 Ok(eistla_ir::AVal::bool_val(!b))
             }}
             HirExpr::And(items, span) => {{
                 for it in items {{
-                    let b = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), it, sv, in_prime, locals, depth)?.as_bool(*span)?;
+                    let b = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), it, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
                     if !b {{
                         return Ok(eistla_ir::AVal::bool_val(false));
                     }}
@@ -2650,7 +4791,7 @@ impl {sname} {{
             }}
             HirExpr::Or(items, span) => {{
                 for it in items {{
-                    let b = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), it, sv, in_prime, locals, depth)?.as_bool(*span)?;
+                    let b = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), it, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
                     if b {{
                         return Ok(eistla_ir::AVal::bool_val(true));
                     }}
@@ -2658,20 +4799,20 @@ impl {sname} {{
                 Ok(eistla_ir::AVal::bool_val(false))
             }}
             HirExpr::Implies(lhs, rhs, span) => {{
-                let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), lhs, sv, in_prime, locals, depth)?.as_bool(*span)?;
+                let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), lhs, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
                 if !l {{
                     return Ok(eistla_ir::AVal::bool_val(true));
                 }}
-                let r = self.eval_hir_dyn(ctx, bump, cache, rhs, sv, in_prime, locals, depth)?.as_bool(*span)?;
+                let r = self.eval_hir_dyn(ctx, bump, cache, rhs, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
                 Ok(eistla_ir::AVal::bool_val(r))
             }}
             HirExpr::Iff(lhs, rhs, span) => {{
-                let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), lhs, sv, in_prime, locals, depth)?.as_bool(*span)?;
-                let r = self.eval_hir_dyn(ctx, bump, cache, rhs, sv, in_prime, locals, depth)?.as_bool(*span)?;
+                let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), lhs, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
+                let r = self.eval_hir_dyn(ctx, bump, cache, rhs, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
                 Ok(eistla_ir::AVal::bool_val(l == r))
             }}
             HirExpr::If {{ cond, then_br, else_br, span }} => {{
-                let c = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), cond, sv, in_prime, locals, depth)?.as_bool(*span)?;
+                let c = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), cond, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
                 if c {{
                     self.eval_hir_dyn(ctx, bump, cache, then_br, sv, in_prime, locals, depth)
                 }} else {{
@@ -2680,7 +4821,7 @@ impl {sname} {{
             }}
             HirExpr::Case {{ arms, other, span }} => {{
                 for (c, b) in arms {{
-                    let flag = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), c, sv, in_prime, locals, depth)?.as_bool(*span)?;
+                    let flag = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), c, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
                     if flag {{
                         return self.eval_hir_dyn(ctx, bump, cache, b, sv, in_prime, locals, depth);
                     }}
@@ -2699,17 +4840,39 @@ impl {sname} {{
                         .iter()
                         .any(|d| defs[i].body.uses_local(d.local));
                     if defs[i].params.is_empty() && !forward_ref {{
+                        let captured = filter_dyn_locals_for_expr(&defs[i].body, locals);
+                        let memoize_unprimed = !in_prime
+                            && sv.has_complete_cur()
+                            && Self::expr_can_memo_dyn(ctx, &defs[i].body)
+                            && !captured.iter().any(|(_, b)| matches!(
+                                b,
+                                FastDynLocal::Thunk {{ memoize_unprimed: false, .. }}
+                                    | FastDynLocal::Thunk {{ in_prime: true, .. }}
+                                    | FastDynLocal::FastThunk {{ memo: None, .. }}
+                                    | FastDynLocal::FastThunk {{ in_prime: true, .. }}
+                            ));
+                        let memoize_primed = sv.cur_epoch() != 0
+                            && Self::expr_can_memo_primed_dyn(ctx, &defs[i].body)
+                            && !captured.iter().any(|(_, b)| matches!(
+                                b,
+                                FastDynLocal::Thunk {{ memoize_primed: false, .. }}
+                                    | FastDynLocal::FastThunk {{ memo: None, primed_memo: None, .. }}
+                            ));
                         locals.push((
                             defs[i].local,
                             FastDynLocal::Thunk {{
                                 expr: &defs[i].body,
-                                captured: std::rc::Rc::from(locals.as_slice()),
+                                captured,
                                 siblings: &[],
                                 shared_memos: None,
                                 active_slot: None,
                                 in_prime,
-                                memoize: !in_prime,
+                                can_unfold: false,
+                                memoize_unprimed,
+                                memoize_primed,
+                                enabled_scope_id: sv.enabled_next.map(|(sid, _)| sid),
                                 memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                                primed_memo: std::rc::Rc::new(std::cell::Cell::new(None)),
                             }},
                         ));
                         i += 1;
@@ -2718,7 +4881,24 @@ impl {sname} {{
                         if end - i >= 2 || (end - i == 1 && defs[i].params.is_empty()) {{
                             let base_captured = locals.clone();
                             let sibs = &defs[i..end];
-                            push_dyn_recursive_siblings(sibs, &base_captured, in_prime, !in_prime, None, None, locals);
+                            let sibs_unprimed = !in_prime
+                                && sv.has_complete_cur()
+                                && sibs.iter().all(|s| !s.params.is_empty() || Self::expr_can_memo_dyn(ctx, &s.body))
+                                && !base_captured.iter().any(|(_, b)| matches!(
+                                    b,
+                                    FastDynLocal::Thunk {{ memoize_unprimed: false, .. }}
+                                        | FastDynLocal::Thunk {{ in_prime: true, .. }}
+                                        | FastDynLocal::FastThunk {{ memo: None, .. }}
+                                        | FastDynLocal::FastThunk {{ in_prime: true, .. }}
+                                ));
+                            let sibs_primed = sv.cur_epoch() != 0
+                                && sibs.iter().all(|s| !s.params.is_empty() || Self::expr_can_memo_primed_dyn(ctx, &s.body))
+                                && !base_captured.iter().any(|(_, b)| matches!(
+                                    b,
+                                    FastDynLocal::Thunk {{ memoize_primed: false, .. }}
+                                        | FastDynLocal::FastThunk {{ memo: None, primed_memo: None, .. }}
+                                ));
+                            push_dyn_recursive_siblings(sibs, &base_captured, in_prime, false, sibs_unprimed, sibs_primed, sv.enabled_next.map(|(sid, _)| sid), None, None, locals);
                         }} else {{
                             locals.push((
                                 defs[i].local,
@@ -2752,7 +4932,7 @@ impl {sname} {{
                     let saved = locals.len();
                     let r = (|| -> EvalResult<bool> {{
                         dyn_bind_pattern(&binder.pattern, elem, binder.span, locals)?;
-                        self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), body, sv, in_prime, locals, depth)?.as_bool(*span)
+                        self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), body, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)
                     }})();
                     locals.truncate(saved);
                     r
@@ -2760,16 +4940,47 @@ impl {sname} {{
             }}
             HirExpr::SetFilter {{ binder, pred, span }} => {{
                 let set_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &binder.set, sv, in_prime, locals, depth)?;
+                if set_v.exceeds_enum_limit(ctx.shapes(), bump, *span)? {{
+                    let (cur_v, next_v, init_v) = sv.to_set_pred_parts(self.spec.vars.len());
+                    let mut cap_lids = Vec::new();
+                    for (lid, _) in locals.iter().rev() {{
+                        if !cap_lids.contains(lid) {{
+                            cap_lids.push(*lid);
+                        }}
+                    }}
+                    let mut val_memo = std::collections::HashMap::new();
+                    let mut dyn_memo = std::collections::HashMap::new();
+                    let mut cap = Vec::new();
+                    for lid in cap_lids {{
+                        if !eistla_ir::pattern_binds_local(&binder.pattern, lid) && pred.uses_local(lid) {{
+                            if let Some((_, b)) = locals.iter().rev().find(|(id, _)| *id == lid) {{
+                                cap.push((lid, self.dyn_local_to_set_pred_capture(ctx, b, in_prime, *span, 0, &mut val_memo, &mut dyn_memo)?));
+                            }}
+                        }}
+                    }}
+                    return Ok(ctx.make_set_pred_by_hir_captures(
+                        set_v,
+                        &binder.pattern,
+                        pred,
+                        cur_v.as_deref(),
+                        next_v.as_deref(),
+                        init_v.as_deref(),
+                        in_prime,
+                        cap,
+                        bump,
+                    ));
+                }}
                 let mut acc = eistla_ir::BumpVec::new(bump);
                 set_v.for_each_elem(ctx.shapes(), bump, *span, |elem| {{
                     let saved = locals.len();
                     let r = (|| -> EvalResult<bool> {{
-                        dyn_bind_pattern(&binder.pattern, elem, binder.span, locals)?;
-                        self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), pred, sv, in_prime, locals, depth)?.as_bool(*span)
+                        dyn_bind_pattern_strict(&binder.pattern, elem, binder.span, locals)?;
+                        self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), pred, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)
                     }})();
                     locals.truncate(saved);
                     if r? {{
                         acc.push(elem);
+                        eistla_ir::check_max_set_size_tlc(acc.len(), *span)?;
                     }}
                     Ok(true)
                 }})?;
@@ -2777,14 +4988,140 @@ impl {sname} {{
             }}
             HirExpr::SetMap {{ expr: map_e, binders, span }} => {{
                 let mut acc = eistla_ir::BumpVec::new(bump);
-                self.eval_dyn_set_map(ctx, bump, cache, map_e, binders, 0, sv, in_prime, locals, depth, &mut acc)?;
-                eistla_ir::AVal::normalize_set_vec(acc, ctx.shapes(), *span)
+                self.eval_dyn_set_map(ctx, bump, cache, map_e, binders, 0, *span, sv, in_prime, locals, depth, &mut acc)?;
+                eistla_ir::AVal::normalize_set_enum_vec(acc, ctx.shapes(), *span)
             }}
             HirExpr::FuncCtor {{ binders, body, span }} => {{
-                let mut pairs = eistla_ir::BumpVec::new(bump);
-                let mut keys = Vec::with_capacity(binders.len());
-                self.eval_dyn_func_ctor(ctx, bump, cache, binders, 0, body, sv, in_prime, locals, depth, &mut keys, &mut pairs)?;
-                eistla_ir::AVal::normalize_func_vec(pairs, ctx.shapes(), *span)
+                let in_active_lazy = eistla_ir::value::has_active_lazy_func();
+                let dependent = func_binders_are_dependent(binders);
+                if dependent {{
+                    if in_active_lazy {{
+                        let mut keys_buf = Vec::with_capacity(binders.len());
+                        let mut dep_keys = eistla_ir::BumpVec::new(bump);
+                        self.eval_dyn_dependent_domain(
+                            ctx,
+                            bump,
+                            cache,
+                            binders,
+                            0,
+                            sv,
+                            in_prime,
+                            locals,
+                            depth,
+                            &mut keys_buf,
+                            &mut dep_keys,
+                        )?;
+                        let dom_v = eistla_ir::AVal::normalize_set_vec(dep_keys, ctx.shapes(), *span)?;
+                        let (cur_v, next_v, init_v) = sv.to_set_pred_parts(self.spec.vars.len());
+                        let cap = self.collect_dyn_captures_for_func(
+                            ctx, None, binders, body, in_prime, *span, locals,
+                        )?;
+                        return Ok(ctx.make_lazy_func_by_hir_captures(
+                            dom_v,
+                            binders,
+                            body,
+                            cur_v.as_deref(),
+                            next_v.as_deref(),
+                            init_v.as_deref(),
+                            in_prime,
+                            cap,
+                            bump,
+                        ));
+                    }}
+                    let mut pairs = eistla_ir::BumpVec::new(bump);
+                    let mut keys = Vec::with_capacity(binders.len());
+                    self.eval_dyn_func_ctor(ctx, bump, cache, binders, 0, body, sv, in_prime, locals, depth, true, &mut keys, &mut pairs)?;
+                    return eistla_ir::AVal::normalize_lambda_func_vec(pairs, None, ctx.shapes(), *span);
+                }}
+                let mut sets = Vec::with_capacity(binders.len());
+                for b in binders {{
+                    let set_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &b.set, sv, in_prime, locals, depth)?;
+                    set_v.ensure_is_set(b.span)?;
+                    sets.push(set_v);
+                }}
+                if !in_active_lazy
+                    && binders.len() == 1
+                    && sets
+                        .iter()
+                        .all(|s| s.is_finite() && !s.should_build_lazy_func(ctx.shapes()))
+                {{
+                    let mut pairs = eistla_ir::BumpVec::new(bump);
+                    let mut keys = Vec::with_capacity(binders.len());
+                    self.eval_dyn_func_ctor_with_sets(
+                        ctx, bump, cache, binders, &sets, 0, body, sv, in_prime, locals, depth, &mut keys, &mut pairs,
+                    )?;
+                    let dom_opt = (sets.len() == 1).then(|| sets[0]);
+                    eistla_ir::AVal::normalize_lambda_func_vec(pairs, dom_opt, ctx.shapes(), *span)
+                }} else {{
+                    let dom_v = if sets.len() == 1 {{
+                        sets[0]
+                    }} else {{
+                        eistla_ir::AVal::make_cross(&sets, bump, *span)?
+                    }};
+                    let (cur_v, next_v, init_v) = sv.to_set_pred_parts(self.spec.vars.len());
+                    let cap = self.collect_dyn_captures_for_func(
+                        ctx, None, binders, body, in_prime, *span, locals,
+                    )?;
+                    Ok(ctx.make_lazy_func_by_hir_captures(
+                        dom_v,
+                        binders,
+                        body,
+                        cur_v.as_deref(),
+                        next_v.as_deref(),
+                        init_v.as_deref(),
+                        in_prime,
+                        cap,
+                        bump,
+                    ))
+                }}
+            }}
+            HirExpr::RecFunc {{ self_local, binders, body, span }} => {{
+                let dom_v = if func_binders_are_dependent(binders) {{
+                    let mut keys_buf = Vec::with_capacity(binders.len());
+                    let mut dep_keys = eistla_ir::BumpVec::new(bump);
+                    self.eval_dyn_dependent_domain(
+                        ctx,
+                        bump,
+                        cache,
+                        binders,
+                        0,
+                        sv,
+                        in_prime,
+                        locals,
+                        depth,
+                        &mut keys_buf,
+                        &mut dep_keys,
+                    )?;
+                    eistla_ir::AVal::normalize_set_vec(dep_keys, ctx.shapes(), *span)?
+                }} else {{
+                    let mut sets = Vec::with_capacity(binders.len());
+                    for b in binders {{
+                        let set_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &b.set, sv, in_prime, locals, depth)?;
+                        set_v.ensure_is_set(b.span)?;
+                        sets.push(set_v);
+                    }}
+                    if sets.len() == 1 {{
+                        sets[0]
+                    }} else {{
+                        eistla_ir::AVal::make_cross(&sets, bump, *span)?
+                    }}
+                }};
+                let (cur_v, next_v, init_v) = sv.to_set_pred_parts(self.spec.vars.len());
+                let cap = self.collect_dyn_captures_for_func(
+                    ctx, Some(*self_local), binders, body, in_prime, *span, locals,
+                )?;
+                Ok(ctx.make_rec_func_by_hir_captures(
+                    dom_v,
+                    *self_local,
+                    binders,
+                    body,
+                    cur_v.as_deref(),
+                    next_v.as_deref(),
+                    init_v.as_deref(),
+                    in_prime,
+                    cap,
+                    bump,
+                ))
             }}
             HirExpr::Except {{ base, updates, .. }} => {{
                 let mut cur = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), base, sv, in_prime, locals, depth)?;
@@ -2824,22 +5161,40 @@ impl {sname} {{
                 Ok(cur)
             }}
             HirExpr::UnaryOp {{ op: UnaryOp::Neg, expr: inner, span }} => {{
-                let n = self.eval_hir_dyn(ctx, bump, cache, inner, sv, in_prime, locals, depth)?.as_int(*span)?;
-                n.checked_neg()
-                    .map(eistla_ir::AVal::int)
-                    .ok_or_else(|| fast_overflow_err(*span, "Integer overflow in unary negation"))
+                let v = self.eval_hir_dyn(ctx, bump, cache, inner, sv, in_prime, locals, depth)?;
+                v.arith_neg(bump, *span)
             }}
             HirExpr::BinOp {{ op, lhs, rhs, span }} => {{
+                if matches!(*op, BinOp::In | BinOp::NotIn)
+                    && let HirExpr::SetFilter {{ binder, pred, .. }} = &**rhs
+                {{
+                    let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), lhs, sv, in_prime, locals, depth)?;
+                    let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &binder.set, sv, in_prime, locals, depth)?;
+                    base.ensure_set_normalized(ctx.shapes(), bump, *span)?;
+                    let allow_str = base.is_normalized_lazy_set();
+                    let holds = if base.contains_expr(l, ctx.shapes(), bump, *span)? {{
+                        let saved = locals.len();
+                        let res = (|| -> EvalResult<bool> {{
+                            dyn_bind_pattern_mode(&binder.pattern, l, binder.span, locals, allow_str)?;
+                            self.eval_hir_dyn(ctx, bump, cache, pred, sv, in_prime, locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)
+                        }})();
+                        locals.truncate(saved);
+                        res?
+                    }} else {{
+                        false
+                    }};
+                    return Ok(eistla_ir::AVal::bool_val(if *op == BinOp::NotIn {{ !holds }} else {{ holds }}));
+                }}
                 let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), lhs, sv, in_prime, locals, depth)?;
                 let r = self.eval_hir_dyn(ctx, bump, cache, rhs, sv, in_prime, locals, depth)?;
-                eval_binop_aval(*op, l, r, ctx.shapes(), bump, *span)
+                eval_binop_aval(*op, l, r, ctx, bump, *span)
             }}
             HirExpr::SetEnum(items, span) => {{
                 let mut vals = eistla_ir::BumpVec::with_capacity(bump, items.len());
                 for it in items {{
                     vals.push(self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), it, sv, in_prime, locals, depth)?);
                 }}
-                eistla_ir::AVal::normalize_set_vec(vals, ctx.shapes(), *span)
+                eistla_ir::AVal::normalize_set_enum_vec(vals, ctx.shapes(), *span)
             }}
             HirExpr::Tuple(items, _) => {{
                 if items.is_empty() {{
@@ -2866,15 +5221,14 @@ impl {sname} {{
                     }}
                     eistla_ir::AVal::from_seq_vec(ks)
                 }};
-                f.apply_fast(key, ctx.shapes(), *span)
+                f.apply_fast(key, ctx.shapes(), bump, *span)
             }}
             HirExpr::Domain(inner, span) => {{
                 let f = self.eval_hir_dyn(ctx, bump, cache, inner, sv, in_prime, locals, depth)?;
                 f.domain(ctx.shapes(), bump, *span)
             }}
-            HirExpr::Subset(inner, span) => {{
+            HirExpr::Subset(inner, _span) => {{
                 let s = self.eval_hir_dyn(ctx, bump, cache, inner, sv, in_prime, locals, depth)?;
-                s.ensure_is_set(*span)?;
                 Ok(eistla_ir::AVal::make_subset(s, bump))
             }}
             HirExpr::BigUnion(inner, span) => {{
@@ -2898,11 +5252,10 @@ impl {sname} {{
                 }}
                 Ok(eistla_ir::AVal::make_record_dynamic(&pairs, ctx.shapes(), bump))
             }}
-            HirExpr::RecordSet(fields, span) => {{
+            HirExpr::RecordSet(fields, _span) => {{
                 let mut pairs = eistla_ir::BumpVec::with_capacity(bump, fields.len());
                 for (k, e) in fields {{
                     let sv_item = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), e, sv, in_prime, locals, depth)?;
-                    sv_item.ensure_is_set(*span)?;
                     pairs.push((*k, sv_item));
                 }}
                 Ok(eistla_ir::AVal::make_record_set(pairs.into_slice(), bump))
@@ -2930,18 +5283,27 @@ impl {sname} {{
                 self.check_unchanged_no_prime_dyn(ctx, inner, *span, depth, &mut Vec::new())?;
                 let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), inner, sv, false, locals, depth)?;
                 let r = self.eval_hir_dyn(ctx, bump, cache, inner, sv, true, locals, depth)?;
-                l.tla_eq(r, ctx.shapes(), *span).map(eistla_ir::AVal::bool_val)
+                l.tla_expr_eq(r, ctx.shapes(), *span).map(eistla_ir::AVal::bool_val)
             }}
             HirExpr::Enabled(inner, span) => {{
-                let mut cur_buf = Vec::with_capacity(self.spec.vars.len());
-                sv.cur_slice_checked(&self.spec, in_prime, *span, &mut cur_buf)?;
                 let sub_cache = if in_prime {{ None }} else {{ cache }};
-                let mut sub = FastActSolver::new(self, ctx, bump, sub_cache, false, &cur_buf);
-                sub.depth = depth;
+                let _solver_act_guard = eistla_ir::TlcSolverActionGuard::push(None);
                 let mut found = false;
+                {dyn_enabled_sub}
+                sub.depth = depth;
+                if !in_prime {{
+                    sub.enabled_cur = sv.enabled_cur.to_vec();
+                    if sv.has_complete_cur() {{
+                        sub.cur_epoch = sv.cur_epoch();
+                    }}
+                }}
                 let mut st = FastDynActState {{
                     solver: &mut sub,
-                    locals: Self::disable_dyn_thunk_memo(bump, locals),
+                    locals: if in_prime {{
+                        Self::rebase_enabled_prime_dyn_locals(ctx, bump, locals)
+                    }} else {{
+                        locals.to_vec()
+                    }},
                 }};
                 let _ = self.solve_hir_dyn(&mut st, inner, &mut |_| {{
                     found = true;
@@ -2949,10 +5311,89 @@ impl {sname} {{
                 }})?;
                 Ok(eistla_ir::AVal::bool_val(found))
             }}
+            HirExpr::Real(sid, span) => {{
+                let s = ctx.intern().get_str(*sid);
+                eistla_ir::AVal::parse_real_literal(&s, bump, *span)
+            }}
+            HirExpr::Unbounded(span) => Err(fast_overflow_err(
+                *span,
+                "Attempted to evaluate unbounded CHOOSE or quantifier",
+            )),
+            HirExpr::ActionCompose(lhs, rhs, span) => {{
+                if in_prime {{
+                    return Err(fast_overflow_err(*span, "Nested prime (`''`) is invalid"));
+                }}
+                let mut cur_buf = Vec::with_capacity(self.spec.vars.len());
+                sv.cur_slice_checked(&self.spec, false, *span, &mut cur_buf)?;
+                if sv.with_cur_replace(&cur_buf).is_none() {{
+                    return Err(fast_overflow_err(
+                        *span,
+                        "Action composition (\\cdot) requires current and next states",
+                    ));
+                }}
+                if depth > MAX_RECURSION_DEPTH {{
+                    return Err(fast_depth_err(*span));
+                }}
+                let _solver_act_guard = eistla_ir::TlcSolverActionGuard::push(None);
+                let mut solver_a = FastActSolver::new(self, ctx, bump, cache, false, &cur_buf);
+                solver_a.action_frozen = true;
+                solver_a.depth = depth + 1;
+                solver_a.enabled_cur = sv.enabled_cur.to_vec();
+                if let Some((sid, ep)) = sv.enabled_next {{
+                    solver_a.enabled_scope_id = Some(sid);
+                    solver_a.enabled_partial = vec![None; ep.len()];
+                }}
+                let mut st_a = FastDynActState {{
+                    solver: &mut solver_a,
+                    locals: locals.to_vec(),
+                }};
+                let mut matched = false;
+                let mut rhs_err: Option<EvalError> = None;
+                let mut mid_buf = Vec::with_capacity(sv.enabled_next.map_or(self.spec.vars.len(), |(_, ep)| ep.len()));
+                let _ = self.solve_hir_dyn(&mut st_a, lhs, &mut |sa| {{
+                    sa.solver.copy_bound_to_vec(&mut mid_buf, *span)?;
+                    let mut rhs_locals = locals.to_vec();
+                    let mut mid_ec = sv.enabled_cur.to_vec();
+                    let mid_sv = if let Some((sid, _)) = sv.enabled_next {{
+                        mid_ec.push((sid, &mid_buf));
+                        sv.with_enabled_cur(&mid_ec).with_epochs(bump_fast_epoch(), bump_fast_epoch())
+                    }} else {{
+                        let Some(replaced) = sv.with_cur_replace(&mid_buf) else {{
+                            return Err(fast_overflow_err(
+                                *span,
+                                "Action composition (\\cdot) requires current and next states",
+                            ));
+                        }};
+                        replaced
+                    }};
+                    match self.eval_hir_dyn(ctx, bump, None, rhs, &mid_sv, false, &mut rhs_locals, depth + 1) {{
+                        Ok(val) => {{
+                            if val.as_bool(*span)? {{
+                                matched = true;
+                                Ok(false)
+                            }} else {{
+                                Ok(true)
+                            }}
+                        }}
+                        Err(e) => {{
+                            rhs_err = Some(e);
+                            Ok(false)
+                        }}
+                    }}
+                }})?;
+                if let Some(e) = rhs_err {{
+                    return Err(e);
+                }}
+                Ok(eistla_ir::AVal::bool_val(matched))
+            }}
             HirExpr::Always(_, span)
             | HirExpr::Eventually(_, span)
             | HirExpr::LeadsTo(_, _, span)
+            | HirExpr::WhilePlus(_, _, span)
+            | HirExpr::TempForall {{ span, .. }}
+            | HirExpr::TempExists {{ span, .. }}
             | HirExpr::BoxAction {{ span, .. }}
+            | HirExpr::AngleAction {{ span, .. }}
             | HirExpr::WeakFairness {{ span, .. }}
             | HirExpr::StrongFairness {{ span, .. }} => Err(fast_overflow_err(
                 *span,
@@ -2980,15 +5421,15 @@ impl {sname} {{
         depth: usize,
     ) -> EvalResult<bool> {{
         if idx == binders.len() {{
-            return self.eval_hir_dyn(ctx, bump, cache, body, sv, in_prime, locals, depth)?.as_bool(span);
+            return self.eval_hir_dyn(ctx, bump, cache, body, sv, in_prime, locals, depth)?.as_bool(span).map_err(eistla_ir::EvalError::with_next_spec_eval);
         }}
         let b = &binders[idx];
         let set_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &b.set, sv, in_prime, locals, depth)?;
         let mut res = is_forall;
-        set_v.for_each_elem(ctx.shapes(), bump, b.span, |elem| {{
+        set_v.for_each_elem_scoped(ctx.shapes(), bump, b.span, |_, elem| {{
             let saved = locals.len();
             let r = (|| -> EvalResult<bool> {{
-                dyn_bind_pattern(&b.pattern, elem, b.span, locals)?;
+                dyn_bind_pattern_strict_scoped(&b.pattern, elem, bump, b.span, locals)?;
                 self.eval_dyn_quant(ctx, bump, cache.as_deref_mut(), is_forall, binders, idx + 1, body, sv, in_prime, locals, span, depth)
             }})();
             locals.truncate(saved);
@@ -3012,6 +5453,7 @@ impl {sname} {{
         map_e: &'e HirExpr,
         binders: &'e [Binder],
         idx: usize,
+        map_span: Span,
         sv: &FastStateView<'_, 'a>,
         in_prime: bool,
         locals: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
@@ -3020,6 +5462,7 @@ impl {sname} {{
     ) -> EvalResult<()> {{
         if idx == binders.len() {{
             acc.push(self.eval_hir_dyn(ctx, bump, cache, map_e, sv, in_prime, locals, depth)?);
+            eistla_ir::check_max_set_size_tlc(acc.len(), map_span)?;
             return Ok(());
         }}
         let b = &binders[idx];
@@ -3027,8 +5470,8 @@ impl {sname} {{
         set_v.for_each_elem(ctx.shapes(), bump, b.span, |elem| {{
             let saved = locals.len();
             let r = (|| -> EvalResult<()> {{
-                dyn_bind_pattern(&b.pattern, elem, b.span, locals)?;
-                self.eval_dyn_set_map(ctx, bump, cache.as_deref_mut(), map_e, binders, idx + 1, sv, in_prime, locals, depth, acc)
+                dyn_bind_pattern_strict(&b.pattern, elem, b.span, locals)?;
+                self.eval_dyn_set_map(ctx, bump, cache.as_deref_mut(), map_e, binders, idx + 1, map_span, sv, in_prime, locals, depth, acc)
             }})();
             locals.truncate(saved);
             r?;
@@ -3052,6 +5495,7 @@ impl {sname} {{
         in_prime: bool,
         locals: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
         depth: usize,
+        dependent: bool,
         keys: &mut Vec<eistla_ir::AVal<'a>>,
         pairs: &mut eistla_ir::BumpVec<'a, (eistla_ir::AVal<'a>, eistla_ir::AVal<'a>)>,
     ) -> EvalResult<()> {{
@@ -3067,12 +5511,21 @@ impl {sname} {{
         }}
         let b = &binders[idx];
         let set_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &b.set, sv, in_prime, locals, depth)?;
+        set_v.ensure_is_set(b.span)?;
+        if dependent && !set_v.is_finite() {{
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {{
+                    message: "Cannot construct dependent function over infinite domain".to_owned(),
+                }},
+                b.span,
+            ));
+        }}
         set_v.for_each_elem(ctx.shapes(), bump, b.span, |elem| {{
             let saved = locals.len();
             keys.push(elem);
             let r = (|| -> EvalResult<()> {{
                 dyn_bind_pattern(&b.pattern, elem, b.span, locals)?;
-                self.eval_dyn_func_ctor(ctx, bump, cache.as_deref_mut(), binders, idx + 1, body, sv, in_prime, locals, depth, keys, pairs)
+                self.eval_dyn_func_ctor(ctx, bump, cache.as_deref_mut(), binders, idx + 1, body, sv, in_prime, locals, depth, dependent, keys, pairs)
             }})();
             keys.pop();
             locals.truncate(saved);
@@ -3080,6 +5533,143 @@ impl {sname} {{
             Ok(true)
         }})?;
         Ok(())
+    }}
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_dyn_func_ctor_with_sets<'e, 'a>(
+        &'e self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        bump: &'a eistla_ir::Bump,
+        mut cache: Option<&mut eistla_runtime::StateCache<'_, 'a>>,
+        binders: &'e [Binder],
+        sets: &[eistla_ir::AVal<'a>],
+        idx: usize,
+        body: &'e HirExpr,
+        sv: &FastStateView<'_, 'a>,
+        in_prime: bool,
+        locals: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
+        depth: usize,
+        keys: &mut Vec<eistla_ir::AVal<'a>>,
+        pairs: &mut eistla_ir::BumpVec<'a, (eistla_ir::AVal<'a>, eistla_ir::AVal<'a>)>,
+    ) -> EvalResult<()> {{
+        if idx == binders.len() {{
+            let k = if keys.len() == 1 {{
+                keys[0]
+            }} else {{
+                eistla_ir::AVal::make_seq(keys, bump)
+            }};
+            let v = self.eval_hir_dyn(ctx, bump, cache, body, sv, in_prime, locals, depth)?;
+            pairs.push((k, v));
+            return Ok(());
+        }}
+        let b = &binders[idx];
+        sets[idx].for_each_elem(ctx.shapes(), bump, b.span, |elem| {{
+            let saved = locals.len();
+            keys.push(elem);
+            let r = (|| -> EvalResult<()> {{
+                dyn_bind_pattern(&b.pattern, elem, b.span, locals)?;
+                self.eval_dyn_func_ctor_with_sets(
+                    ctx, bump, cache.as_deref_mut(), binders, sets, idx + 1, body, sv, in_prime, locals, depth, keys, pairs,
+                )
+            }})();
+            keys.pop();
+            locals.truncate(saved);
+            r?;
+            Ok(true)
+        }})?;
+        Ok(())
+    }}
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_dyn_dependent_domain<'e, 'a>(
+        &'e self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        bump: &'a eistla_ir::Bump,
+        mut cache: Option<&mut eistla_runtime::StateCache<'_, 'a>>,
+        binders: &'e [Binder],
+        idx: usize,
+        sv: &FastStateView<'_, 'a>,
+        in_prime: bool,
+        locals: &mut Vec<(LocalId, FastDynLocal<'e, 'a>)>,
+        depth: usize,
+        keys_buf: &mut Vec<eistla_ir::AVal<'a>>,
+        out: &mut eistla_ir::BumpVec<'a, eistla_ir::AVal<'a>>,
+    ) -> EvalResult<()> {{
+        if idx == binders.len() {{
+            let k = if keys_buf.len() == 1 {{
+                keys_buf[0]
+            }} else {{
+                eistla_ir::AVal::make_seq(keys_buf, bump)
+            }};
+            out.push(k);
+            return Ok(());
+        }}
+        let b = &binders[idx];
+        let set_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &b.set, sv, in_prime, locals, depth)?;
+        set_v.ensure_is_set(b.span)?;
+        if !set_v.is_finite() {{
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {{
+                    message: "Cannot construct dependent function over infinite domain".to_owned(),
+                }},
+                b.span,
+            ));
+        }}
+        set_v.for_each_elem(ctx.shapes(), bump, b.span, |elem| {{
+            let saved = locals.len();
+            keys_buf.push(elem);
+            let r = (|| -> EvalResult<()> {{
+                dyn_bind_pattern(&b.pattern, elem, b.span, locals)?;
+                self.eval_dyn_dependent_domain(
+                    ctx, bump, cache.as_deref_mut(), binders, idx + 1, sv, in_prime, locals, depth, keys_buf, out,
+                )
+            }})();
+            keys_buf.pop();
+            locals.truncate(saved);
+            r?;
+            Ok(true)
+        }})?;
+        Ok(())
+    }}
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_dyn_captures_for_func<'e, 'a>(
+        &'e self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        self_local: Option<LocalId>,
+        binders: &[Binder],
+        body: &HirExpr,
+        in_prime: bool,
+        span: Span,
+        locals: &[(LocalId, FastDynLocal<'e, 'a>)],
+    ) -> EvalResult<Vec<(LocalId, eistla_runtime::SetPredCapture)>> {{
+        let mut cap_lids = Vec::new();
+        for (lid, _) in locals.iter().rev() {{
+            if !cap_lids.contains(lid) {{
+                cap_lids.push(*lid);
+            }}
+        }}
+        let mut cap = Vec::new();
+        let mut val_memo = std::collections::HashMap::new();
+        let mut dyn_memo = std::collections::HashMap::new();
+        for lid in cap_lids {{
+            if self_local == Some(lid) {{
+                continue;
+            }}
+            if binders.iter().any(|b| eistla_ir::pattern_binds_local(&b.pattern, lid)) {{
+                continue;
+            }}
+            if body.uses_local(lid) || binders.iter().any(|b| b.set.uses_local(lid)) {{
+                if let Some((_, b)) = locals.iter().rev().find(|(id, _)| *id == lid) {{
+                    cap.push((lid, self.dyn_local_to_set_pred_capture(ctx, b, in_prime, span, 0, &mut val_memo, &mut dyn_memo)?));
+                }}
+            }}
+        }}
+        Ok(cap)
     }}
 
     #[cold]
@@ -3101,7 +5691,7 @@ impl {sname} {{
         match op {{
             BuiltinOp::Cardinality if args.len() == 1 => {{
                 let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
-                Ok(eistla_ir::AVal::int(s.cardinality(ctx.shapes(), bump, span)?))
+                Ok(eistla_ir::AVal::int(s.cardinality_tla(ctx.shapes(), bump, span)?))
             }}
             BuiltinOp::IsFiniteSet if args.len() == 1 => {{
                 let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
@@ -3109,29 +5699,29 @@ impl {sname} {{
             }}
             BuiltinOp::Len if args.len() == 1 => {{
                 let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
-                let len = i64::try_from(s.as_seq(span)?.len()).map_err(|_| fast_overflow_err(span, "Sequence length exceeds i64"))?;
+                let len = s.str_or_seq_len(ctx.intern(), span)?;
                 Ok(eistla_ir::AVal::int(len))
             }}
             BuiltinOp::Head if args.len() == 1 => {{
-                self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?.seq_head(span)
+                self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?.str_or_seq_head(ctx.intern(), span)
             }}
             BuiltinOp::Tail if args.len() == 1 => {{
-                self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?.seq_tail(span)
+                self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?.str_or_seq_tail(ctx.intern(), span)
             }}
             BuiltinOp::SubSeq if args.len() == 3 => {{
                 let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
                 let m = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?.as_int(span)?;
                 let n = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?.as_int(span)?;
-                s.subseq(m, n, span)
+                s.str_or_seq_subseq(m, n, ctx.intern(), span)
             }}
             BuiltinOp::Append if args.len() == 2 => {{
                 let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
                 let e = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
-                s.append(e, bump, span)
+                s.str_or_seq_append(e, bump, ctx.intern(), span)
             }}
             BuiltinOp::SelectSeq if args.len() == 2 => {{
                 let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
-                let items = s.as_seq(span)?;
+                let items = s.str_or_seq_elements(bump, ctx.intern(), span)?;
                 let pred = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)? {{
                     FastDynLocal::Call(c) => c,
                     _ => return Err(fast_type_err(span, "SelectSeq second argument must be an operator or LAMBDA")),
@@ -3156,11 +5746,11 @@ impl {sname} {{
             BuiltinOp::Print if args.len() == 2 => {{
                 let out_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
                 let ret_v = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
-                Ok(ctx.eval_print(out_v, ret_v))
+                ctx.eval_print(out_v, ret_v, span)
             }}
             BuiltinOp::PrintT if args.len() == 1 => {{
                 let out_v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
-                Ok(ctx.eval_print_t(out_v))
+                ctx.eval_print_t(out_v, span)
             }}
             BuiltinOp::Assert if args.len() == 2 => {{
                 let cond_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
@@ -3192,14 +5782,810 @@ impl {sname} {{
             }}
             BuiltinOp::ToString if args.len() == 1 => {{
                 let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
-                Ok(ctx.eval_to_string(v))
+                ctx.eval_to_string(v, span)
             }}
-            BuiltinOp::Any => Err(EvalError::new(
-                EvalErrorKind::InfiniteSet {{
-                    message: "TLC!Any cannot be evaluated directly".to_owned(),
+            BuiltinOp::TLCGet if args.len() == 1 => {{
+                let r = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_tlc_get_with_prime(r, in_prime, bump, span)
+            }}
+            BuiltinOp::TLCSet if args.len() == 2 => {{
+                let r = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_tlc_set(r, v, span)
+            }}
+            BuiltinOp::Any => Ok(eistla_ir::AVal::make_builtin_set(BuiltinSet::Any, bump)),
+            BuiltinOp::JavaTime => Ok(eistla_ir::AVal::int(ctx.eval_java_time())),
+            BuiltinOp::TLCEval if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                v.canonicalize_finite_lazy_sets(bump, ctx.shapes(), span)
+            }}
+            BuiltinOp::TLCFP if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_tlc_fp(v, span)?))
+            }}
+            BuiltinOp::TLCDefer if args.len() == 1 => {{
+                Ok(eistla_ir::AVal::bool_val(true))
+            }}
+            BuiltinOp::EmptyBag => Ok(eistla_ir::AVal::empty_func()),
+            BuiltinOp::IsABag if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_is_a_bag(v, span)?))
+            }}
+            BuiltinOp::BagToSet if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_bag_to_set(v, bump, span)
+            }}
+            BuiltinOp::SetToBag if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_set_to_bag(v, bump, span)
+            }}
+            BuiltinOp::BagIn if args.len() == 2 => {{
+                let e = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_bag_in(e, b, span)?))
+            }}
+            BuiltinOp::CopiesIn if args.len() == 2 => {{
+                let e = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_copies_in(e, b, bump, span)
+            }}
+            BuiltinOp::BagAdd if args.len() == 2 => {{
+                let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let r = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_bag_add(l, r, bump, span)
+            }}
+            BuiltinOp::BagSub if args.len() == 2 => {{
+                let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let r = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_bag_sub(l, r, bump, span)
+            }}
+            BuiltinOp::BagLeq if args.len() == 2 => {{
+                let l = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let r = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_bag_leq(l, r, span)?))
+            }}
+            BuiltinOp::BagUnion if args.len() == 1 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_bag_union(s, bump, span)
+            }}
+            BuiltinOp::SubBag if args.len() == 1 => {{
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_sub_bag(b, bump, span)
+            }}
+            BuiltinOp::BagCardinality if args.len() == 1 => {{
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_bag_cardinality(b, span)?))
+            }}
+            BuiltinOp::BagOfAll if args.len() == 2 => {{
+                let func = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "BagOfAll first argument must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &func) != Some(1) {{
+                    return Err(fast_type_err(span, "BagOfAll operator must take 1 argument"));
+                }}
+                let b = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_bag_of_all(b, bump, span, |el| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), func.clone(), &[FastDynLocal::Val(el)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::RandomSubset if args.len() == 2 => {{
+                let k = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_random_subset(k, s, bump, span)
+            }}
+            BuiltinOp::RandomSetOfSubsets if args.len() == 3 => {{
+                let k = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let n = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_random_set_of_subsets(k, n, s, bump, span)
+            }}
+            BuiltinOp::TestRandomSetOfSubsets if args.len() == 3 => {{
+                let k = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let n = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_test_random_set_of_subsets(k, n, s, bump, span)
+            }}
+            BuiltinOp::Warshall if args.len() == 1 => {{
+                let r = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_warshall(r, bump, span)
+            }}
+            BuiltinOp::Cons if args.len() == 2 => {{
+                let e = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_cons(e, s, bump, span)
+            }}
+            BuiltinOp::SelectInSeq if args.len() == 2 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let pred = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "SelectInSeq second argument must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &pred) != Some(1) {{
+                    return Err(fast_type_err(span, "SelectInSeq predicate must take 1 argument"));
+                }}
+                let pos = ctx.eval_select_in_seq(s, span, |el| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), pred.clone(), &[FastDynLocal::Val(el)], sv, in_prime, span, depth)?.as_bool(span)
+                }})?;
+                Ok(eistla_ir::AVal::int(pos))
+            }}
+            BuiltinOp::InsertAt if args.len() == 3 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let i = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let e = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_insert_at(s, i, e, bump, span)
+            }}
+            BuiltinOp::Infinity => Ok(eistla_ir::AVal::infinity(false)),
+            BuiltinOp::ToolboxTETrace => Err(EvalError::new(
+                EvalErrorKind::EvalFailure {{
+                    message: "_TETrace is only available in trace exploration or when overridden via .cfg".to_owned(),
                 }},
                 span,
             )),
+            BuiltinOp::ToolboxTEPosition => Ok(eistla_ir::AVal::int(ctx.eval_toolbox_te_position(span)?)),
+            BuiltinOp::RTBound => Ok(eistla_ir::AVal::bool_val(true)),
+            BuiltinOp::RTnow => Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {{
+                    message: "Cannot evaluate temporal/RealTime operator RTnow as a state or init predicate (quantifies over Real)".to_owned(),
+                }},
+                span,
+            )),
+            BuiltinOp::MapThenFoldSet if args.len() == 5 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "MapThenFoldSet argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "MapThenFoldSet argument 1 must take 2 arguments"));
+                }}
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let f_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "MapThenFoldSet argument 3 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &f_cb) != Some(1) {{
+                    return Err(fast_type_err(span, "MapThenFoldSet argument 3 must take 1 argument"));
+                }}
+                let ch_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[3], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "MapThenFoldSet argument 4 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &ch_cb) != Some(1) {{
+                    return Err(fast_type_err(span, "MapThenFoldSet argument 4 must take 1 argument"));
+                }}
+                let set = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[4], sv, in_prime, locals, depth)?;
+                ctx.eval_map_then_fold_set(base, set, bump, span, |which, a, b| match which {{
+                    0 => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b.expect("rhs"))], sv, in_prime, span, depth),
+                    1 => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), f_cb.clone(), &[FastDynLocal::Val(a)], sv, in_prime, span, depth),
+                    _ => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), ch_cb.clone(), &[FastDynLocal::Val(a)], sv, in_prime, span, depth),
+                }})
+            }}
+            BuiltinOp::MapThenFoldBag if args.len() == 5 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "MapThenFoldBag argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "MapThenFoldBag argument 1 must take 2 arguments"));
+                }}
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let f_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "MapThenFoldBag argument 3 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &f_cb) != Some(1) {{
+                    return Err(fast_type_err(span, "MapThenFoldBag argument 3 must take 1 argument"));
+                }}
+                let ch_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[3], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "MapThenFoldBag argument 4 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &ch_cb) != Some(1) {{
+                    return Err(fast_type_err(span, "MapThenFoldBag argument 4 must take 1 argument"));
+                }}
+                let bag = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[4], sv, in_prime, locals, depth)?;
+                ctx.eval_map_then_fold_bag(base, bag, bump, span, |which, a, b| match which {{
+                    0 => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b.expect("rhs"))], sv, in_prime, span, depth),
+                    1 => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), f_cb.clone(), &[FastDynLocal::Val(a)], sv, in_prime, span, depth),
+                    _ => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), ch_cb.clone(), &[FastDynLocal::Val(a)], sv, in_prime, span, depth),
+                }})
+            }}
+            BuiltinOp::FoldSet if args.len() == 3 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "FoldSet argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "FoldSet operator must take 2 arguments"));
+                }}
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let set = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_fold_set(base, set, bump, span, |a, b| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::Quantify if args.len() == 2 => {{
+                let set = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let pred = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "Quantify argument 2 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &pred) != Some(1) {{
+                    return Err(fast_type_err(span, "Quantify predicate must take 1 argument"));
+                }}
+                let cnt = ctx.eval_quantify(set, bump, span, |el| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), pred.clone(), &[FastDynLocal::Val(el)], sv, in_prime, span, depth)?.as_bool(span)
+                }})?;
+                Ok(eistla_ir::AVal::int(cnt))
+            }}
+            BuiltinOp::KSubset if args.len() == 2 => {{
+                let k = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let set = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_k_subset(k, set, bump, span)
+            }}
+            BuiltinOp::ChooseUnique if args.len() == 2 => {{
+                let set = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let pred = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "ChooseUnique argument 2 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &pred) != Some(1) {{
+                    return Err(fast_type_err(span, "ChooseUnique predicate must take 1 argument"));
+                }}
+                ctx.eval_choose_unique(set, bump, span, |el| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), pred.clone(), &[FastDynLocal::Val(el)], sv, in_prime, span, depth)?.as_bool(span)
+                }})
+            }}
+            BuiltinOp::FoldBag if args.len() == 3 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "FoldBag argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "FoldBag operator must take 2 arguments"));
+                }}
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let bag = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_fold_bag(base, bag, bump, span, |a, b| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::IsInjective if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_is_injective(v, span)?))
+            }}
+            BuiltinOp::AntiFunction if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_anti_function(v, bump, span)
+            }}
+            BuiltinOp::FoldFunction if args.len() == 3 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "FoldFunction argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "FoldFunction operator must take 2 arguments"));
+                }}
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let fun = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_fold_function(base, fun, bump, span, |a, b| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::FoldFunctionOnSet if args.len() == 4 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "FoldFunctionOnSet argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "FoldFunctionOnSet operator must take 2 arguments"));
+                }}
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let fun = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                let set = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[3], sv, in_prime, locals, depth)?;
+                ctx.eval_fold_function_on_set(base, fun, set, bump, span, |a, b| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::SetToSeq if args.len() == 1 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_set_to_seq(s, bump, span)
+            }}
+            BuiltinOp::SetToSeqs if args.len() == 1 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_set_to_seqs(s, bump, span)
+            }}
+            BuiltinOp::Contains if args.len() == 2 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let e = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_contains(s, e, span)?))
+            }}
+            BuiltinOp::SelectInSubSeq if args.len() == 4 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let from = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let to = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                let pred = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[3], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "SelectInSubSeq argument 4 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &pred) != Some(1) {{
+                    return Err(fast_type_err(span, "SelectInSubSeq predicate must take 1 argument"));
+                }}
+                let pos = ctx.eval_select_in_subseq(s, from, to, span, |el| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), pred.clone(), &[FastDynLocal::Val(el)], sv, in_prime, span, depth)?.as_bool(span)
+                }})?;
+                Ok(eistla_ir::AVal::int(pos))
+            }}
+            BuiltinOp::SelectLastInSeq if args.len() == 2 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let pred = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "SelectLastInSeq argument 2 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &pred) != Some(1) {{
+                    return Err(fast_type_err(span, "SelectLastInSeq predicate must take 1 argument"));
+                }}
+                let pos = ctx.eval_select_last_in_seq(s, span, |el| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), pred.clone(), &[FastDynLocal::Val(el)], sv, in_prime, span, depth)?.as_bool(span)
+                }})?;
+                Ok(eistla_ir::AVal::int(pos))
+            }}
+            BuiltinOp::SelectLastInSubSeq if args.len() == 4 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let from = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let to = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                let pred = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[3], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "SelectLastInSubSeq argument 4 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &pred) != Some(1) {{
+                    return Err(fast_type_err(span, "SelectLastInSubSeq predicate must take 1 argument"));
+                }}
+                let pos = ctx.eval_select_last_in_subseq(s, from, to, span, |el| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), pred.clone(), &[FastDynLocal::Val(el)], sv, in_prime, span, depth)?.as_bool(span)
+                }})?;
+                Ok(eistla_ir::AVal::int(pos))
+            }}
+            BuiltinOp::RemoveFirst if args.len() == 2 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let e = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_remove_first(s, e, bump, span)
+            }}
+            BuiltinOp::RemoveFirstMatch if args.len() == 2 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let pred = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "RemoveFirstMatch argument 2 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &pred) != Some(1) {{
+                    return Err(fast_type_err(span, "RemoveFirstMatch predicate must take 1 argument"));
+                }}
+                ctx.eval_remove_first_match(s, bump, span, |el| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), pred.clone(), &[FastDynLocal::Val(el)], sv, in_prime, span, depth)?.as_bool(span)
+                }})
+            }}
+            BuiltinOp::IsPrefix if args.len() == 2 => {{
+                let a = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_seq_affix(a, b, false, false, span)?))
+            }}
+            BuiltinOp::IsStrictPrefix if args.len() == 2 => {{
+                let a = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_seq_affix(a, b, false, true, span)?))
+            }}
+            BuiltinOp::IsSuffix if args.len() == 2 => {{
+                let a = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_seq_affix(a, b, true, false, span)?))
+            }}
+            BuiltinOp::IsStrictSuffix if args.len() == 2 => {{
+                let a = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_seq_affix(a, b, true, true, span)?))
+            }}
+            BuiltinOp::LongestCommonPrefix if args.len() == 1 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_longest_common_prefix(s, bump, span)
+            }}
+            BuiltinOp::Suffixes if args.len() == 1 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_suffixes(s, bump, span)
+            }}
+            BuiltinOp::AllSubSeqs if args.len() == 1 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_all_subseqs(s, bump, span)
+            }}
+            BuiltinOp::FoldSeq if args.len() == 3 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "FoldSeq argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "FoldSeq operator must take 2 arguments"));
+                }}
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let seq = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_fold_seq(base, seq, bump, span, |a, b| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::FoldLeft if args.len() == 3 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "FoldLeft argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "FoldLeft operator must take 2 arguments"));
+                }}
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let seq = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_fold_left(base, seq, span, |a, b| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::FoldRight if args.len() == 3 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "FoldRight argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "FoldRight operator must take 2 arguments"));
+                }}
+                let seq = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_fold_right(seq, base, span, |a, b| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::FoldLeftDomain if args.len() == 3 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "FoldLeftDomain argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "FoldLeftDomain operator must take 2 arguments"));
+                }}
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let seq = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_fold_left_domain(base, seq, span, |a, b| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::FoldRightDomain if args.len() == 3 => {{
+                let op_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "FoldRightDomain argument 1 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &op_cb) != Some(2) {{
+                    return Err(fast_type_err(span, "FoldRightDomain operator must take 2 arguments"));
+                }}
+                let seq = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let base = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_fold_right_domain(seq, base, span, |a, b| {{
+                    self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), op_cb.clone(), &[FastDynLocal::Val(a), FastDynLocal::Val(b)], sv, in_prime, span, depth)
+                }})
+            }}
+            BuiltinOp::ReplaceFirstSubSeq if args.len() == 3 => {{
+                let r = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let t = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_replace_first_subseq(r, s, t, bump, span)
+            }}
+            BuiltinOp::ReplaceAllSubSeqs if args.len() == 3 => {{
+                let r = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let t = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_replace_all_subseqs(r, s, t, bump, span)
+            }}
+            BuiltinOp::RelationTransitiveClosure if args.len() == 2 => {{
+                let r = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_relation_transitive_closure(r, s, bump, span)
+            }}
+            BuiltinOp::BitwiseAnd if args.len() == 2 => {{
+                let a = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_bitwise_and(a, b, span)?))
+            }}
+            BuiltinOp::BitwiseOr if args.len() == 2 => {{
+                let a = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_bitwise_or(a, b, span)?))
+            }}
+            BuiltinOp::BitwiseXor if args.len() == 2 => {{
+                let a = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_bitwise_xor(a, b, span)?))
+            }}
+            BuiltinOp::BitwiseNot if args.len() == 1 => {{
+                let a = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_bitwise_not(a, span)?))
+            }}
+            BuiltinOp::BitwiseShiftR if args.len() == 2 => {{
+                let n = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let p = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_bitwise_shiftr(n, p, span)?))
+            }}
+            BuiltinOp::CombinatoricsChoose if args.len() == 2 => {{
+                let n = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let k = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_combinatorics_choose(n, k, span)?))
+            }}
+            BuiltinOp::DyadicReduce if args.len() == 1 => {{
+                let p = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_dyadic_reduce(p, bump, span)
+            }}
+            BuiltinOp::CausalOrder if args.len() == 4 => {{
+                let log = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let clk_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "CausalOrder argument 2 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &clk_cb) != Some(1) {{
+                    return Err(fast_type_err(span, "CausalOrder argument 2 must take 1 argument"));
+                }}
+                let nd_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "CausalOrder argument 3 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &nd_cb) != Some(1) {{
+                    return Err(fast_type_err(span, "CausalOrder argument 3 must take 1 argument"));
+                }}
+                let dom_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[3], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "CausalOrder argument 4 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &dom_cb) != Some(1) {{
+                    return Err(fast_type_err(span, "CausalOrder argument 4 must take 1 argument"));
+                }}
+                ctx.eval_causal_order(log, bump, span, |which, arg| match which {{
+                    0 => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), clk_cb.clone(), &[FastDynLocal::Val(arg)], sv, in_prime, span, depth),
+                    1 => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), nd_cb.clone(), &[FastDynLocal::Val(arg)], sv, in_prime, span, depth),
+                    _ => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), dom_cb.clone(), &[FastDynLocal::Val(arg)], sv, in_prime, span, depth),
+                }})
+            }}
+            BuiltinOp::GraphsSimplePath if args.len() == 1 => {{
+                let g = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_graphs_simple_path(g, bump, span)
+            }}
+            BuiltinOp::GraphsAreConnectedIn if args.len() == 3 => {{
+                let m = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let n = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let g = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_graphs_are_connected_in(m, n, g, span)?))
+            }}
+            BuiltinOp::GraphsIsStronglyConnected if args.len() == 1 => {{
+                let g = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_graphs_is_strongly_connected(g, span)?))
+            }}
+            BuiltinOp::UndirectedSimplePath if args.len() == 1 => {{
+                let g = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_undirected_simple_path(g, bump, span)
+            }}
+            BuiltinOp::UndirectedAreConnectedIn if args.len() == 3 => {{
+                let m = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let n = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let g = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_undirected_are_connected_in(m, n, g, span)?))
+            }}
+            BuiltinOp::UndirectedConnectedComponents if args.len() == 1 => {{
+                let g = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_undirected_connected_components(g, bump, span)
+            }}
+            BuiltinOp::AssertEq if args.len() == 2 => {{
+                let a = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let b = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_assert_eq(a, b, span)?))
+            }}
+            BuiltinOp::AssertError if args.len() == 2 => {{
+                let exp = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_assert_error(exp, span, || {{
+                    self.eval_hir_dyn(ctx, bump, None, &args[1], sv, in_prime, locals, depth)
+                }})?))
+            }}
+            BuiltinOp::TLCNoOp if args.len() == 1 => {{
+                self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)
+            }}
+            BuiltinOp::TLCModelValue if args.len() == 1 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_tlc_model_value(s, bump, span)
+            }}
+            BuiltinOp::TLCGetOrDefault if args.len() == 2 => {{
+                let k = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let d = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_tlc_get_or_default(k, d, in_prime, bump, span)
+            }}
+            BuiltinOp::Trace if args.is_empty() => {{
+                ctx.eval_trace(bump, span)
+            }}
+            BuiltinOp::ToTrace if args.len() == 1 => {{
+                let ce = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_to_trace(ce, bump, span)
+            }}
+            BuiltinOp::CounterExample if args.is_empty() => {{
+                ctx.eval_counter_example(bump, span)
+            }}
+            BuiltinOp::PickSuccessor if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_pick_successor(v, span)?))
+            }}
+            BuiltinOp::TLCCache if args.len() == 2 => {{
+                let cl = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_tlc_cache(cl, bump, span, || {{
+                    self.eval_hir_dyn(ctx, bump, None, &args[0], sv, in_prime, locals, depth)
+                }})
+            }}
+            BuiltinOp::ToJson if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_to_json(v, bump, span)
+            }}
+            BuiltinOp::ToJsonArray if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_to_json_array(v, bump, span)
+            }}
+            BuiltinOp::ToJsonObject if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_to_json_object(v, bump, span)
+            }}
+            BuiltinOp::JsonSerialize if args.len() == 2 => {{
+                let p = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_json_serialize(p, v, span)?))
+            }}
+            BuiltinOp::JsonDeserialize if args.len() == 1 => {{
+                let p = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_json_deserialize(p, bump, span)
+            }}
+            BuiltinOp::NdJsonSerialize if args.len() == 2 => {{
+                let p = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_ndjson_serialize(p, v, span)?))
+            }}
+            BuiltinOp::NdJsonDeserialize if args.len() == 1 => {{
+                let p = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_ndjson_deserialize(p, bump, span)
+            }}
+            BuiltinOp::ToCBOR if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_to_cbor(v, bump, span)
+            }}
+            BuiltinOp::FromCBOR if args.len() == 1 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_from_cbor(v, bump, span)
+            }}
+            BuiltinOp::CBORSerialize if args.len() == 2 => {{
+                let p = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let v = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_cbor_serialize(p, v, span)?))
+            }}
+            BuiltinOp::CBORDeserialize if args.len() == 1 => {{
+                let p = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_cbor_deserialize(p, bump, span)
+            }}
+            BuiltinOp::IOSerialize if args.len() == 3 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let p = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let c = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_io_serialize(v, p, c, span)?))
+            }}
+            BuiltinOp::IODeserialize if args.len() == 2 => {{
+                let p = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let c = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_io_deserialize(p, c, bump, span)
+            }}
+            BuiltinOp::Serialize if args.len() == 3 => {{
+                let v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let d = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let o = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_serialize(v, d, o, bump, span)
+            }}
+            BuiltinOp::Deserialize if args.len() == 2 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let o = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_deserialize(s, o, bump, span)
+            }}
+            BuiltinOp::IOExec if args.len() == 1 => {{
+                let cmd = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_io_exec(cmd, bump, span)
+            }}
+            BuiltinOp::IOEnvExec if args.len() == 2 => {{
+                let env_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let cmd = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_io_env_exec(env_v, cmd, bump, span)
+            }}
+            BuiltinOp::IOExecTemplate if args.len() == 2 => {{
+                let tmpl = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let params = self.eval_hir_dyn(ctx, bump, cache, &args[1], sv, in_prime, locals, depth)?;
+                ctx.eval_io_exec_template(tmpl, params, bump, span)
+            }}
+            BuiltinOp::IOEnvExecTemplate if args.len() == 3 => {{
+                let env_v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let tmpl = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let params = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_io_env_exec_template(env_v, tmpl, params, bump, span)
+            }}
+            BuiltinOp::IOEnv if args.is_empty() => {{
+                ctx.eval_io_env(bump, span)
+            }}
+            BuiltinOp::Atoi if args.len() == 1 => {{
+                let s = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_atoi(s, span)?))
+            }}
+            BuiltinOp::CSVWrite if args.len() == 3 => {{
+                let t = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let v = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let f = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_csv_write(t, v, f, span)?))
+            }}
+            BuiltinOp::CSVWriteRecord if args.len() == 4 => {{
+                let r = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let d = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let h = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                let f = self.eval_hir_dyn(ctx, bump, cache, &args[3], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_csv_write_record(r, d, h, f, span)?))
+            }}
+            BuiltinOp::CSVRead if args.len() == 3 => {{
+                let c = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let d = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let f = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_csv_read(c, d, f, bump, span)
+            }}
+            BuiltinOp::CSVRecords if args.len() == 1 => {{
+                let f = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::int(ctx.eval_csv_records(f, span)?))
+            }}
+            BuiltinOp::SVGElemToString if args.len() == 1 => {{
+                let el = self.eval_hir_dyn(ctx, bump, cache, &args[0], sv, in_prime, locals, depth)?;
+                ctx.eval_svg_elem_to_string(el, bump, span)
+            }}
+            BuiltinOp::NodeOfRingNetwork if args.len() == 5 => {{
+                let cx = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let cy = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let r = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)?;
+                let n = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[3], sv, in_prime, locals, depth)?;
+                let m = self.eval_hir_dyn(ctx, bump, cache, &args[4], sv, in_prime, locals, depth)?;
+                ctx.eval_node_of_ring_network(cx, cy, r, n, m, bump, span)
+            }}
+            BuiltinOp::NodesOfDirectedMultiGraph if args.len() == 3 => {{
+                let nodes = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let edges = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let opts = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_nodes_of_directed_multi_graph(nodes, edges, opts, bump, span)
+            }}
+            BuiltinOp::PointOnLine if args.len() == 3 => {{
+                let from = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let to = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let seg = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                ctx.eval_point_on_line(from, to, seg, bump, span)
+            }}
+            BuiltinOp::DotDiGraph if args.len() == 3 => {{
+                let g = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let vl_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "DotDiGraph argument 2 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &vl_cb) != Some(1) {{
+                    return Err(fast_type_err(span, "DotDiGraph argument 2 must take 1 argument"));
+                }}
+                let el_cb = match self.eval_arg_dyn(ctx, bump, cache.as_deref_mut(), &args[2], sv, in_prime, locals, depth)? {{
+                    FastDynLocal::Call(c) => c,
+                    _ => return Err(fast_type_err(span, "DotDiGraph argument 3 must be an operator or LAMBDA")),
+                }};
+                if self.dyn_callable_arity(ctx, &el_cb) != Some(1) {{
+                    return Err(fast_type_err(span, "DotDiGraph argument 3 must take 1 argument"));
+                }}
+                ctx.eval_dot_di_graph(g, bump, span, |which, arg| match which {{
+                    0 => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), vl_cb.clone(), &[FastDynLocal::Val(arg)], sv, in_prime, span, depth),
+                    _ => self.invoke_dyn_call(ctx, bump, cache.as_deref_mut(), el_cb.clone(), &[FastDynLocal::Val(arg)], sv, in_prime, span, depth),
+                }})
+            }}
+            BuiltinOp::ChiSquare if args.len() == 3 => {{
+                let exp = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[0], sv, in_prime, locals, depth)?;
+                let act = self.eval_hir_dyn(ctx, bump, cache.as_deref_mut(), &args[1], sv, in_prime, locals, depth)?;
+                let alpha = self.eval_hir_dyn(ctx, bump, cache, &args[2], sv, in_prime, locals, depth)?;
+                Ok(eistla_ir::AVal::bool_val(ctx.eval_chi_square(exp, act, alpha, span)?))
+            }}
             _ => Err(fast_type_err(span, "Invalid built-in arity")),
         }}
     }}
@@ -3216,14 +6602,46 @@ impl {sname} {{
         match expr {{
             HirExpr::Bool(true) => cont(st),
             HirExpr::Bool(false) => Ok(true),
-            HirExpr::And(items, _) => self.solve_conj_dyn(st, items, 0, cont),
-            HirExpr::Or(items, _) => {{
+            HirExpr::And(items, _) => {{
+                let saved_frozen = st.solver.action_frozen;
+                st.solver.action_frozen = true;
+                let res = self.solve_conj_dyn(st, items, 0, cont);
+                st.solver.action_frozen = saved_frozen;
+                res
+            }}
+            HirExpr::Or(items, span) => {{
+                if st.solver.all_targets_bound() {{
+                    if st.solver.action_frozen || st.solver.is_init || !self.spec.vars.is_empty() {{
+                        let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                        let ok = {{
+                            let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                            let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                            self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                        }};
+                        return if ok {{ cont(st) }} else {{ Ok(true) }};
+                    }}
+                    for it in items {{
+                        let mark = st.solver.mark();
+                        let saved_action = st.solver.cur_action;
+                        let mut matched = false;
+                        let res = self.solve_hir_dyn(st, it, &mut |s| {{
+                            matched = true;
+                            cont(s)
+                        }});
+                        st.solver.cur_action = saved_action;
+                        st.solver.rollback(mark);
+                        if !res? {{
+                            return Ok(false);
+                        }}
+                        if matched {{
+                            return Ok(true);
+                        }}
+                    }}
+                    return Ok(true);
+                }}
                 for it in items {{
                     let mark = st.solver.mark();
                     let saved_action = st.solver.cur_action;
-                    if !st.solver.is_init && st.solver.cur_action.is_none() {{
-                        st.solver.cur_action = infer_fast_action_label(&self.spec, st.solver.ctx, it);
-                    }}
                     let res = self.solve_hir_dyn(st, it, cont);
                     st.solver.cur_action = saved_action;
                     st.solver.rollback(mark);
@@ -3233,29 +6651,63 @@ impl {sname} {{
                 }}
                 Ok(true)
             }}
-            HirExpr::Exists {{ binders, body, .. }} => {{
+            HirExpr::Exists {{ binders, body, span }} => {{
+                if st.solver.all_targets_bound()
+                    && (st.solver.action_frozen || st.solver.is_init || !self.spec.vars.is_empty())
+                {{
+                    let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                    let ok = {{
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                        self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                    }};
+                    return if ok {{ cont(st) }} else {{ Ok(true) }};
+                }}
                 self.solve_exists_dyn(st, binders, 0, body, cont)
+            }}
+            HirExpr::Forall {{ binders, body, span }} => {{
+                if self.expr_may_bind_vars_dyn(body, 0) {{
+                    self.solve_forall_dyn(st, binders, 0, body, cont)
+                }} else {{
+                    let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                    let flag = {{
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                        self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                    }};
+                    if flag {{ cont(st) }} else {{ Ok(true) }}
+                }}
             }}
             HirExpr::If {{ cond, then_br, else_br, span }} => {{
                 let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
                 let flag = {{
-                    let (sv, cache) = st.solver.split_sv_cache();
-                    self.eval_hir_dyn(ctx, bump, cache, cond, &sv, false, &mut st.locals, depth)?.as_bool(*span)?
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, cond, &sv, false, &mut st.locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
                 }};
-                if flag {{
+                let saved_frozen = st.solver.action_frozen;
+                st.solver.action_frozen = true;
+                let res = if flag {{
                     self.solve_hir_dyn(st, then_br, cont)
                 }} else {{
                     self.solve_hir_dyn(st, else_br, cont)
-                }}
+                }};
+                st.solver.action_frozen = saved_frozen;
+                res
             }}
             HirExpr::Implies(lhs, rhs, span) => {{
                 let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
                 let flag = {{
-                    let (sv, cache) = st.solver.split_sv_cache();
-                    self.eval_hir_dyn(ctx, bump, cache, lhs, &sv, false, &mut st.locals, depth)?.as_bool(*span)?
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, lhs, &sv, false, &mut st.locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
                 }};
                 if flag {{
-                    self.solve_hir_dyn(st, rhs, cont)
+                    let saved_frozen = st.solver.action_frozen;
+                    st.solver.action_frozen = true;
+                    let res = self.solve_hir_dyn(st, rhs, cont);
+                    st.solver.action_frozen = saved_frozen;
+                    res
                 }} else {{
                     cont(st)
                 }}
@@ -3264,15 +6716,24 @@ impl {sname} {{
                 let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
                 for (c, b) in arms {{
                     let flag = {{
-                        let (sv, cache) = st.solver.split_sv_cache();
-                        self.eval_hir_dyn(ctx, bump, cache, c, &sv, false, &mut st.locals, depth)?.as_bool(*span)?
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                        self.eval_hir_dyn(ctx, bump, cache, c, &sv, false, &mut st.locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
                     }};
                     if flag {{
-                        return self.solve_hir_dyn(st, b, cont);
+                        let saved_frozen = st.solver.action_frozen;
+                        st.solver.action_frozen = true;
+                        let res = self.solve_hir_dyn(st, b, cont);
+                        st.solver.action_frozen = saved_frozen;
+                        return res;
                     }}
                 }}
                 if let Some(o) = other {{
-                    self.solve_hir_dyn(st, o, cont)
+                    let saved_frozen = st.solver.action_frozen;
+                    st.solver.action_frozen = true;
+                    let res = self.solve_hir_dyn(st, o, cont);
+                    st.solver.action_frozen = saved_frozen;
+                    res
                 }} else {{
                     Err(fast_overflow_err(*span, "CASE expression had no matching arm and no OTHER"))
                 }}
@@ -3285,7 +6746,28 @@ impl {sname} {{
                         .iter()
                         .any(|d| defs[i].body.uses_local(d.local));
                     if defs[i].params.is_empty() && !forward_ref {{
-                        let captured = std::rc::Rc::from(st.locals.as_slice());
+                        let captured = filter_dyn_locals_for_expr(&defs[i].body, &st.locals);
+                        let (memoize_unprimed, memoize_primed) = if st.solver.is_init {{
+                            (false, false)
+                        }} else {{
+                            let mu = st.solver.sv().has_complete_cur()
+                                && Self::expr_can_memo_dyn(st.solver.ctx, &defs[i].body)
+                                && !captured.iter().any(|(_, b)| matches!(
+                                    b,
+                                    FastDynLocal::Thunk {{ memoize_unprimed: false, .. }}
+                                        | FastDynLocal::Thunk {{ in_prime: true, .. }}
+                                        | FastDynLocal::FastThunk {{ memo: None, .. }}
+                                        | FastDynLocal::FastThunk {{ in_prime: true, .. }}
+                                ));
+                            let mp = st.solver.sv().cur_epoch() != 0
+                                && Self::expr_can_memo_primed_dyn(st.solver.ctx, &defs[i].body)
+                                && !captured.iter().any(|(_, b)| matches!(
+                                    b,
+                                    FastDynLocal::Thunk {{ memoize_primed: false, .. }}
+                                        | FastDynLocal::FastThunk {{ memo: None, primed_memo: None, .. }}
+                                ));
+                            (mu, mp)
+                        }};
                         st.locals.push((
                             defs[i].local,
                             FastDynLocal::Thunk {{
@@ -3295,8 +6777,12 @@ impl {sname} {{
                                 shared_memos: None,
                                 active_slot: None,
                                 in_prime: false,
-                                memoize: false,
+                                can_unfold: true,
+                                memoize_unprimed,
+                                memoize_primed,
+                                enabled_scope_id: st.solver.enabled_scope_id,
                                 memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                                primed_memo: std::rc::Rc::new(std::cell::Cell::new(None)),
                             }},
                         ));
                         i += 1;
@@ -3305,7 +6791,28 @@ impl {sname} {{
                         if end - i >= 2 || (end - i == 1 && defs[i].params.is_empty()) {{
                             let base_captured = st.locals.clone();
                             let sibs = &defs[i..end];
-                            push_dyn_recursive_siblings(sibs, &base_captured, false, false, None, None, &mut st.locals);
+                            let (sibs_unprimed, sibs_primed) = if st.solver.is_init {{
+                                (false, false)
+                            }} else {{
+                                let mu = st.solver.sv().has_complete_cur()
+                                    && sibs.iter().all(|s| !s.params.is_empty() || Self::expr_can_memo_dyn(st.solver.ctx, &s.body))
+                                    && !base_captured.iter().any(|(_, b)| matches!(
+                                        b,
+                                        FastDynLocal::Thunk {{ memoize_unprimed: false, .. }}
+                                            | FastDynLocal::Thunk {{ in_prime: true, .. }}
+                                            | FastDynLocal::FastThunk {{ memo: None, .. }}
+                                            | FastDynLocal::FastThunk {{ in_prime: true, .. }}
+                                    ));
+                                let mp = st.solver.sv().cur_epoch() != 0
+                                    && sibs.iter().all(|s| !s.params.is_empty() || Self::expr_can_memo_primed_dyn(st.solver.ctx, &s.body))
+                                    && !base_captured.iter().any(|(_, b)| matches!(
+                                        b,
+                                        FastDynLocal::Thunk {{ memoize_primed: false, .. }}
+                                            | FastDynLocal::FastThunk {{ memo: None, primed_memo: None, .. }}
+                                    ));
+                                (mu, mp)
+                            }};
+                            push_dyn_recursive_siblings(sibs, &base_captured, false, true, sibs_unprimed, sibs_primed, st.solver.enabled_scope_id, None, None, &mut st.locals);
                         }} else {{
                             let captured = st.locals.clone();
                             st.locals.push((
@@ -3338,7 +6845,8 @@ impl {sname} {{
                         let mut dargs = Vec::with_capacity(args.len());
                         for a in args {{
                             let d = {{
-                                let (sv, cache) = st.solver.split_sv_cache();
+                                let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                                let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                                 self.eval_arg_dyn(ctx, bump, cache, a, &sv, false, &mut st.locals, depth)?
                             }};
                             dargs.push(d);
@@ -3366,7 +6874,8 @@ impl {sname} {{
                 let mut dargs = Vec::with_capacity(args.len());
                 for a in args {{
                     let d = {{
-                        let (sv, cache) = st.solver.split_sv_cache();
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                         self.eval_arg_dyn(ctx, bump, cache, a, &sv, false, &mut st.locals, depth)?
                     }};
                     dargs.push(d);
@@ -3386,7 +6895,8 @@ impl {sname} {{
                 let mut fargs = Vec::with_capacity(dargs.len());
                 for d in &dargs {{
                     let fv = {{
-                        let (sv, cache) = st.solver.split_sv_cache();
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                         self.to_fast_val_dyn(ctx, bump, cache, d, &sv, false, *span, depth)?
                     }};
                     fargs.push(fv);
@@ -3412,7 +6922,8 @@ impl {sname} {{
                 let mut dargs = Vec::with_capacity(args.len());
                 for a in args {{
                     let d = {{
-                        let (sv, cache) = st.solver.split_sv_cache();
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                         self.eval_arg_dyn(ctx, bump, cache, a, &sv, false, &mut st.locals, depth)?
                     }};
                     dargs.push(d);
@@ -3438,7 +6949,8 @@ impl {sname} {{
                         let mut fargs = Vec::with_capacity(dargs.len());
                         for a in &dargs {{
                             let fv = {{
-                                let (sv, cache) = st.solver.split_sv_cache();
+                                let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                                let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                                 self.to_fast_val_dyn(ctx, bump, cache, a, &sv, false, *span, depth)?
                             }};
                             fargs.push(fv);
@@ -3480,7 +6992,7 @@ impl {sname} {{
                         def,
                         captured,
                         siblings,
-                        shared_memos: _,
+                        shared_memos,
                         shared_active,
                     }} => {{
                         if def.params.len() != dargs.len() {{
@@ -3500,7 +7012,8 @@ impl {sname} {{
                                 }}),
                             ));
                         }} else {{
-                            push_dyn_recursive_siblings(siblings, &base_captured, false, false, None, shared_active.as_ref(), &mut sub);
+                            let mp = !st.solver.is_init && Self::expr_can_memo_primed_dyn(st.solver.ctx, &def.body);
+                            push_dyn_recursive_siblings(siblings, &base_captured, false, true, false, mp, st.solver.enabled_scope_id, shared_memos.as_ref(), shared_active.as_ref(), &mut sub);
                         }}
                         for (p, a) in def.params.iter().zip(dargs) {{
                             sub.push((p.local, a));
@@ -3521,7 +7034,8 @@ impl {sname} {{
                         let mut fargs = Vec::with_capacity(dargs.len());
                         for a in &dargs {{
                             let fv = {{
-                                let (sv, cache) = st.solver.split_sv_cache();
+                                let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                                let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                                 self.to_fast_val_dyn(ctx, bump, cache, a, &sv, false, *span, depth)?
                             }};
                             fargs.push(fv);
@@ -3541,37 +7055,53 @@ impl {sname} {{
                     }}
                 }}
             }}
+            HirExpr::FuncApp {{ func, args, span }} => {{
+                self.solve_func_app_dyn(st, expr, func, args, *span, cont)
+            }}
             HirExpr::BinOp {{ op: BinOp::Eq, lhs, rhs, span }} => {{
                 let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
-                if let Some(var) = self.extract_fast_assign_var_dyn(ctx, st.solver.is_init, lhs, &st.locals, 0)
-                    && !st.solver.is_bound(usize::from(var.0))
+                if let Some(target) = self.extract_fast_assign_var_dyn(ctx, st.solver.is_init, lhs, &st.locals, st.solver.enabled_scope_id, 0)
+                    && st.solver.is_dyn_target_unbound(target)
                 {{
-                    let val = {{
-                        let (sv, cache) = st.solver.split_sv_cache();
+                    let raw_val = {{
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                         self.eval_hir_dyn(ctx, bump, cache, rhs, &sv, false, &mut st.locals, depth)?
                     }};
+                    let val = if raw_val.has_lazy_set() {{
+                        raw_val.canonicalize_finite_lazy_sets(bump, ctx.shapes(), *span)?
+                    }} else {{
+                        raw_val
+                    }};
                     let mark = st.solver.mark();
-                    st.solver.bind_var(var, val);
+                    st.solver.bind_dyn_target(target, val);
                     let res = cont(st);
                     st.solver.rollback(mark);
                     return res;
                 }}
-                if let Some(var) = self.extract_fast_assign_var_dyn(ctx, st.solver.is_init, rhs, &st.locals, 0)
-                    && !st.solver.is_bound(usize::from(var.0))
+                if let Some(target) = self.extract_fast_assign_var_dyn(ctx, st.solver.is_init, rhs, &st.locals, st.solver.enabled_scope_id, 0)
+                    && st.solver.is_dyn_target_unbound(target)
                 {{
-                    let val = {{
-                        let (sv, cache) = st.solver.split_sv_cache();
+                    let raw_val = {{
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                         self.eval_hir_dyn(ctx, bump, cache, lhs, &sv, false, &mut st.locals, depth)?
                     }};
+                    let val = if raw_val.has_lazy_set() {{
+                        raw_val.canonicalize_finite_lazy_sets(bump, ctx.shapes(), *span)?
+                    }} else {{
+                        raw_val
+                    }};
                     let mark = st.solver.mark();
-                    st.solver.bind_var(var, val);
+                    st.solver.bind_dyn_target(target, val);
                     let res = cont(st);
                     st.solver.rollback(mark);
                     return res;
                 }}
                 let ok = {{
-                    let (sv, cache) = st.solver.split_sv_cache();
-                    self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(*span)?
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
                 }};
                 if ok {{
                     cont(st)
@@ -3581,28 +7111,31 @@ impl {sname} {{
             }}
             HirExpr::BinOp {{ op: BinOp::In, lhs, rhs, span }} => {{
                 let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
-                if let Some(var) = self.extract_fast_assign_var_dyn(ctx, st.solver.is_init, lhs, &st.locals, 0)
-                    && !st.solver.is_bound(usize::from(var.0))
+                if let Some(target) = self.extract_fast_assign_var_dyn(ctx, st.solver.is_init, lhs, &st.locals, st.solver.enabled_scope_id, 0)
+                    && st.solver.is_dyn_target_unbound(target)
                 {{
                     let set_val = {{
-                        let (sv, cache) = st.solver.split_sv_cache();
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                         self.eval_hir_dyn(ctx, bump, cache, rhs, &sv, false, &mut st.locals, depth)?
                     }};
-                    let elems = set_val.enumerate_slice(ctx.shapes(), bump, *span)?;
-                    for &elem in elems {{
+                    return set_val.for_each_elem(ctx.shapes(), bump, *span, |raw_elem| {{
+                        let elem = if raw_elem.has_lazy_set() {{
+                            raw_elem.canonicalize_finite_lazy_sets(bump, ctx.shapes(), *span)?
+                        }} else {{
+                            raw_elem
+                        }};
                         let mark = st.solver.mark();
-                        st.solver.bind_var(var, elem);
+                        st.solver.bind_dyn_target(target, elem);
                         let keep = cont(st);
                         st.solver.rollback(mark);
-                        if !keep? {{
-                            return Ok(false);
-                        }}
-                    }}
-                    return Ok(true);
+                        keep
+                    }});
                 }}
                 let ok = {{
-                    let (sv, cache) = st.solver.split_sv_cache();
-                    self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(*span)?
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
                 }};
                 if ok {{
                     cont(st)
@@ -3630,7 +7163,8 @@ impl {sname} {{
                         siblings,
                         active_slot,
                         in_prime: false,
-                        memoize: false,
+                        can_unfold: true,
+                        enabled_scope_id,
                         ..
                     }}) => {{
                         if st.solver.depth > MAX_RECURSION_DEPTH {{
@@ -3647,9 +7181,11 @@ impl {sname} {{
                         }};
                         let mut sub = captured.to_vec();
                         if !siblings.is_empty() {{
-                            push_dyn_recursive_siblings(siblings, &captured, false, false, None, active_slot.as_ref().map(|(a, _)| a), &mut sub);
+                            push_dyn_recursive_siblings(siblings, &captured, false, true, false, false, enabled_scope_id, None, active_slot.as_ref().map(|(a, _)| a), &mut sub);
                         }}
                         let mut outer = std::mem::replace(&mut st.locals, sub);
+                        let saved_scope = st.solver.enabled_scope_id;
+                        st.solver.enabled_scope_id = enabled_scope_id;
                         st.solver.depth += 1;
                         let r = self.solve_hir_dyn(st, te, &mut |st2| {{
                             let _pause = active_slot.as_ref().map(|(act, idx)| {{
@@ -3657,11 +7193,15 @@ impl {sname} {{
                                 FastDynPauseActive(&act[*idx])
                             }});
                             std::mem::swap(&mut st2.locals, &mut outer);
+                            let _cur_es = st2.solver.enabled_scope_id;
+                            st2.solver.enabled_scope_id = saved_scope;
                             let keep = cont(st2);
+                            st2.solver.enabled_scope_id = _cur_es;
                             std::mem::swap(&mut st2.locals, &mut outer);
                             keep
                         }});
                         st.solver.depth -= 1;
+                        st.solver.enabled_scope_id = saved_scope;
                         st.locals = outer;
                         return r;
                     }}
@@ -3670,9 +7210,11 @@ impl {sname} {{
                         captured,
                         memo: None,
                         in_prime: false,
+                        enabled_scope_id,
+                        ..
                     }}) => {{
                         let mut locals_slot = std::mem::take(&mut st.locals);
-                        let r = self.dispatch_thunk_act(st.solver, id, captured, *span, &mut |s| {{
+                        let r = self.dispatch_thunk_act(st.solver, id, captured, enabled_scope_id, *span, &mut |s| {{
                             let mut sub_st = FastDynActState {{
                                 solver: s,
                                 locals: std::mem::take(&mut locals_slot),
@@ -3688,8 +7230,9 @@ impl {sname} {{
                 }}
                 let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
                 let ok = {{
-                    let (sv, cache) = st.solver.split_sv_cache();
-                    self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(*span)?
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
                 }};
                 if ok {{
                     cont(st)
@@ -3697,12 +7240,136 @@ impl {sname} {{
                     Ok(true)
                 }}
             }}
+            HirExpr::EnabledVar {{ scope_id, slot, unprimed, span }} => {{
+                let has_ec = {{
+                    let (sv, _) = st.solver.split_sv_cache();
+                    sv.has_enabled_cur(*scope_id)
+                }};
+                if has_ec {{
+                    let ok = {{
+                        let (sv, _) = st.solver.split_sv_cache();
+                        sv.get_enabled_cur(*scope_id, *slot, *span)?.as_bool(*span).map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                    }};
+                    if ok {{
+                        cont(st)
+                    }} else {{
+                        Ok(true)
+                    }}
+                }} else {{
+                    self.solve_hir_dyn(st, unprimed, cont)
+                }}
+            }}
+            HirExpr::EnabledScope {{ scope_id, body, num_vars, .. }} => {{
+                let saved_scope = st.solver.enabled_scope_id.take();
+                let saved_ep = std::mem::replace(
+                    &mut st.solver.enabled_partial,
+                    vec![None; usize::from(*num_vars)],
+                );
+                let saved_et = std::mem::take(&mut st.solver.enabled_trail);
+                st.solver.enabled_scope_id = Some(*scope_id);
+                if !st.solver.is_init {{
+                    st.solver.next_epoch = bump_fast_epoch();
+                }}
+                let res = self.solve_hir_dyn(st, body, cont);
+                st.solver.enabled_scope_id = saved_scope;
+                st.solver.enabled_partial = saved_ep;
+                st.solver.enabled_trail = saved_et;
+                if !st.solver.is_init {{
+                    st.solver.next_epoch = bump_fast_epoch();
+                }}
+                res
+            }}
+            HirExpr::ActionCompose(lhs, rhs, span) => {{
+                if st.solver.is_init {{
+                    return Err(fast_overflow_err(
+                        *span,
+                        "Action composition (\\cdot) is invalid inside Init",
+                    ));
+                }}
+                if st.solver.depth > MAX_RECURSION_DEPTH {{
+                    return Err(fast_depth_err(*span));
+                }}
+                let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                let unprimed = st.solver.unprimed;
+                let saved_enabled_scope = st.solver.enabled_scope_id;
+                let saved_ep_len = st.solver.enabled_partial.len();
+                let saved_enabled_cur = st.solver.enabled_cur.clone();
+                let num_slots = if saved_enabled_scope.is_some() {{
+                    saved_ep_len
+                }} else {{
+                    self.spec.vars.len()
+                }};
+                let mut solver_a = FastActSolver::new(self, ctx, bump, None, false, unprimed);
+                {dyn_ac_copy_a}
+                solver_a.action_frozen = true;
+                solver_a.cur_action = st.solver.cur_action;
+                solver_a.depth = depth + 1;
+                solver_a.enabled_scope_id = saved_enabled_scope;
+                solver_a.enabled_partial = vec![None; saved_ep_len];
+                solver_a.enabled_cur.clone_from(&saved_enabled_cur);
+                let mut st_a = FastDynActState {{
+                    solver: &mut solver_a,
+                    locals: st.locals.clone(),
+                }};
+                let mut outer_err: Option<EvalError> = None;
+                let mut keep_going = true;
+                let mut mid_buf = Vec::with_capacity(num_slots);
+                let res_a = self.solve_hir_dyn(&mut st_a, lhs, &mut |sa| {{
+                    sa.solver.copy_bound_to_vec(&mut mid_buf, *span)?;
+                    let b_locals = st.locals.clone();
+                    let mut solver_b = if let Some(sid) = saved_enabled_scope {{
+                        let mut sb = FastActSolver::new(self, ctx, bump, None, false, unprimed);
+                        {dyn_ac_copy_b}
+                        sb.copy_partial_from(st.solver);
+                        sb.enabled_cur.clone_from(&saved_enabled_cur);
+                        sb.enabled_cur.push((sid, &mid_buf));
+                        sb
+                    }} else {{
+                        let mut sb = FastActSolver::new(self, ctx, bump, None, false, &mid_buf);
+                        sb.copy_partial_from(st.solver);
+                        sb
+                    }};
+                    solver_b.action_frozen = true;
+                    solver_b.cur_action = sa.solver.cur_action;
+                    solver_b.depth = sa.solver.depth;
+                    let mut st_b = FastDynActState {{
+                        solver: &mut solver_b,
+                        locals: b_locals,
+                    }};
+                    let res_b = self.solve_hir_dyn(&mut st_b, rhs, &mut |sb| {{
+                        let mark = st.solver.mark();
+                        st.solver.copy_bound_from(&sb.solver);
+                        let r = cont(st);
+                        st.solver.rollback(mark);
+                        match r {{
+                            Ok(k) => {{
+                                if !k {{
+                                    keep_going = false;
+                                }}
+                                Ok(k)
+                            }}
+                            Err(e) => {{
+                                outer_err = Some(e);
+                                Ok(false)
+                            }}
+                        }}
+                    }});
+                    if let Some(e) = outer_err.take() {{
+                        return Err(e);
+                    }}
+                    res_b?;
+                    Ok(keep_going)
+                }});
+                res_a?;
+                Ok(keep_going)
+            }}
             _ => {{
                 let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
                 let sp = expr.span().unwrap_or_default();
                 let ok = {{
-                    let (sv, cache) = st.solver.split_sv_cache();
-                    self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(sp)?
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, &mut st.locals, depth)?.as_bool(sp).map_err(eistla_ir::EvalError::with_next_spec_eval)?
                 }};
                 if ok {{
                     cont(st)
@@ -3729,7 +7396,7 @@ impl {sname} {{
             HirExpr::Prime(_, psp) | HirExpr::Unchanged(_, psp) => {{
                 Err(fast_overflow_err(*psp, "Nested prime (`''`) is invalid"))
             }}
-            HirExpr::Enabled(_, _) => Ok(()),
+            HirExpr::Enabled(_, _) | HirExpr::EnabledScope {{ .. }} => Ok(()),
             HirExpr::OpCall {{ op, args, span: csp }} => {{
                 for a in args {{
                     self.check_unchanged_no_prime_dyn(ctx, a, *csp, depth, visited)?;
@@ -3809,7 +7476,7 @@ impl {sname} {{
             let (sv, cache) = solver.split_sv_cache();
             self.dispatch_op_fast(ctx, bump, cache, resolved, &sv, true, &[], span, depth)?
         }};
-        cur_v.tla_eq(nxt_v, ctx.shapes(), span)
+        cur_v.tla_expr_eq(nxt_v, ctx.shapes(), span)
     }}
 
     fn apply_unchanged_dyn<'e, 'r, 'c, 's, 'a>(
@@ -3825,7 +7492,7 @@ impl {sname} {{
         if let HirExpr::LocalVar {{ local, .. }} = expr {{
             let bound = locals.iter().rev().find(|(id, _)| id == local).map(|(_, v)| v.clone());
             match bound {{
-                Some(FastDynLocal::Thunk {{ expr: inner, captured, siblings, active_slot, in_prime: false, .. }}) => {{
+                Some(FastDynLocal::Thunk {{ expr: inner, captured, siblings, active_slot, in_prime: false, enabled_scope_id, .. }}) => {{
                     let _active_guard = if let Some((ref act, idx)) = active_slot {{
                         if act[idx].get() {{
                             return Err(fast_depth_err(span));
@@ -3838,16 +7505,23 @@ impl {sname} {{
                     self.check_unchanged_no_prime_dyn(solver.ctx, inner, span, solver.depth + 1, &mut Vec::new())?;
                     let mut sub = captured.to_vec();
                     if !siblings.is_empty() {{
-                        push_dyn_recursive_siblings(siblings, &captured, false, false, None, active_slot.as_ref().map(|(a, _)| a), &mut sub);
+                        push_dyn_recursive_siblings(siblings, &captured, false, false, false, false, enabled_scope_id, None, active_slot.as_ref().map(|(a, _)| a), &mut sub);
                     }}
+                    let saved_scope = solver.enabled_scope_id;
+                    solver.enabled_scope_id = enabled_scope_id;
                     solver.depth += 1;
                     let r = self.apply_unchanged_dyn(solver, inner, &mut sub, span);
                     solver.depth -= 1;
+                    solver.enabled_scope_id = saved_scope;
                     return r;
                 }}
-                Some(FastDynLocal::FastThunk {{ id, captured, in_prime: false, .. }}) => {{
+                Some(FastDynLocal::FastThunk {{ id, captured, in_prime: false, enabled_scope_id, .. }}) => {{
                     let u_mark = solver.mark();
-                    if let Some(ok) = self.fast_thunk_unchanged(solver, id, captured, solver.depth) {{
+                    let saved_scope = solver.enabled_scope_id;
+                    solver.enabled_scope_id = enabled_scope_id;
+                    let ft = self.fast_thunk_unchanged(solver, id, captured, solver.depth)?;
+                    solver.enabled_scope_id = saved_scope;
+                    if let Some(ok) = ft {{
                         return Ok(ok);
                     }}
                     solver.rollback(u_mark);
@@ -3856,14 +7530,48 @@ impl {sname} {{
             }}
         }}
         match expr {{
-            HirExpr::StateVar {{ var, .. }} => Ok(solver.unchanged_var(*var)),
-            HirExpr::Tuple(items, tsp) => {{
-                for it in items {{
-                    if !self.apply_unchanged_dyn(solver, it, locals, *tsp)? {{
-                        return Ok(false);
-                    }}
+            HirExpr::StateVar {{ var, span }} => solver.unchanged_var(*var, *span),
+            HirExpr::EnabledVar {{ scope_id, slot, unprimed, span }} => {{
+                if solver.enabled_scope_id == Some(*scope_id) {{
+                    let (ctx, bump, depth) = (solver.ctx, solver.bump, solver.depth);
+                    let cur_val = {{
+                        let (sv, cache) = solver.split_sv_cache();
+                        self.eval_hir_dyn(ctx, bump, cache, expr, &sv, false, locals, depth)?
+                    }};
+                    solver.unchanged_enabled_slot(*slot, cur_val, *span)
+                }} else {{
+                    self.apply_unchanged_dyn(solver, unprimed, locals, *span)
                 }}
-                Ok(true)
+            }}
+            HirExpr::Tuple(items, tsp) => {{
+                let mut pending: Vec<&HirExpr> = items.iter().collect();
+                loop {{
+                    let mut next_pending: Vec<&HirExpr> = Vec::new();
+                    let mut progress = false;
+                    let mut last_unbound: Option<EvalError> = None;
+                    for it in &pending {{
+                        let item_mark = solver.mark();
+                        match self.apply_unchanged_dyn(solver, it, locals, *tsp) {{
+                            Ok(true) => progress = true,
+                            Ok(false) => return Ok(false),
+                            Err(err)
+                                if matches!(err.kind, EvalErrorKind::UnboundVar {{ .. }}) =>
+                            {{
+                                solver.rollback(item_mark);
+                                last_unbound = Some(err);
+                                next_pending.push(it);
+                            }}
+                            Err(err) => return Err(err),
+                        }}
+                    }}
+                    if next_pending.is_empty() {{
+                        return Ok(true);
+                    }}
+                    if !progress {{
+                        return Err(last_unbound.expect("non-empty pending must record UnboundVar"));
+                    }}
+                    pending = next_pending;
+                }}
             }}
             HirExpr::OpCall {{ op, args, span: csp }} if args.is_empty() => {{
                 let resolved = solver.ctx.resolve_op(*op);
@@ -3882,7 +7590,7 @@ impl {sname} {{
                     let (sv, cache) = solver.split_sv_cache();
                     self.eval_hir_dyn(ctx, bump, cache, expr, &sv, true, locals, depth)?
                 }};
-                cur_v.tla_eq(nxt_v, ctx.shapes(), *csp)
+                cur_v.tla_expr_eq(nxt_v, ctx.shapes(), *csp)
             }}
             _ => {{
                 let (ctx, bump, depth) = (solver.ctx, solver.bump, solver.depth);
@@ -3894,7 +7602,7 @@ impl {sname} {{
                     let (sv, cache) = solver.split_sv_cache();
                     self.eval_hir_dyn(ctx, bump, cache, expr, &sv, true, locals, depth)?
                 }};
-                cur_v.tla_eq(nxt_v, ctx.shapes(), span)
+                cur_v.tla_expr_eq(nxt_v, ctx.shapes(), span)
             }}
         }}
     }}
@@ -3908,12 +7616,54 @@ impl {sname} {{
         idx: usize,
         cont: &mut (dyn FnMut(&mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>) -> EvalResult<bool> + '_),
     ) -> EvalResult<bool> {{
+        let refs: Vec<&'e HirExpr> = items.iter().collect();
+        self.solve_conj_dyn_with_deferred(st, &refs, idx, &[], None, cont)
+    }}
+
+    #[cold]
+    #[inline(never)]
+    fn solve_conj_dyn_with_deferred<'e, 'r, 'c, 's, 'a>(
+        &'e self,
+        st: &mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>,
+        items: &[&'e HirExpr],
+        idx: usize,
+        deferred: &[&'e HirExpr],
+        last_err: Option<EvalError>,
+        cont: &mut (dyn FnMut(&mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>) -> EvalResult<bool> + '_),
+    ) -> EvalResult<bool> {{
         if idx == items.len() {{
-            return cont(st);
+            if deferred.is_empty() {{
+                return cont(st);
+            }}
+            if deferred.len() >= items.len() {{
+                return Err(last_err.expect("deferred non-empty implies error"));
+            }}
+            return self.solve_conj_dyn_with_deferred(st, deferred, 0, &[], None, cont);
         }}
-        self.solve_hir_dyn(st, &items[idx], &mut |st2| {{
-            self.solve_conj_dyn(st2, items, idx + 1, cont)
-        }})
+        let mark = st.solver.mark();
+        let saved_action = st.solver.cur_action;
+        let saved_locals_len = st.locals.len();
+        let mut progressed = false;
+        let mut rest_cont = |st2: &mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>| {{
+            progressed = true;
+            self.solve_conj_dyn_with_deferred(st2, items, idx + 1, deferred, last_err.clone(), cont)
+        }};
+        match self.solve_hir_dyn(st, items[idx], &mut rest_cont) {{
+            Ok(keep) => Ok(keep),
+            Err(err)
+                if !progressed
+                    && matches!(err.kind, EvalErrorKind::UnboundVar {{ .. }})
+                    && (idx + 1 < items.len() || !deferred.is_empty() || items.len() > 1) =>
+            {{
+                st.solver.cur_action = saved_action;
+                st.solver.rollback(mark);
+                st.locals.truncate(saved_locals_len);
+                let mut next_deferred = deferred.to_vec();
+                next_deferred.push(items[idx]);
+                self.solve_conj_dyn_with_deferred(st, items, idx + 1, &next_deferred, Some(err), cont)
+            }}
+            Err(err) => Err(err),
+        }}
     }}
 
     #[cold]
@@ -3932,22 +7682,598 @@ impl {sname} {{
         let b = &binders[idx];
         let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
         let set_val = {{
-            let (sv, cache) = st.solver.split_sv_cache();
+            let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+            let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
             self.eval_hir_dyn(ctx, bump, cache, &b.set, &sv, false, &mut st.locals, depth)?
         }};
-        let elems = set_val.enumerate_slice(ctx.shapes(), bump, b.span)?;
-        for &elem in elems {{
+        set_val.for_each_elem_scoped(ctx.shapes(), bump, b.span, |_, elem| {{
             let saved = st.locals.len();
             let mark = st.solver.mark();
-            dyn_bind_pattern(&b.pattern, elem, b.span, &mut st.locals)?;
-            let keep = self.solve_exists_dyn(st, binders, idx + 1, body, cont);
+            let keep = (|| -> EvalResult<bool> {{
+                dyn_bind_pattern_strict_scoped(&b.pattern, elem, bump, b.span, &mut st.locals)?;
+                self.solve_exists_dyn(st, binders, idx + 1, body, cont)
+            }})();
             st.solver.rollback(mark);
             st.locals.truncate(saved);
-            if !keep? {{
+            keep
+        }})
+    }}
+    #[cold]
+    #[inline(never)]
+    fn solve_forall_dyn<'e, 'r, 'c, 's, 'a>(
+        &'e self,
+        st: &mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>,
+        binders: &'e [Binder],
+        idx: usize,
+        body: &'e HirExpr,
+        cont: &mut (dyn FnMut(&mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>) -> EvalResult<bool> + '_),
+    ) -> EvalResult<bool> {{
+        let mut frontier = vec![st.solver.snapshot_frontier()];
+        let mut scratch = Vec::new();
+        let mut bound_epoch = 0usize;
+        self.solve_forall_dyn_frontier(
+            st,
+            binders,
+            idx,
+            body,
+            &mut frontier,
+            &mut scratch,
+            &mut bound_epoch,
+        )?;
+        for entry in &frontier {{
+            let mark = st.solver.mark();
+            let saved_action = st.solver.cur_action;
+            st.solver.apply_frontier_entry(entry);
+            let res = cont(st);
+            st.solver.cur_action = saved_action;
+            st.solver.rollback(mark);
+            if !res? {{
                 return Ok(false);
             }}
         }}
         Ok(true)
+    }}
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_forall_dyn_frontier<'e, 'r, 'c, 's, 'a>(
+        &'e self,
+        st: &mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>,
+        binders: &'e [Binder],
+        idx: usize,
+        body: &'e HirExpr,
+        frontier: &mut Vec<FastFrontierEntry<'a>>,
+        scratch: &mut Vec<FastFrontierEntry<'a>>,
+        bound_epoch: &mut usize,
+    ) -> EvalResult<bool> {{
+        if idx == binders.len() {{
+            scratch.clear();
+            for entry in frontier.iter() {{
+                let mark = st.solver.mark();
+                let saved_action = st.solver.cur_action;
+                st.solver.apply_frontier_entry(entry);
+                let base_tok = st.solver.frontier_progress_token();
+                let res = self.solve_hir_dyn(st, body, &mut |st2| {{
+                    if st2.solver.frontier_progress_token() != base_tok {{
+                        *bound_epoch = bound_epoch.wrapping_add(1);
+                    }}
+                    scratch.push(st2.solver.snapshot_frontier());
+                    Ok(true)
+                }});
+                st.solver.cur_action = saved_action;
+                st.solver.rollback(mark);
+                res?;
+            }}
+            std::mem::swap(frontier, scratch);
+            return Ok(!frontier.is_empty());
+        }}
+        if idx > 0 && frontier.len() > 1 {{
+            let old_frontier = std::mem::take(frontier);
+            let mut merged = Vec::with_capacity(old_frontier.len());
+            for entry in old_frontier {{
+                let mut sub = vec![entry];
+                let mut sub_scratch = Vec::new();
+                if self.solve_forall_dyn_frontier(
+                    st,
+                    binders,
+                    idx,
+                    body,
+                    &mut sub,
+                    &mut sub_scratch,
+                    bound_epoch,
+                )? {{
+                    merged.extend(sub);
+                }}
+            }}
+            *frontier = merged;
+            return Ok(!frontier.is_empty());
+        }}
+        let b = &binders[idx];
+        let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+        let set_val = {{
+            let mark = st.solver.mark();
+            let saved_action = st.solver.cur_action;
+            if let Some(entry) = frontier.first() {{
+                st.solver.apply_frontier_entry(entry);
+            }}
+            let sv_res = {{
+                let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                self.eval_hir_dyn(ctx, bump, cache, &b.set, &sv, false, &mut st.locals, depth)
+            }};
+            st.solver.cur_action = saved_action;
+            st.solver.rollback(mark);
+            sv_res?
+        }};
+        if !set_val.allows_empty_cross_enum(ctx.shapes(), b.span) {{
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {{
+                    message: "Attempted to enumerate an infinite set".to_owned(),
+                }},
+                b.span,
+            ));
+        }}
+        let can_restore_bump = !st.locals.iter().any(|(_, loc)| !matches!(loc, FastDynLocal::Val(_)));
+        let mut keep_going = true;
+        set_val.for_each_elem_scoped(ctx.shapes(), bump, b.span, |_, elem| {{
+            let bcp = can_restore_bump.then(|| bump.checkpoint());
+            let ce = st.solver.cache_write_epoch();
+            let ee = st.solver.emit_epoch();
+            let pre_epoch = *bound_epoch;
+            let saved = st.locals.len();
+            let res = (|| -> EvalResult<bool> {{
+                dyn_bind_pattern_strict_scoped(&b.pattern, elem, bump, b.span, &mut st.locals)?;
+                self.solve_forall_dyn_frontier(
+                    st,
+                    binders,
+                    idx + 1,
+                    body,
+                    frontier,
+                    scratch,
+                    bound_epoch,
+                )
+            }})();
+            st.locals.truncate(saved);
+            if let Some(bcp) = bcp
+                && res.is_ok()
+                && *bound_epoch == pre_epoch
+                && !bump.is_immortal()
+                && st.solver.cache_write_epoch() == ce
+                && st.solver.emit_epoch() == ee
+            {{
+                // SAFETY: No frontier binding, local memo cell, cache write, or emitted state outlives `bcp`.
+                unsafe {{ bump.restore(bcp); }}
+            }}
+            let ok = res?;
+            if !ok {{
+                keep_going = false;
+            }}
+            Ok(ok)
+        }})?;
+        Ok(keep_going && !frontier.is_empty())
+    }}
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn solve_func_app_dyn<'e, 'r, 'c, 's, 'a>(
+        &'e self,
+        st: &mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>,
+        orig_expr: &'e HirExpr,
+        func: &'e HirExpr,
+        args: &'e [HirExpr],
+        span: Span,
+        cont: &mut (dyn FnMut(&mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>) -> EvalResult<bool> + '_),
+    ) -> EvalResult<bool> {{
+        if st.solver.depth > MAX_RECURSION_DEPTH {{
+            return Err(fast_depth_err(span));
+        }}
+        if !self.expr_may_bind_vars_dyn(func, 0) {{
+            let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+            let ok = {{
+                let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                self.eval_hir_dyn(ctx, bump, cache, orig_expr, &sv, false, &mut st.locals, depth)?
+                    .as_bool(span)
+                    .map_err(eistla_ir::EvalError::with_next_spec_eval)?
+            }};
+            return if ok {{ cont(st) }} else {{ Ok(true) }};
+        }}
+        let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for a in args {{
+            let av = {{
+                let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                self.eval_hir_dyn(ctx, bump, cache, a, &sv, false, &mut st.locals, depth)?
+            }};
+            arg_vals.push(av);
+        }}
+        self.solve_func_app_aval_dyn(st, orig_expr, func, &arg_vals, span, cont)
+    }}
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn solve_func_app_aval_dyn<'e, 'r, 'c, 's, 'a>(
+        &'e self,
+        st: &mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>,
+        orig_expr: &'e HirExpr,
+        func: &'e HirExpr,
+        arg_vals: &[eistla_ir::AVal<'a>],
+        span: Span,
+        cont: &mut (dyn FnMut(&mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>) -> EvalResult<bool> + '_),
+    ) -> EvalResult<bool> {{
+        match func {{
+            HirExpr::FuncCtor {{ binders, body, .. }} => {{
+                self.solve_func_ctor_dyn(st, None, func, binders, body, arg_vals, span, cont)
+            }}
+            HirExpr::RecFunc {{ self_local, binders, body, .. }} => {{
+                self.solve_func_ctor_dyn(st, Some(*self_local), func, binders, body, arg_vals, span, cont)
+            }}
+            HirExpr::OpCall {{ op, args: op_args, span: op_span }} => {{
+                let ctx = st.solver.ctx;
+                let resolved = ctx.resolve_op(*op);
+                let skip = ctx.op_override_skip_args(*op);
+                let eff_args = if skip > 0 {{
+                    if op_args.len() < skip {{
+                        return Err(fast_type_err(*op_span, "Operator arity mismatch"));
+                    }}
+                    &op_args[skip..]
+                }} else {{
+                    op_args.as_slice()
+                }};
+                if ctx.has_op_special_override(resolved) {{
+                    let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                    let ok = {{
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                        self.eval_hir_dyn(ctx, bump, cache, orig_expr, &sv, false, &mut st.locals, depth)?
+                            .as_bool(span)
+                            .map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                    }};
+                    return if ok {{ cont(st) }} else {{ Ok(true) }};
+                }}
+                let def = self.spec.op(resolved);
+                if eff_args.len() != def.params.len() {{
+                    return Err(fast_type_err(*op_span, "Operator arity mismatch").with_frame(def.name.clone(), *op_span));
+                }}
+                if let OpBody::Expr(op_body) = &def.body {{
+                    if eff_args.is_empty() && ctx.op_is_state_or_const(resolved) {{
+                        let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                        let ok = {{
+                            let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                            let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                            self.eval_hir_dyn(ctx, bump, cache, orig_expr, &sv, false, &mut st.locals, depth)?
+                                .as_bool(span)
+                                .map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                        }};
+                        return if ok {{ cont(st) }} else {{ Ok(true) }};
+                    }}
+                    let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                    let mut sub = Vec::with_capacity(def.params.len());
+                    for (p, a) in def.params.iter().zip(eff_args) {{
+                        let d = {{
+                            let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                            let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                            self.eval_arg_dyn(ctx, bump, cache, a, &sv, false, &mut st.locals, depth)?
+                        }};
+                        sub.push((p.local, d));
+                    }}
+                    let saved_action = st.solver.cur_action;
+                    let saved_frozen = st.solver.action_frozen;
+                    if !st.solver.is_init && !st.solver.action_frozen && def.level == OpLevel::Action {{
+                        let sname: &'static str = Box::leak(def.name.clone().into_boxed_str());
+                        st.solver.cur_action = Some((sname, def.span));
+                        eistla_ir::set_tlc_solver_action(Some(eistla_ir::TlcActionInfo {{
+                            name: def.name.clone(),
+                            span: Some(def.span),
+                            context: None,
+                        }}));
+                    }}
+                    let mut outer = std::mem::replace(&mut st.locals, sub);
+                    st.solver.depth += 1;
+                    let res = self.solve_func_app_aval_dyn(st, orig_expr, op_body, arg_vals, span, &mut |st2| {{
+                        std::mem::swap(&mut st2.locals, &mut outer);
+                        let keep = cont(st2);
+                        std::mem::swap(&mut st2.locals, &mut outer);
+                        keep
+                    }}).map_err(|err| err.with_frame(def.name.clone(), *op_span));
+                    st.solver.depth -= 1;
+                    st.locals = outer;
+                    if st.solver.cur_action != saved_action {{
+                        eistla_ir::set_tlc_solver_action(saved_action.map(|(n, sp)| eistla_ir::TlcActionInfo {{
+                            name: n.to_owned(),
+                            span: Some(sp),
+                            context: None,
+                        }}));
+                    }}
+                    st.solver.cur_action = saved_action;
+                    st.solver.action_frozen = saved_frozen;
+                    res
+                }} else {{
+                    let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                    let ok = {{
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                        self.eval_hir_dyn(ctx, bump, cache, orig_expr, &sv, false, &mut st.locals, depth)?
+                            .as_bool(span)
+                            .map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                    }};
+                    if ok {{ cont(st) }} else {{ Ok(true) }}
+                }}
+            }}
+            HirExpr::Let {{ defs, body, .. }} => {{
+                let saved = st.locals.len();
+                let mut i = 0usize;
+                while i < defs.len() {{
+                    let forward_ref = defs[i..].iter().any(|d| defs[i].body.uses_local(d.local));
+                    if defs[i].params.is_empty() && !forward_ref {{
+                        let captured = filter_dyn_locals_for_expr(&defs[i].body, &st.locals);
+                        let (memoize_unprimed, memoize_primed) = if st.solver.is_init {{
+                            (false, false)
+                        }} else {{
+                            let mu = st.solver.sv().has_complete_cur()
+                                && Self::expr_can_memo_dyn(st.solver.ctx, &defs[i].body)
+                                && !captured.iter().any(|(_, b)| matches!(
+                                    b,
+                                    FastDynLocal::Thunk {{ memoize_unprimed: false, .. }}
+                                        | FastDynLocal::Thunk {{ in_prime: true, .. }}
+                                        | FastDynLocal::FastThunk {{ memo: None, .. }}
+                                        | FastDynLocal::FastThunk {{ in_prime: true, .. }}
+                                ));
+                            let mp = st.solver.sv().cur_epoch() != 0
+                                && Self::expr_can_memo_primed_dyn(st.solver.ctx, &defs[i].body)
+                                && !captured.iter().any(|(_, b)| matches!(
+                                    b,
+                                    FastDynLocal::Thunk {{ memoize_primed: false, .. }}
+                                        | FastDynLocal::FastThunk {{ memo: None, primed_memo: None, .. }}
+                                ));
+                            (mu, mp)
+                        }};
+                        st.locals.push((defs[i].local, FastDynLocal::Thunk {{
+                            expr: &defs[i].body,
+                            captured,
+                            siblings: &[],
+                            shared_memos: None,
+                            active_slot: None,
+                            in_prime: false,
+                            can_unfold: true,
+                            memoize_unprimed,
+                            memoize_primed,
+                            enabled_scope_id: st.solver.enabled_scope_id,
+                            memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                            primed_memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                        }}));
+                        i += 1;
+                    }} else {{
+                        let end = LocalOpDef::mutual_group_end(defs, i);
+                        if end - i >= 2 || (end - i == 1 && defs[i].params.is_empty()) {{
+                            let base = std::rc::Rc::from(st.locals.as_slice());
+                            push_dyn_recursive_siblings(&defs[i..end], &base, false, true, false, !st.solver.is_init, st.solver.enabled_scope_id, None, None, &mut st.locals);
+                        }} else {{
+                            let captured = st.locals.clone();
+                            st.locals.push((defs[i].local, FastDynLocal::Call(FastDynCall::LocalOp {{
+                                def: &defs[i],
+                                captured,
+                                siblings: &[],
+                                shared_memos: None,
+                                shared_active: None,
+                            }})));
+                        }}
+                        i = end;
+                    }}
+                }}
+                let res = self.solve_func_app_aval_dyn(st, orig_expr, body, arg_vals, span, cont);
+                st.locals.truncate(saved);
+                res
+            }}
+            HirExpr::LocalVar {{ local, .. }} => {{
+                let found = st.locals.iter().rev().find(|(id, _)| id == local).map(|(_, v)| v.clone());
+                if let Some(FastDynLocal::Thunk {{ expr: te, captured, siblings, active_slot, in_prime: false, can_unfold: true, enabled_scope_id, .. }}) = found {{
+                    let _active_guard = if let Some((ref act, idx)) = active_slot {{
+                        if act[idx].get() {{
+                            return Err(fast_depth_err(span));
+                        }}
+                        act[idx].set(true);
+                        Some(FastDynActiveGuard(&act[idx]))
+                    }} else {{
+                        None
+                    }};
+                    let mut sub = captured.to_vec();
+                    if !siblings.is_empty() {{
+                        push_dyn_recursive_siblings(siblings, &captured, false, true, false, false, enabled_scope_id, None, active_slot.as_ref().map(|(a, _)| a), &mut sub);
+                    }}
+                    let mut outer = std::mem::replace(&mut st.locals, sub);
+                    let saved_scope = st.solver.enabled_scope_id;
+                    st.solver.enabled_scope_id = enabled_scope_id;
+                    st.solver.depth += 1;
+                    let r = self.solve_func_app_aval_dyn(st, orig_expr, te, arg_vals, span, &mut |st2| {{
+                        let _pause = active_slot.as_ref().map(|(act, idx)| {{
+                            act[*idx].set(false);
+                            FastDynPauseActive(&act[*idx])
+                        }});
+                        std::mem::swap(&mut st2.locals, &mut outer);
+                        let _cur_es = st2.solver.enabled_scope_id;
+                        st2.solver.enabled_scope_id = saved_scope;
+                        let keep = cont(st2);
+                        st2.solver.enabled_scope_id = _cur_es;
+                        std::mem::swap(&mut st2.locals, &mut outer);
+                        keep
+                    }});
+                    st.solver.depth -= 1;
+                    st.solver.enabled_scope_id = saved_scope;
+                    st.locals = outer;
+                    return r;
+                }}
+                let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                let ok = {{
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, orig_expr, &sv, false, &mut st.locals, depth)?
+                        .as_bool(span)
+                        .map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                }};
+                if ok {{ cont(st) }} else {{ Ok(true) }}
+            }}
+            HirExpr::If {{ cond, then_br, else_br, span: if_span }} => {{
+                let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                let flag = {{
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, cond, &sv, false, &mut st.locals, depth)?
+                        .as_bool(*if_span)
+                        .map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                }};
+                let saved_frozen = st.solver.action_frozen;
+                st.solver.action_frozen = true;
+                let branch = if flag {{ then_br }} else {{ else_br }};
+                let res = self.solve_func_app_aval_dyn(st, orig_expr, branch, arg_vals, span, cont);
+                st.solver.action_frozen = saved_frozen;
+                res
+            }}
+            HirExpr::Case {{ arms, other, span: case_span }} => {{
+                let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                for (c, b) in arms {{
+                    let flag = {{
+                        let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                        let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                        self.eval_hir_dyn(ctx, bump, cache, c, &sv, false, &mut st.locals, depth)?
+                            .as_bool(*case_span)
+                            .map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                    }};
+                    if flag {{
+                        let saved_frozen = st.solver.action_frozen;
+                        st.solver.action_frozen = true;
+                        let res = self.solve_func_app_aval_dyn(st, orig_expr, b, arg_vals, span, cont);
+                        st.solver.action_frozen = saved_frozen;
+                        return res;
+                    }}
+                }}
+                if let Some(o) = other {{
+                    let saved_frozen = st.solver.action_frozen;
+                    st.solver.action_frozen = true;
+                    let res = self.solve_func_app_aval_dyn(st, orig_expr, o, arg_vals, span, cont);
+                    st.solver.action_frozen = saved_frozen;
+                    res
+                }} else {{
+                    Err(fast_overflow_err(*case_span, "CASE expression had no matching arm and no OTHER"))
+                }}
+            }}
+            _ => {{
+                let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+                let ok = {{
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, orig_expr, &sv, false, &mut st.locals, depth)?
+                        .as_bool(span)
+                        .map_err(eistla_ir::EvalError::with_next_spec_eval)?
+                }};
+                if ok {{ cont(st) }} else {{ Ok(true) }}
+            }}
+        }}
+    }}
+    #[allow(clippy::too_many_arguments)]
+    fn solve_func_ctor_dyn<'e, 'r, 'c, 's, 'a>(
+        &'e self,
+        st: &mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>,
+        self_local: Option<LocalId>,
+        func_expr: &'e HirExpr,
+        binders: &'e [Binder],
+        body: &'e HirExpr,
+        arg_vals: &[eistla_ir::AVal<'a>],
+        span: Span,
+        cont: &mut (dyn FnMut(&mut FastDynActState<'_, 'e, 'r, 'c, 's, 'a>) -> EvalResult<bool> + '_),
+    ) -> EvalResult<bool> {{
+        let (ctx, bump, depth) = (st.solver.ctx, st.solver.bump, st.solver.depth);
+        let single_key: [eistla_ir::AVal<'a>; 1];
+        let key_slice: &[eistla_ir::AVal<'a>] = if binders.len() == 1 {{
+            let k = if arg_vals.len() == 1 {{
+                arg_vals[0]
+            }} else {{
+                eistla_ir::AVal::make_seq(arg_vals, bump)
+            }};
+            single_key = [k];
+            &single_key
+        }} else if arg_vals.len() == binders.len() {{
+            arg_vals
+        }} else if arg_vals.len() == 1 {{
+            if let Ok(elems) = arg_vals[0].str_or_seq_elements(bump, ctx.intern(), span) && elems.len() == binders.len() {{
+                elems
+            }} else {{
+                return Err(fast_overflow_err(span, "Key not in function domain").with_next_spec_eval());
+            }}
+        }} else {{
+            return Err(fast_overflow_err(span, "Key not in function domain").with_next_spec_eval());
+        }};
+        let saved = st.locals.len();
+        if let Some(slid) = self_local && body.uses_local(slid) {{
+            let captured = filter_dyn_locals_for_expr(func_expr, &st.locals);
+            st.locals.push((slid, FastDynLocal::Thunk {{
+                expr: func_expr,
+                captured,
+                siblings: &[],
+                shared_memos: None,
+                active_slot: None,
+                in_prime: false,
+                can_unfold: false,
+                memoize_unprimed: false,
+                memoize_primed: false,
+                enabled_scope_id: st.solver.enabled_scope_id,
+                memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+                primed_memo: std::rc::Rc::new(std::cell::Cell::new(None)),
+            }}));
+        }}
+        let res = (|| {{
+            for (b, &key_val) in binders.iter().zip(key_slice.iter()) {{
+                let set_val = {{
+                    let (sv, cache, _init_v) = st.solver.split_sv_cache_and_init();
+                    let _init_g = _init_v.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
+                    self.eval_hir_dyn(ctx, bump, cache, &b.set, &sv, false, &mut st.locals, depth)?
+                }};
+                set_val.ensure_is_set(b.span)?;
+                if !set_val.contains_expr(key_val, ctx.shapes(), bump, span)? {{
+                    return Err(fast_overflow_err(span, "Key not in function domain").with_next_spec_eval());
+                }}
+                dyn_bind_pattern(&b.pattern, key_val, b.span, &mut st.locals)?;
+            }}
+            self.solve_hir_dyn(st, body, cont)
+        }})();
+        st.locals.truncate(saved);
+        res
+    }}
+    fn expr_may_bind_vars_dyn(&self, expr: &HirExpr, depth: usize) -> bool {{
+        if depth > 64 {{
+            return true;
+        }}
+        match expr {{
+            HirExpr::BinOp {{ op: BinOp::Eq | BinOp::In, .. }}
+            | HirExpr::Unchanged(_, _)
+            | HirExpr::EnabledScope {{ .. }}
+            | HirExpr::LocalVar {{ .. }}
+            | HirExpr::LocalCall {{ .. }} => true,
+            HirExpr::FuncCtor {{ body, .. }} | HirExpr::RecFunc {{ body, .. }} => {{
+                self.expr_may_bind_vars_dyn(body, depth + 1)
+            }}
+            HirExpr::FuncApp {{ func, args, .. }} => {{
+                self.expr_may_bind_vars_dyn(func, depth + 1)
+                    || args.iter().any(|a| self.expr_may_bind_vars_dyn(a, depth + 1))
+            }}
+            HirExpr::OpCall {{ op, args, .. }} => {{
+                args.iter().any(|a| self.expr_may_bind_vars_dyn(a, depth + 1))
+                    || matches!(&self.spec.op(*op).body, OpBody::Expr(b) if self.expr_may_bind_vars_dyn(b, depth + 1))
+            }}
+            HirExpr::And(items, _) | HirExpr::Or(items, _) => {{
+                items.iter().any(|x| self.expr_may_bind_vars_dyn(x, depth + 1))
+            }}
+            HirExpr::Exists {{ body, .. }}
+            | HirExpr::Forall {{ body, .. }}
+            | HirExpr::Let {{ body, .. }}
+            | HirExpr::Implies(_, body, _) => self.expr_may_bind_vars_dyn(body, depth + 1),
+            HirExpr::If {{ then_br, else_br, .. }} => {{
+                self.expr_may_bind_vars_dyn(then_br, depth + 1)
+                    || self.expr_may_bind_vars_dyn(else_br, depth + 1)
+            }}
+            HirExpr::Case {{ arms, other, .. }} => {{
+                arms.iter().any(|(_, b)| self.expr_may_bind_vars_dyn(b, depth + 1))
+                    || other.as_ref().is_some_and(|o| self.expr_may_bind_vars_dyn(o, depth + 1))
+            }}
+            _ => false,
+        }}
     }}
     #[allow(dead_code)]
     #[allow(clippy::only_used_in_recursion)]
@@ -3956,24 +8282,38 @@ impl {sname} {{
         ctx: &eistla_runtime::FastEvalCtx<'_>,
         expr: &HirExpr,
         locals: &[(LocalId, FastDynLocal<'_, '_>)],
+        enabled_scope_id: Option<u32>,
         depth: usize,
-    ) -> Option<VarId> {{
+    ) -> Option<FastDynAssignTarget> {{
         if depth > MAX_RECURSION_DEPTH {{
             return None;
         }}
         match expr {{
-            HirExpr::StateVar {{ var, .. }} => Some(*var),
+            HirExpr::StateVar {{ var, .. }} => {{
+                if enabled_scope_id.is_none() {{
+                    Some(FastDynAssignTarget::SpecVar(*var))
+                }} else {{
+                    None
+                }}
+            }}
+            HirExpr::EnabledVar {{ scope_id, slot, unprimed, .. }} => {{
+                if enabled_scope_id == Some(*scope_id) {{
+                    Some(FastDynAssignTarget::EnabledSlot(*scope_id, *slot))
+                }} else {{
+                    self.resolve_state_var_dyn(ctx, unprimed, locals, enabled_scope_id, depth + 1)
+                }}
+            }}
             HirExpr::OpCall {{ op, args, .. }} if args.is_empty() => {{
                 let resolved = ctx.resolve_op(*op);
                 if let OpBody::Expr(inner) = &self.spec.op(resolved).body {{
-                    self.resolve_state_var_dyn(ctx, inner, &[], depth + 1)
+                    self.resolve_state_var_dyn(ctx, inner, &[], enabled_scope_id, depth + 1)
                 }} else {{
                     None
                 }}
             }}
             HirExpr::LocalVar {{ local, .. }} => {{
                 match locals.iter().rev().find(|(id, _)| id == local).map(|(_, v)| v) {{
-                    Some(FastDynLocal::Thunk {{ expr: inner, captured, siblings, active_slot, in_prime: false, .. }}) => {{
+                    Some(FastDynLocal::Thunk {{ expr: inner, captured, siblings, active_slot, in_prime: false, enabled_scope_id: thunk_scope, .. }}) => {{
                         let _active_guard = if let Some((act, idx)) = active_slot {{
                             if act[*idx].get() {{
                                 return None;
@@ -3984,17 +8324,21 @@ impl {sname} {{
                             None
                         }};
                         if siblings.is_empty() {{
-                            self.resolve_state_var_dyn(ctx, inner, captured, depth + 1)
+                            self.resolve_state_var_dyn(ctx, inner, captured, *thunk_scope, depth + 1)
                         }} else {{
                             let mut sub = captured.to_vec();
-                            push_dyn_recursive_siblings(siblings, captured, false, false, None, active_slot.as_ref().map(|(a, _)| a), &mut sub);
-                            self.resolve_state_var_dyn(ctx, inner, &sub, depth + 1)
+                            push_dyn_recursive_siblings(siblings, captured, false, false, false, false, *thunk_scope, None, active_slot.as_ref().map(|(a, _)| a), &mut sub);
+                            self.resolve_state_var_dyn(ctx, inner, &sub, *thunk_scope, depth + 1)
                         }}
                     }}
-                    Some(FastDynLocal::FastThunk {{ id, captured, in_prime: false, .. }}) => {{
-                        match self.fast_thunk_var(*id, captured, 0) {{
-                            Some((v, false)) => Some(v),
-                            _ => None,
+                    Some(FastDynLocal::FastThunk {{ id, captured, in_prime: false, enabled_scope_id: thunk_scope, .. }}) => {{
+                        if thunk_scope.is_none() {{
+                            match self.fast_thunk_var(*id, captured, 0) {{
+                                Some((v, false)) => Some(FastDynAssignTarget::SpecVar(v)),
+                                _ => None,
+                            }}
+                        }} else {{
+                            None
                         }}
                     }}
                     _ => None,
@@ -4012,27 +8356,31 @@ impl {sname} {{
         is_init: bool,
         expr: &HirExpr,
         locals: &[(LocalId, FastDynLocal<'_, '_>)],
+        enabled_scope_id: Option<u32>,
         depth: usize,
-    ) -> Option<VarId> {{
+    ) -> Option<FastDynAssignTarget> {{
         if depth > MAX_RECURSION_DEPTH {{
             return None;
         }}
         if is_init {{
-            self.resolve_state_var_dyn(ctx, expr, locals, depth)
+            self.resolve_state_var_dyn(ctx, expr, locals, enabled_scope_id, depth)
         }} else {{
             match expr {{
-                HirExpr::Prime(inner, _) => self.resolve_state_var_dyn(ctx, inner, locals, depth),
+                HirExpr::Prime(inner, _) => self.resolve_state_var_dyn(ctx, inner, locals, enabled_scope_id, depth),
+                HirExpr::EnabledVar {{ scope_id, unprimed, .. }} if enabled_scope_id != Some(*scope_id) => {{
+                    self.extract_fast_assign_var_dyn(ctx, false, unprimed, locals, enabled_scope_id, depth)
+                }}
                 HirExpr::OpCall {{ op, args, .. }} if args.is_empty() => {{
                     let resolved = ctx.resolve_op(*op);
                     if let OpBody::Expr(inner) = &self.spec.op(resolved).body {{
-                        self.extract_fast_assign_var_dyn(ctx, false, inner, &[], depth + 1)
+                        self.extract_fast_assign_var_dyn(ctx, false, inner, &[], enabled_scope_id, depth + 1)
                     }} else {{
                         None
                     }}
                 }}
                 HirExpr::LocalVar {{ local, .. }} => {{
                     match locals.iter().rev().find(|(id, _)| id == local).map(|(_, v)| v) {{
-                        Some(FastDynLocal::Thunk {{ expr: inner, captured, siblings, active_slot, in_prime, .. }}) => {{
+                        Some(FastDynLocal::Thunk {{ expr: inner, captured, siblings, active_slot, in_prime, enabled_scope_id: thunk_scope, .. }}) => {{
                             let _active_guard = if let Some((act, idx)) = active_slot {{
                                 if act[*idx].get() {{
                                     return None;
@@ -4044,24 +8392,30 @@ impl {sname} {{
                             }};
                             if siblings.is_empty() {{
                                 if *in_prime {{
-                                    self.resolve_state_var_dyn(ctx, inner, captured, depth + 1)
+                                    self.resolve_state_var_dyn(ctx, inner, captured, *thunk_scope, depth + 1)
                                 }} else {{
-                                    self.extract_fast_assign_var_dyn(ctx, false, inner, captured, depth + 1)
+                                    self.extract_fast_assign_var_dyn(ctx, false, inner, captured, *thunk_scope, depth + 1)
                                 }}
                             }} else {{
                                 let mut sub = captured.to_vec();
-                                push_dyn_recursive_siblings(siblings, captured, false, false, None, active_slot.as_ref().map(|(a, _)| a), &mut sub);
+                                push_dyn_recursive_siblings(siblings, captured, false, false, false, false, *thunk_scope, None, active_slot.as_ref().map(|(a, _)| a), &mut sub);
                                 if *in_prime {{
-                                    self.resolve_state_var_dyn(ctx, inner, &sub, depth + 1)
+                                    self.resolve_state_var_dyn(ctx, inner, &sub, *thunk_scope, depth + 1)
                                 }} else {{
-                                    self.extract_fast_assign_var_dyn(ctx, false, inner, &sub, depth + 1)
+                                    self.extract_fast_assign_var_dyn(ctx, false, inner, &sub, *thunk_scope, depth + 1)
                                 }}
                             }}
                         }}
-                        Some(FastDynLocal::FastThunk {{ id, captured, in_prime, .. }}) => {{
-                            match self.fast_thunk_var(*id, captured, 0) {{
-                                Some((v, inner_p)) if *in_prime != inner_p => Some(v),
-                                _ => None,
+                        Some(FastDynLocal::FastThunk {{ id, captured, in_prime, enabled_scope_id: thunk_scope, .. }}) => {{
+                            if thunk_scope.is_none() {{
+                                match self.fast_thunk_var(*id, captured, 0) {{
+                                    Some((v, inner_p)) if *in_prime != inner_p => {{
+                                        Some(FastDynAssignTarget::SpecVar(v))
+                                    }}
+                                    _ => None,
+                                }}
+                            }} else {{
+                                None
                             }}
                         }}
                         _ => None,
@@ -4075,80 +8429,69 @@ impl {sname} {{
 
 #[allow(dead_code)]
 #[inline]
-fn infer_fast_action_label(
-    spec: &CompiledSpec,
-    ctx: &eistla_runtime::FastEvalCtx<'_>,
-    expr: &HirExpr,
-) -> Option<(&'static str, Span)> {{
-    match expr {{
-        HirExpr::OpCall {{ op, .. }} => {{
-            let resolved = ctx.resolve_op(*op);
-            let def = spec.op(resolved);
-            if def.level == OpLevel::Action {{
-                fast_op_name_span(resolved)
-            }} else {{
-                None
-            }}
-        }}
-        HirExpr::Exists {{ body, .. }} | HirExpr::Let {{ body, .. }} => {{
-            infer_fast_action_label(spec, ctx, body)
-        }}
-        HirExpr::And(items, _) => items.iter().find_map(|e| infer_fast_action_label(spec, ctx, e)),
-        _ => None,
-    }}
-}}
-
-#[allow(dead_code)]
-#[inline]
 fn eval_binop_aval<'a>(
     op: BinOp,
     l: eistla_ir::AVal<'a>,
     r: eistla_ir::AVal<'a>,
-    shapes: &eistla_ir::aval::ShapeTable,
+    ctx: &eistla_runtime::FastEvalCtx<'_>,
     bump: &'a eistla_ir::Bump,
     span: Span,
 ) -> EvalResult<eistla_ir::AVal<'a>> {{
+    let shapes = ctx.shapes();
     match op {{
-        BinOp::Eq => l.tla_eq(r, shapes, span).map(eistla_ir::AVal::bool_val),
-        BinOp::Neq => l.tla_eq(r, shapes, span).map(|b| eistla_ir::AVal::bool_val(!b)),
+        BinOp::Eq => l.tla_expr_eq(r, shapes, span).map(eistla_ir::AVal::bool_val),
+        BinOp::Neq => l.tla_expr_eq(r, shapes, span).map(|b| eistla_ir::AVal::bool_val(!b)),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {{
-            let a = l.as_int(span)?;
-            let b = r.as_int(span)?;
-            let res = match op {{
-                BinOp::Lt => a < b,
-                BinOp::Le => a <= b,
-                BinOp::Gt => a > b,
-                BinOp::Ge => a >= b,
-                _ => unreachable!(),
-            }};
-            Ok(eistla_ir::AVal::bool_val(res))
+            if let (Ok(a), Ok(b)) = (l.as_int(span), r.as_int(span)) {{
+                let res = match op {{
+                    BinOp::Lt => a < b,
+                    BinOp::Le => a <= b,
+                    BinOp::Gt => a > b,
+                    BinOp::Ge => a >= b,
+                    _ => unreachable!(),
+                }};
+                Ok(eistla_ir::AVal::bool_val(res))
+            }} else {{
+                l.arith_cmp(op, r, span).map(eistla_ir::AVal::bool_val)
+            }}
         }}
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::IntDiv | BinOp::Mod | BinOp::Pow => {{
-            let a = l.as_int(span)?;
-            let b = r.as_int(span)?;
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Pow => {{
+            if let (Ok(a), Ok(b)) = (l.as_int(span), r.as_int(span)) {{
+                let res = match op {{
+                    BinOp::Add => a.checked_add(b).ok_or_else(|| fast_overflow_err(span, "Integer overflow in addition"))?,
+                    BinOp::Sub => a.checked_sub(b).ok_or_else(|| fast_overflow_err(span, "Integer overflow in subtraction"))?,
+                    BinOp::Mul => a.checked_mul(b).ok_or_else(|| fast_overflow_err(span, "Integer overflow in multiplication"))?,
+                    BinOp::Pow => fast_pow(a, b, span)?,
+                    _ => unreachable!(),
+                }};
+                Ok(eistla_ir::AVal::int(res))
+            }} else {{
+                l.arith_binop(op, r, bump, span)
+            }}
+        }}
+        BinOp::RealDiv => l.arith_binop(BinOp::RealDiv, r, bump, span),
+        BinOp::IntDiv | BinOp::Mod => {{
+            let a = l.as_int(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
+            let b = r.as_int(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
             let res = match op {{
-                BinOp::Add => a.checked_add(b).ok_or_else(|| fast_overflow_err(span, "Integer overflow in addition"))?,
-                BinOp::Sub => a.checked_sub(b).ok_or_else(|| fast_overflow_err(span, "Integer overflow in subtraction"))?,
-                BinOp::Mul => a.checked_mul(b).ok_or_else(|| fast_overflow_err(span, "Integer overflow in multiplication"))?,
                 BinOp::IntDiv => floor_div(a, b, span)?,
                 BinOp::Mod => tla_mod(a, b, span)?,
-                BinOp::Pow => fast_pow(a, b, span)?,
                 _ => unreachable!(),
             }};
             Ok(eistla_ir::AVal::int(res))
         }}
         BinOp::Range => {{
-            let lo = l.as_int(span)?;
-            let hi = r.as_int(span)?;
+            let lo = l.as_int(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
+            let hi = r.as_int(span).map_err(eistla_ir::EvalError::with_next_spec_eval)?;
             Ok(eistla_ir::AVal::make_int_range(lo, hi, bump))
         }}
-        BinOp::In => Ok(eistla_ir::AVal::bool_val(r.contains_fast(l, shapes, bump, span)?)),
-        BinOp::NotIn => Ok(eistla_ir::AVal::bool_val(!r.contains_fast(l, shapes, bump, span)?)),
-        BinOp::Subseteq => Ok(eistla_ir::AVal::bool_val(l.is_subset_of(r, shapes, bump, span)?)),
-        BinOp::Union => l.union(r, shapes, bump, span),
-        BinOp::Intersect => l.intersect(r, shapes, bump, span),
-        BinOp::SetDiff => l.set_diff(r, shapes, bump, span),
-        BinOp::Concat => l.seq_concat(r, bump, span),
+        BinOp::In => Ok(eistla_ir::AVal::bool_val(r.contains_expr(l, shapes, bump, span)?)),
+        BinOp::NotIn => Ok(eistla_ir::AVal::bool_val(!r.contains_expr(l, shapes, bump, span)?)),
+        BinOp::Subseteq => Ok(eistla_ir::AVal::bool_val(l.is_subset_of_expr(r, shapes, bump, span)?)),
+        BinOp::Union => l.union_expr(r, shapes, bump, span),
+        BinOp::Intersect => l.intersect_expr(r, shapes, bump, span),
+        BinOp::SetDiff => l.set_diff_expr(r, shapes, bump, span),
+        BinOp::Concat => l.str_or_seq_concat(r, bump, ctx.intern(), span),
         BinOp::MapTo => eistla_ir::AVal::make_func(&[(l, r)], shapes, bump, span),
         BinOp::FuncCombine => l.func_combine(r, shapes, bump, span),
     }}
@@ -4427,7 +8770,7 @@ fn eval_binop_aval<'a>(
             );
             let _ = writeln!(
                 self.out,
-                "    let _ok = {{ let (_sv, _ca) = solver.split_sv_cache(); fast_closure_{cid}(_eval, _ctx, _bump, _ca, &_sv, false, captured, args, {}, _d + 1)?.as_bool(span)? }};",
+                "    let _ok = {{ let (_sv, _ca, _iv) = solver.split_sv_cache_and_init(); let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v)); fast_closure_{cid}(_eval, _ctx, _bump, _ca, &_sv, false, captured, args, {}, _d + 1)?.as_bool(span)? }};",
                 span_expr(c.span)
             );
             let _ = writeln!(
@@ -4533,12 +8876,32 @@ impl {sname} {{
     ) -> EvalResult<eistla_ir::AVal<'a>> {{
         match val {{
             FastVal::Val(v) => Ok(v),
-            FastVal::Thunk {{ id, captured, memo, in_prime: tip }} => {{
+            FastVal::Thunk {{ id, captured, memo, primed_memo, in_prime: tip, enabled_scope_id }} => {{
                 let eff_in_prime = in_prime || tip;
-                let can_memo = !eff_in_prime && sv.has_complete_cur();
-                if can_memo
+                let eff_sv = if sv.enabled_next.is_some_and(|(sid, _)| enabled_scope_id != Some(sid)) {{
+                    sv.with_enabled_next(None)
+                }} else {{
+                    *sv
+                }};
+                let sv_scope = eff_sv.enabled_next.map(|(sid, _)| sid);
+                let use_unprimed = !eff_in_prime && memo.is_some() && eff_sv.cur_epoch() != 0;
+                let use_primed = !use_unprimed
+                    && primed_memo.is_some()
+                    && eff_sv.cur_epoch() != 0
+                    && eff_sv.next_epoch() != 0;
+                if use_unprimed
                     && let Some(cell) = memo
-                    && let Some(cached) = cell.get()
+                    && let Some((ce, cached)) = cell.get()
+                    && ce == eff_sv.cur_epoch()
+                {{
+                    return Ok(cached);
+                }}
+                if use_primed
+                    && let Some(pcell) = primed_memo
+                    && let Some((ce, ne, es, cached)) = pcell.get()
+                    && ce == eff_sv.cur_epoch()
+                    && ne == eff_sv.next_epoch()
+                    && es == sv_scope
                 {{
                     return Ok(cached);
                 }}
@@ -4549,7 +8912,7 @@ impl {sname} {{
                 let b = Self::cgu_bucket(cid);
                 let _ = writeln!(
                     self.out,
-                    "                    {cid} => cgu_{b}::fast_closure_{cid}(self, ctx, bump, cache, sv, eff_in_prime, captured, &[], span, depth + 1)?,"
+                    "                    {cid} => cgu_{b}::fast_closure_{cid}(self, ctx, bump, cache, &eff_sv, eff_in_prime, captured, &[], span, depth + 1)?,"
                 );
             }
         }
@@ -4557,10 +8920,15 @@ impl {sname} {{
             self.out,
             r#"                    _ => return Err(fast_overflow_err(span, "Unknown thunk closure id")),
                 }};
-                if can_memo
+                if use_unprimed
+                    && eff_sv.has_complete_cur()
                     && let Some(cell) = memo
                 {{
-                    cell.set(Some(v));
+                    cell.set(Some((eff_sv.cur_epoch(), v)));
+                }} else if use_primed
+                    && let Some(pcell) = primed_memo
+                {{
+                    pcell.set(Some((eff_sv.cur_epoch(), eff_sv.next_epoch(), sv_scope, v)));
                 }}
                 Ok(v)
             }},
@@ -4636,9 +9004,9 @@ impl {sname} {{
         id: usize,
         captured: &'a [(LocalId, FastVal<'a>)],
         depth: usize,
-    ) -> Option<bool> {{
+    ) -> EvalResult<Option<bool>> {{
         if depth > MAX_RECURSION_DEPTH {{
-            return None;
+            return Ok(None);
         }}
         match id {{"
         );
@@ -4646,12 +9014,12 @@ impl {sname} {{
             if self.closures[cid].is_thunk
                 && let Some(expr_str) = emit_thunk_unchanged_expr(self.closures[cid].body)
             {
-                let _ = writeln!(self.out, "            {cid} => Some({expr_str}),");
+                let _ = writeln!(self.out, "            {cid} => Ok(Some({expr_str})),");
             }
         }
         let _ = writeln!(
             self.out,
-            r"            _ => None,
+            r"            _ => Ok(None),
         }}
     }}
 
@@ -4670,10 +9038,276 @@ impl {sname} {{
         }
         let _ = writeln!(
             self.out,
-            r"            _ => None,
+            r#"            _ => None,
         }}
     }}
 
+    #[allow(dead_code, unused_variables, clippy::only_used_in_recursion, clippy::match_single_binding, clippy::too_many_arguments, clippy::type_complexity)]
+    fn fast_val_to_set_pred_capture<'a>(
+        &self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        val: FastVal<'a>,
+        in_prime: bool,
+        span: Span,
+        depth: usize,
+        memo: &mut std::collections::HashMap<(u8, usize, usize, usize, bool, Option<u32>), eistla_runtime::SetPredCapture>,
+    ) -> EvalResult<eistla_runtime::SetPredCapture> {{
+        if depth > 4096 {{
+            return Err(fast_overflow_err(span, "Maximum capture nesting depth exceeded in SetFilter"));
+        }}
+        match val {{
+            FastVal::Val(v) => Ok(eistla_runtime::SetPredCapture::Val(v.to_value(ctx.shapes()))),
+            FastVal::Callable(FastCallable::Op(op)) => {{
+                Ok(eistla_runtime::SetPredCapture::OpRef(ctx.resolve_op(op)))
+            }}
+            FastVal::Thunk {{ id, captured, in_prime: tip, enabled_scope_id, .. }} => {{
+                let eff_prime = in_prime || tip;
+                let key = (0u8, id, captured.as_ptr() as usize, captured.len(), eff_prime, enabled_scope_id);
+                if let Some(hit) = memo.get(&key) {{
+                    return Ok(hit.clone());
+                }}
+                let res: EvalResult<eistla_runtime::SetPredCapture> = match id {{"#
+        );
+        let need_set_pred_captures = !self.set_filter_ids.is_empty()
+            || !self.func_ctor_ids.is_empty()
+            || !self.rec_func_ids.is_empty();
+        if need_set_pred_captures {
+            for &cid in &emitted {
+                let c = &self.closures[cid];
+                if !c.is_thunk {
+                    continue;
+                }
+                let bytes = c.body.to_bytes();
+                let memo_lit = self.expr_can_memo_set_pred_thunk(c.body);
+                let _ = write!(
+                    self.out,
+                    "                {cid} => {{ let mut caps = Vec::with_capacity(captured.len()); for &(lid, cv) in captured {{ caps.push((lid, self.fast_val_to_set_pred_capture(ctx, cv, eff_prime, span, depth + 1, memo)?)); }} Ok(eistla_runtime::SetPredCapture::Thunk(std::sync::Arc::new(eistla_runtime::SetPredThunk {{ expr: eistla_ir::HirExpr::from_bytes(&["
+                );
+                for b in &bytes {
+                    let _ = write!(self.out, "{b}u8, ");
+                }
+                let _ = writeln!(
+                    self.out,
+                    "]), siblings: Vec::new(), in_prime: eff_prime, memoize: {memo_lit}, enabled_scope_id, captured: caps }}))) }},"
+                );
+            }
+        }
+        let _ = writeln!(
+            self.out,
+            r#"                _ => Err(fast_overflow_err(span, "Unknown thunk id in SetPredCapture")),
+            }};
+                if let Ok(ref cap) = res {{
+                    memo.insert(key, cap.clone());
+                }}
+                res
+            }}
+            FastVal::Callable(FastCallable::Closure {{ id, captured }}) => {{
+                let key = (1u8, id, captured.as_ptr() as usize, captured.len(), in_prime, None);
+                if let Some(hit) = memo.get(&key) {{
+                    return Ok(hit.clone());
+                }}
+                let res: EvalResult<eistla_runtime::SetPredCapture> = match id {{"#
+        );
+        if need_set_pred_captures {
+            for &cid in &emitted {
+                let c = &self.closures[cid];
+                if c.is_thunk {
+                    continue;
+                }
+                let sib_order = self.collect_reachable_siblings(cid);
+                let _ = write!(
+                    self.out,
+                    "                {cid} => {{ let mut caps = Vec::with_capacity(captured.len()); for &(lid, cv) in captured {{ caps.push((lid, self.fast_val_to_set_pred_capture(ctx, cv, in_prime, span, depth + 1, memo)?)); }} "
+                );
+                if let Some(self_lid) = c.self_local {
+                    let _ = write!(self.out, "let siblings = ");
+                    if sib_order.len() > 1 {
+                        let _ = write!(self.out, "vec![");
+                        for &(slid, scid) in &sib_order {
+                            Self::write_set_pred_local_op_def(
+                                &mut self.out,
+                                &self.closures[scid],
+                                slid,
+                            );
+                            let _ = write!(self.out, ", ");
+                        }
+                        let _ = write!(self.out, "]; ");
+                    } else {
+                        let _ = write!(self.out, "Vec::new(); ");
+                    }
+                    let _ = write!(
+                        self.out,
+                        "Ok(eistla_runtime::SetPredCapture::LocalOp {{ def: "
+                    );
+                    Self::write_set_pred_local_op_def(&mut self.out, &self.closures[cid], self_lid);
+                    let _ = writeln!(self.out, ", siblings, captured: caps }}) }},");
+                } else {
+                    let bytes = c.body.to_bytes();
+                    let _ = write!(
+                        self.out,
+                        "Ok(eistla_runtime::SetPredCapture::Lambda {{ params: vec!["
+                    );
+                    for p in &c.params {
+                        let _ = write!(self.out, "LocalId({}), ", p.0);
+                    }
+                    let _ = write!(self.out, "], body: eistla_ir::HirExpr::from_bytes(&[");
+                    for b in &bytes {
+                        let _ = write!(self.out, "{b}u8, ");
+                    }
+                    let _ = writeln!(self.out, "]), captured: caps }}) }},");
+                }
+            }
+        }
+        let _ = writeln!(
+            self.out,
+            r#"                _ => Err(fast_overflow_err(span, "Unknown closure id in SetPredCapture")),
+            }};
+                if let Ok(ref cap) = res {{
+                    memo.insert(key, cap.clone());
+                }}
+                res
+            }}
+        }}
+    }}
+
+    #[allow(dead_code)]
+    fn collect_dyn_siblings(
+        root_expr: &HirExpr,
+        root_local: Option<LocalId>,
+        root_params: &[eistla_ir::OpParam],
+        siblings: &[eistla_ir::LocalOpDef],
+    ) -> Vec<eistla_ir::LocalOpDef> {{
+        if siblings.is_empty() {{
+            return Vec::new();
+        }}
+        let mut seen = vec![false; siblings.len()];
+        let mut stack = Vec::new();
+        for (i, sib) in siblings.iter().enumerate() {{
+            if !root_params.iter().any(|p| p.local == sib.local)
+                && (root_local == Some(sib.local) || root_expr.uses_local(sib.local))
+            {{
+                seen[i] = true;
+                stack.push(i);
+            }}
+        }}
+        let mut order: Vec<eistla_ir::LocalOpDef> = Vec::new();
+        while let Some(idx) = stack.pop() {{
+            let s = &siblings[idx];
+            for (j, sib) in siblings.iter().enumerate() {{
+                if !seen[j]
+                    && !s.params.iter().any(|p| p.local == sib.local)
+                    && s.body.uses_local(sib.local)
+                {{
+                    seen[j] = true;
+                    stack.push(j);
+                }}
+            }}
+            order.push(s.clone());
+        }}
+        order
+    }}
+
+    #[allow(dead_code, unused_variables, clippy::only_used_in_recursion, clippy::too_many_arguments, clippy::type_complexity)]
+    fn dyn_local_to_set_pred_capture<'e, 'a>(
+        &self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        local: &FastDynLocal<'e, 'a>,
+        in_prime: bool,
+        span: Span,
+        depth: usize,
+        val_memo: &mut std::collections::HashMap<(u8, usize, usize, usize, bool, Option<u32>), eistla_runtime::SetPredCapture>,
+        dyn_memo: &mut std::collections::HashMap<(usize, usize, bool, Option<u32>), eistla_runtime::SetPredCapture>,
+    ) -> EvalResult<eistla_runtime::SetPredCapture> {{
+        if depth > 4096 {{
+            return Err(fast_overflow_err(span, "Maximum capture nesting depth exceeded in SetFilter"));
+        }}
+        match local {{
+            FastDynLocal::Val(v) => Ok(eistla_runtime::SetPredCapture::Val(v.to_value(ctx.shapes()))),
+            FastDynLocal::FastThunk {{ id, captured, in_prime: tip, enabled_scope_id, .. }} => {{
+                self.fast_val_to_set_pred_capture(
+                    ctx,
+                    FastVal::Thunk {{ id: *id, captured, memo: None, primed_memo: None, in_prime: *tip, enabled_scope_id: *enabled_scope_id }},
+                    in_prime,
+                    span,
+                    depth + 1,
+                    val_memo,
+                )
+            }}
+            FastDynLocal::Thunk {{ expr, captured, siblings, in_prime: tip, memoize_unprimed, enabled_scope_id, .. }} => {{
+                let dkey = (std::rc::Rc::as_ptr(captured) as *const () as usize, std::ptr::from_ref(*expr) as usize, *tip, *enabled_scope_id);
+                if let Some(hit) = dyn_memo.get(&dkey) {{
+                    return Ok(hit.clone());
+                }}
+                let root_local = siblings
+                    .iter()
+                    .find(|s| std::ptr::eq(*expr, &s.body))
+                    .map(|s| s.local);
+                let out_siblings = Self::collect_dyn_siblings(expr, root_local, &[], siblings);
+                let mut caps = Vec::with_capacity(captured.len());
+                for (lid, b) in captured.iter() {{
+                    caps.push((*lid, self.dyn_local_to_set_pred_capture(ctx, b, *tip, span, depth + 1, val_memo, dyn_memo)?));
+                }}
+                let out = eistla_runtime::SetPredCapture::Thunk(std::sync::Arc::new(eistla_runtime::SetPredThunk {{
+                    expr: (*expr).clone(),
+                    siblings: out_siblings,
+                    in_prime: *tip,
+                    memoize: *memoize_unprimed,
+                    enabled_scope_id: *enabled_scope_id,
+                    captured: caps,
+                }}));
+                dyn_memo.insert(dkey, out.clone());
+                Ok(out)
+            }}
+            FastDynLocal::Call(FastDynCall::Op(op)) => {{
+                Ok(eistla_runtime::SetPredCapture::OpRef(ctx.resolve_op(*op)))
+            }}
+            FastDynLocal::Call(FastDynCall::Lambda {{ params, body, captured }}) => {{
+                let mut caps = Vec::with_capacity(captured.len());
+                for (lid, b) in captured {{
+                    caps.push((*lid, self.dyn_local_to_set_pred_capture(ctx, b, in_prime, span, depth + 1, val_memo, dyn_memo)?));
+                }}
+                Ok(eistla_runtime::SetPredCapture::Lambda {{
+                    params: params.to_vec(),
+                    body: (*body).clone(),
+                    captured: caps,
+                }})
+            }}
+            FastDynLocal::Call(FastDynCall::LocalOp {{ def, captured, siblings, .. }}) => {{
+                let mut out_siblings = Self::collect_dyn_siblings(
+                    &def.body,
+                    Some(def.local),
+                    &def.params,
+                    siblings,
+                );
+                if !out_siblings.is_empty() && !out_siblings.iter().any(|s| s.local == def.local) {{
+                    out_siblings.push((*def).clone());
+                }}
+                let mut caps = Vec::with_capacity(captured.len());
+                for (lid, b) in captured {{
+                    caps.push((*lid, self.dyn_local_to_set_pred_capture(ctx, b, in_prime, span, depth + 1, val_memo, dyn_memo)?));
+                }}
+                Ok(eistla_runtime::SetPredCapture::LocalOp {{
+                    def: (*def).clone(),
+                    siblings: out_siblings,
+                    captured: caps,
+                }})
+            }}
+            FastDynLocal::Call(FastDynCall::FastClosure {{ id, captured }}) => {{
+                self.fast_val_to_set_pred_capture(
+                    ctx,
+                    FastVal::Callable(FastCallable::Closure {{ id: *id, captured }}),
+                    in_prime,
+                    span,
+                    depth + 1,
+                    val_memo,
+                )
+            }}
+        }}
+    }}"#
+        );
+        let _ = writeln!(
+            self.out,
+            r"
     #[allow(dead_code)]
     fn callable_arity(
         &self,
@@ -4774,17 +9408,27 @@ impl {sname} {{
         solver: &mut FastActSolver<'r, 'c, 's, 'a>,
         id: usize,
         captured: &'a [(LocalId, FastVal<'a>)],
+        enabled_scope_id: Option<u32>,
         span: Span,
         cont: &mut (dyn FnMut(&mut FastActSolver<'r, 'c, 's, 'a>) -> EvalResult<bool> + '_),
     ) -> EvalResult<bool> {{
-        match id {{"#
+        let _saved_es = solver.enabled_scope_id;
+        solver.enabled_scope_id = enabled_scope_id;
+        let mut _wrapped_cont = |s: &mut FastActSolver<'r, 'c, 's, 'a>| -> EvalResult<bool> {{
+            let _cur_es = s.enabled_scope_id;
+            s.enabled_scope_id = _saved_es;
+            let _r = cont(s);
+            s.enabled_scope_id = _cur_es;
+            _r
+        }};
+        let _res = match id {{"#
         );
         for &cid in &emitted {
             if self.closures[cid].is_thunk && self.closure_may_bind_vars(&self.closures[cid]) {
                 let b = Self::cgu_bucket(cid);
                 let _ = writeln!(
                     self.out,
-                    "            {cid} => cgu_{b}::fast_closure_act_{cid}(solver, captured, &[], span, cont),"
+                    "            {cid} => cgu_{b}::fast_closure_act_{cid}(solver, captured, &[], span, &mut _wrapped_cont),"
                 );
             }
         }
@@ -4793,21 +9437,24 @@ impl {sname} {{
             r"            _ => {{
                 let _ok = {{
                     let (_ctx, _bump, _d) = (solver.ctx, solver.bump, solver.depth);
-                    let (_sv, _ca) = solver.split_sv_cache();
+                    let (_sv, _ca, _iv) = solver.split_sv_cache_and_init();
+                    let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                     self.resolve_fast_val(
                         _ctx,
                         _bump,
                         _ca,
-                        FastVal::Thunk {{ id, captured, memo: None, in_prime: false }},
+                        FastVal::Thunk {{ id, captured, memo: None, primed_memo: None, in_prime: false, enabled_scope_id }},
                         &_sv,
                         false,
                         span,
                         _d,
                     )?.as_bool(span)?
                 }};
-                if _ok {{ cont(solver) }} else {{ Ok(true) }}
+                if _ok {{ _wrapped_cont(solver) }} else {{ Ok(true) }}
             }},
-        }}
+        }};
+        solver.enabled_scope_id = _saved_es;
+        _res
     }}
 }}"
         );
@@ -5029,11 +9676,15 @@ impl {sname} {{
                         );
                     }
                     OpBody::Expr(expr) => {
-                        if op.params.is_empty() && !op.is_recursive && op.level == OpLevel::Constant
-                        {
+                        if op.params.is_empty() && op.level == OpLevel::Constant {
                             let _ = writeln!(
                                 this.out,
                                 "    if let Some(cached) = ctx.cached_const_op_aval(OpId({})) {{ return Ok(cached); }}",
+                                op.id.0
+                            );
+                            let _ = writeln!(
+                                this.out,
+                                "    if let Some(cached) = ctx.cached_const_op_aval_runtime(OpId({}), bump)? {{ return Ok(cached); }}",
                                 op.id.0
                             );
                         }
@@ -5300,7 +9951,16 @@ impl {sname} {{
                             }
                         }
 
-                        let _ = writeln!(this.out, "    Ok({res_var})");
+                        if op.params.is_empty() && op.level == OpLevel::Constant {
+                            let _ = writeln!(
+                                this.out,
+                                "    let _const_res = ctx.cache_const_op_aval(OpId({}), {res_var}, bump)?;",
+                                op.id.0
+                            );
+                            let _ = writeln!(this.out, "    Ok(_const_res)");
+                        } else {
+                            let _ = writeln!(this.out, "    Ok({res_var})");
+                        }
                     }
                 }
                 let _ = writeln!(this.out, "}}\n");
@@ -5457,6 +10117,7 @@ impl {sname} {{
                     self.out,
                     "{indent}let mut _acc = eistla_ir::BumpVec::new(bump);"
                 );
+                let _ = writeln!(self.out, "{indent}let mut _concat_mode: u8 = 0;");
                 let _ = writeln!(
                     self.out,
                     "{indent}let mut _bad_lhs: Option<eistla_ir::AVal<'a>> = None;"
@@ -5479,7 +10140,17 @@ impl {sname} {{
                     );
                     let _ = writeln!(
                         self.out,
-                        "        if {pf_var}.is_seq() {{ for &_e in {pf_var}.as_seq(span)? {{ _acc.push(_e); }} }} else if _bad_lhs.is_none() {{ _bad_lhs = Some({pf_var}); }}"
+                        r"        if _bad_lhs.is_none() {{
+            if {pf_var}.is_seq() && _concat_mode != 2 {{
+                _concat_mode = 1;
+                for &_e in {pf_var}.as_seq(span)? {{ _acc.push(_e); }}
+            }} else if {pf_var}.is_str() && _concat_mode != 1 {{
+                _concat_mode = 2;
+                _acc.push({pf_var});
+            }} else {{
+                _bad_lhs = Some({pf_var});
+            }}
+        }}"
                     );
                     let c_var = self.emit_bool_expr(
                         cond,
@@ -5506,12 +10177,18 @@ impl {sname} {{
                     );
                     let _ = writeln!(
                         self.out,
-                        r"            if let Some(_b) = _bad_lhs {{ let _ = _b.as_seq(span)?; }}
+                        r#"            if let Some(_b) = _bad_lhs {{
+                let _ = _b;
+                return Err(fast_type_err(span, "Concatenation \\o requires two sequences or two strings"));
+            }}
+            if _concat_mode == 2 {{
+                break {lbl} eistla_ir::AVal::concat_str_avals(_acc.into_slice(), {b_var}, ctx.intern(), span)?;
+            }}
             let _bs = {b_var}.as_seq(span)?;
             if _acc.is_empty() {{ break {lbl} {b_var}; }}
             for &_e in _bs {{ _acc.push(_e); }}
             break {lbl} eistla_ir::AVal::from_seq_vec(_acc);
-        }}"
+        }}"#
                     );
                 } else {
                     let c_var = self.emit_bool_expr(
@@ -5539,13 +10216,19 @@ impl {sname} {{
                     );
                     let _ = writeln!(
                         self.out,
-                        r"            if _rec_steps == 0 {{ break {lbl} {b_var}; }}
-            if let Some(_b) = _bad_lhs {{ let _ = _b.as_seq(span)?; }}
+                        r#"            if _rec_steps == 0 {{ break {lbl} {b_var}; }}
+            if let Some(_b) = _bad_lhs {{
+                let _ = _b;
+                return Err(fast_type_err(span, "Concatenation \\o requires two sequences or two strings"));
+            }}
+            if _concat_mode == 2 {{
+                break {lbl} eistla_ir::AVal::concat_str_avals(_acc.into_slice(), {b_var}, ctx.intern(), span)?;
+            }}
             let _bs = {b_var}.as_seq(span)?;
             if _acc.is_empty() {{ break {lbl} {b_var}; }}
             for &_e in _bs {{ _acc.push(_e); }}
             break {lbl} eistla_ir::AVal::from_seq_vec(_acc);
-        }}"
+        }}"#
                     );
                     let pf_var = self.emit_aval_expr(
                         prefix,
@@ -5560,7 +10243,17 @@ impl {sname} {{
                     );
                     let _ = writeln!(
                         self.out,
-                        "        if {pf_var}.is_seq() {{ for &_e in {pf_var}.as_seq(span)? {{ _acc.push(_e); }} }} else if _bad_lhs.is_none() {{ _bad_lhs = Some({pf_var}); }}"
+                        r"        if _bad_lhs.is_none() {{
+            if {pf_var}.is_seq() && _concat_mode != 2 {{
+                _concat_mode = 1;
+                for &_e in {pf_var}.as_seq(span)? {{ _acc.push(_e); }}
+            }} else if {pf_var}.is_str() && _concat_mode != 1 {{
+                _concat_mode = 2;
+                _acc.push({pf_var});
+            }} else {{
+                _bad_lhs = Some({pf_var});
+            }}
+        }}"
                     );
                 }
                 self.emit_tail_param_rebind(op, call_args, env, "(depth + _rec_steps)", "        ");
@@ -5747,6 +10440,36 @@ impl {sname} {{
         }
     }
 
+    fn emit_split_sv_cache_for_call(
+        &mut self,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        indent: &str,
+    ) -> (String, &'static str, String, String) {
+        match mode {
+            EvalMode::Pure { .. } => self.emit_split_sv_cache(mode, cache_expr, depth_expr, indent),
+            EvalMode::Action { in_prime } => {
+                let d_var = self.fresh_tmp("_sd");
+                let sv_var = self.fresh_tmp("_ssv");
+                let ca_var = self.fresh_tmp("_sca");
+                let iv_var = self.fresh_tmp("_siv");
+                let guard_var = self.fresh_tmp("_sig");
+                let _ = writeln!(self.out, "{indent}let {d_var} = {depth_expr};");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let ({sv_var}, {ca_var}, {iv_var}) = solver.split_sv_cache_and_init();"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {guard_var} = {iv_var}.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));"
+                );
+                let ip = if in_prime { "true" } else { "false" };
+                (format!("&{sv_var}"), ip, ca_var, d_var)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn emit_aval_expr(
         &mut self,
@@ -5849,7 +10572,7 @@ impl {sname} {{
                         } else {
                             let _ = writeln!(
                                 self.out,
-                                "{indent}let {t} = if !solver.is_init {{ solver.unprimed[{idx}] }} else if (solver.bound_mask & {bit}u128) != 0 {{ solver.partial[{idx}] }} else {{ return Err(fast_unbound_var_err(&eval.spec, {idx}, {sp})); }};"
+                                "{indent}let {t} = if !solver.is_init {{ if solver.unprimed_complete || (solver.unprimed_mask & {bit}u128) != 0 {{ solver.unprimed[{idx}] }} else {{ return Err(fast_unbound_var_err(&eval.spec, {idx}, {sp})); }} }} else if (solver.bound_mask & {bit}u128) != 0 {{ solver.partial[{idx}] }} else {{ return Err(fast_unbound_var_err(&eval.spec, {idx}, {sp})); }};"
                             );
                         }
                     }
@@ -5874,12 +10597,67 @@ impl {sname} {{
                     _ => {
                         let _ = writeln!(
                             self.out,
-                            "{indent}let {t} = {sv_expr}.get_var(&eval.spec, VarId({}), {ip_expr}, {sp})?;",
+                            "{indent}let {t} = ({sv_expr}).get_var(&eval.spec, VarId({}), {ip_expr}, {sp})?;",
                             var.0
                         );
                     }
                 }
                 t
+            }
+            HirExpr::EnabledVar {
+                scope_id,
+                slot,
+                unprimed,
+                span,
+            } => {
+                let t = self.fresh_tmp("_ev");
+                let sp = span_expr(*span);
+                let inner_i = format!("{indent}    ");
+                if ip_expr == "true" {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {t} = if ({sv_expr}).has_enabled_scope({scope_id}u32, {slot}u16) {{"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{inner_i}({sv_expr}).get_enabled_var({scope_id}u32, {slot}u16, {sp})?"
+                    );
+                } else if ip_expr == "false" {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {t} = if ({sv_expr}).has_enabled_cur({scope_id}u32) {{"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{inner_i}({sv_expr}).get_enabled_cur({scope_id}u32, {slot}u16, {sp})?"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {t} = if {ip_expr} && ({sv_expr}).has_enabled_scope({scope_id}u32, {slot}u16) {{"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{inner_i}({sv_expr}).get_enabled_var({scope_id}u32, {slot}u16, {sp})?"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}}} else if !{ip_expr} && ({sv_expr}).has_enabled_cur({scope_id}u32) {{"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{inner_i}({sv_expr}).get_enabled_cur({scope_id}u32, {slot}u16, {sp})?"
+                    );
+                }
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                let fallback =
+                    self.emit_aval_expr(unprimed, env, mode, cache_expr, depth_expr, &inner_i);
+                let _ = writeln!(self.out, "{inner_i}{fallback}");
+                let _ = writeln!(self.out, "{indent}}};");
+                t
+            }
+            HirExpr::EnabledScope { body, .. } => {
+                self.emit_aval_expr(body, env, mode, cache_expr, depth_expr, indent)
             }
             HirExpr::LocalVar { local, span } => {
                 self.emit_read_local(*local, *span, env, mode, cache_expr, depth_expr, indent)
@@ -5898,7 +10676,7 @@ impl {sname} {{
                     op.0
                 );
                 let _ = writeln!(self.out, "{indent}    if _res != OpId({}) {{", op.0);
-                let (cs, cip, cce, cd) = self.emit_split_sv_cache(
+                let (cs, cip, cce, cd) = self.emit_split_sv_cache_for_call(
                     mode,
                     cache_expr,
                     depth_expr,
@@ -5949,10 +10727,21 @@ impl {sname} {{
                 format!("eistla_ir::AVal::bool_val({b})")
             }
             HirExpr::UnaryOp {
-                op: UnaryOp::Neg, ..
+                op: UnaryOp::Neg,
+                expr: inner,
+                span,
             } => {
-                let n = self.emit_int_expr(expr, env, mode, cache_expr, depth_expr, indent);
-                format!("eistla_ir::AVal::int({n})")
+                if self.uses_reals {
+                    let v = self.emit_aval_expr(inner, env, mode, cache_expr, depth_expr, indent);
+                    let sp = span_expr(*span);
+                    let t = self.fresh_tmp("_neg");
+                    let _ = writeln!(self.out, "{indent}let {t} = {v}.arith_neg(bump, {sp})?;");
+                    t
+                } else {
+                    let n = self
+                        .emit_int_expr_inner(expr, env, mode, cache_expr, depth_expr, indent, true);
+                    format!("eistla_ir::AVal::int({n})")
+                }
             }
             HirExpr::BinOp { op, lhs, rhs, span } => self.emit_binop_aval(
                 *op, lhs, rhs, *span, env, mode, cache_expr, depth_expr, indent,
@@ -5980,7 +10769,7 @@ impl {sname} {{
                     let inner_indent = format!("{indent}    ");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = if let Some({fv}) = {f_v}.get_opt({k_v}, ctx.shapes(), {fsp})? {{"
+                        "{indent}let {t} = if let Some({fv}) = {f_v}.get_opt_expr({k_v}, ctx.shapes(), bump, {fsp})? {{"
                     );
                     if positive {
                         env.bind_func_entry_val(fkey, scope, k_lid, fv);
@@ -6138,6 +10927,22 @@ impl {sname} {{
             } => self.emit_func_ctor(
                 expr, binders, body, *span, env, mode, cache_expr, depth_expr, indent,
             ),
+            HirExpr::RecFunc {
+                self_local,
+                binders,
+                body,
+                span,
+            } => self.emit_rec_func(
+                *self_local,
+                binders,
+                body,
+                *span,
+                env,
+                mode,
+                cache_expr,
+                depth_expr,
+                indent,
+            ),
             HirExpr::FuncSet {
                 domain,
                 codomain,
@@ -6191,7 +10996,7 @@ impl {sname} {{
                         );
                         let _ = writeln!(
                             self.out,
-                            "{inner_indent}{f}.apply_fast({k}, ctx.shapes(), {})?",
+                            "{inner_indent}{f}.apply_fast({k}, ctx.shapes(), bump, {})?",
                             span_expr(*span)
                         );
                         let _ = writeln!(self.out, "{indent}}};");
@@ -6200,13 +11005,16 @@ impl {sname} {{
                     return val_ident;
                 }
                 let f = self.emit_aval_expr(func, env, mode, cache_expr, depth_expr, indent);
-                if args.len() == 1 && crate::opt::is_guaranteed_int_expr(&args[0]) {
+                if args.len() == 1
+                    && !self.uses_reals
+                    && crate::opt::is_guaranteed_int_expr(&args[0])
+                {
                     let ki =
                         self.emit_int_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
                     let t = self.fresh_tmp("_fa");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = {f}.apply_int_fast({ki}, ctx.shapes(), {})?;",
+                        "{indent}let {t} = {f}.apply_int_fast({ki}, ctx.shapes(), bump, {})?;",
                         span_expr(*span)
                     );
                     return t;
@@ -6231,7 +11039,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_fa");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {f}.apply_fast({k}, ctx.shapes(), {})?;",
+                    "{indent}let {t} = {f}.apply_fast({k}, ctx.shapes(), bump, {})?;",
                     span_expr(*span)
                 );
                 t
@@ -6246,14 +11054,9 @@ impl {sname} {{
                 );
                 t
             }
-            HirExpr::Subset(inner, span) => {
+            HirExpr::Subset(inner, _span) => {
                 let v = self.emit_aval_expr(inner, env, mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_sub");
-                let _ = writeln!(
-                    self.out,
-                    "{indent}{v}.ensure_is_set({})?;",
-                    span_expr(*span)
-                );
                 let _ = writeln!(
                     self.out,
                     "{indent}let {t} = eistla_ir::AVal::make_subset({v}, bump);"
@@ -6277,7 +11080,7 @@ impl {sname} {{
                         "{indent}let mut {parts} = eistla_ir::BumpVec::new(bump);"
                     );
                     self.emit_set_map_nest(
-                        binders, 0, map_e, &parts, env, mode, cache_expr, depth_expr, indent,
+                        binders, 0, map_e, &parts, None, env, mode, cache_expr, depth_expr, indent,
                     );
                     *env = saved;
                     let _ = writeln!(
@@ -6357,15 +11160,13 @@ impl {sname} {{
                 }
                 t
             }
-            HirExpr::RecordSet(fields, span) => {
+            HirExpr::RecordSet(fields, _span) => {
                 if fields.is_empty() {
                     return "eistla_ir::AVal::make_record_set(&[], bump)".to_owned();
                 }
-                let sp = span_expr(*span);
                 let mut evaled: Vec<(StrId, String)> = Vec::with_capacity(fields.len());
                 for (k, e) in fields {
                     let vv = self.emit_aval_expr(e, env, mode, cache_expr, depth_expr, indent);
-                    let _ = writeln!(self.out, "{indent}{vv}.ensure_is_set({sp})?;");
                     if !evaled.iter().any(|(ek, _)| ek == k) {
                         evaled.push((*k, vv));
                     }
@@ -6660,15 +11461,143 @@ impl {sname} {{
                     depth_expr,
                     indent,
                 );
-                format!("eistla_ir::AVal::bool_val({l}.tla_eq({r}, ctx.shapes(), {sp})?)")
+                format!("eistla_ir::AVal::bool_val({l}.tla_expr_eq({r}, ctx.shapes(), {sp})?)")
             }
             HirExpr::Enabled(inner, span) => {
                 self.emit_enabled_aval(inner, *span, env, mode, cache_expr, depth_expr, indent)
             }
+            HirExpr::Real(sid, span) => {
+                let t = self.fresh_tmp("_real");
+                let sp = span_expr(*span);
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::parse_real_literal(&ctx.intern().get_str(StrId({})), bump, {sp})?;",
+                    sid.0
+                );
+                t
+            }
+            HirExpr::Unbounded(span) => {
+                let t = self.fresh_tmp("_unbounded_err");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t}: eistla_ir::AVal<'a> = return Err(fast_overflow_err({}, \"Attempted to evaluate unbounded CHOOSE or quantifier\"));",
+                    span_expr(*span)
+                );
+                t
+            }
+            HirExpr::ActionCompose(lhs, rhs, span) => {
+                let t = self.fresh_tmp("_ac");
+                let sp = span_expr(*span);
+                let inner_i = format!("{indent}    ");
+                let _ = writeln!(self.out, "{indent}let {t} = {{");
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner_i);
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}if {ip_expr} {{ return Err(fast_overflow_err({sp}, \"Nested prime (`''`) is invalid\")); }}"
+                );
+                let cur_buf = self.fresh_tmp("_acc");
+                let sv_ref = self.fresh_tmp("_acsv");
+                let d_var = self.fresh_tmp("_acd");
+                let _ = writeln!(self.out, "{inner_i}let {sv_ref} = {sv_expr};");
+                let _ = writeln!(self.out, "{inner_i}let {d_var} = ({d_expr}) + 1;");
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}let mut {cur_buf} = Vec::with_capacity(eval.spec.vars.len());"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}{sv_ref}.cur_slice_checked(&eval.spec, false, {sp}, &mut {cur_buf})?;"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}if {sv_ref}.with_cur_replace(&{cur_buf}).is_none() {{ return Err(fast_overflow_err({sp}, \"Action composition (\\\\cdot) requires current and next states\")); }}"
+                );
+                let mut rhs_env = env.clone();
+                rhs_env.hoists.clear();
+                rhs_env.memo0_hoists.clear();
+                rhs_env.func_entry_vals.clear();
+                let matched = self.fresh_tmp("_acm");
+                let _ = writeln!(self.out, "{inner_i}let mut {matched} = false;");
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}let _solver_act_guard = eistla_ir::TlcSolverActionGuard::push(None);"
+                );
+                let sa_var = self.fresh_tmp("_acsa");
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}let mut {sa_var} = FastActSolver::new(eval, ctx, bump, {ce}, false, &{cur_buf});"
+                );
+                let _ = writeln!(self.out, "{inner_i}{sa_var}.action_frozen = true;");
+                let _ = writeln!(self.out, "{inner_i}{sa_var}.depth = {d_var};");
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}{sa_var}.enabled_cur = {sv_ref}.enabled_cur.to_vec();"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}if let Some((_ac_sid, _ac_ep)) = {sv_ref}.enabled_next {{ {sa_var}.enabled_scope_id = Some(_ac_sid); {sa_var}.enabled_partial = vec![None; _ac_ep.len()]; }}"
+                );
+                let prev_buf = std::mem::take(&mut self.out);
+                let _ = writeln!(
+                    self.out,
+                    "let mut _ac_mid = Vec::with_capacity({sv_ref}.enabled_next.map_or(eval.spec.vars.len(), |(_, ep)| ep.len()));"
+                );
+                let _ = writeln!(self.out, "solver.copy_bound_to_vec(&mut _ac_mid, {sp})?;");
+                let _ = writeln!(
+                    self.out,
+                    "let mut _ac_mid_ec: Vec<(u32, &[eistla_ir::AVal<'a>])> = Vec::new();"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "let _ac_mid_sv = if let Some((_ac_sid, _)) = {sv_ref}.enabled_next {{ _ac_mid_ec = {sv_ref}.enabled_cur.to_vec(); _ac_mid_ec.push((_ac_sid, &_ac_mid)); {sv_ref}.with_enabled_cur(&_ac_mid_ec).with_epochs(bump_fast_epoch(), bump_fast_epoch()) }} else {{ let Some(_r) = {sv_ref}.with_cur_replace(&_ac_mid) else {{ return Err(fast_overflow_err({sp}, \"Action composition (\\\\cdot) requires current and next states\")); }}; _r }};"
+                );
+                let _ = writeln!(self.out, "let _ac_mid_sv_ref = &_ac_mid_sv;");
+                let rhs_b = self.emit_bool_expr(
+                    rhs,
+                    &mut rhs_env,
+                    EvalMode::Pure {
+                        sv: "_ac_mid_sv_ref",
+                        in_prime: "false",
+                    },
+                    "None",
+                    &d_var,
+                    "",
+                );
+                let _ = writeln!(
+                    self.out,
+                    "if {rhs_b} {{ {matched} = true; Ok(false) }} else {{ Ok(true) }}"
+                );
+                let cont_str = std::mem::replace(&mut self.out, prev_buf);
+                let mut lhs_env = env.clone();
+                lhs_env.hoists.clear();
+                lhs_env.memo0_hoists.clear();
+                lhs_env.func_entry_vals.clear();
+                let _ = writeln!(self.out, "{inner_i}let _ac_res = {{");
+                let prev_in_enabled_act = self.in_enabled_act;
+                self.in_enabled_act = true;
+                self.emit_act_expr(
+                    lhs,
+                    &sa_var,
+                    &mut lhs_env,
+                    &cont_str,
+                    &format!("{inner_i}    "),
+                );
+                self.in_enabled_act = prev_in_enabled_act;
+                let _ = writeln!(self.out, "{inner_i}}};");
+                let _ = writeln!(self.out, "{inner_i}let _ = _ac_res?;");
+                let _ = writeln!(self.out, "{inner_i}eistla_ir::AVal::bool_val({matched})");
+                let _ = writeln!(self.out, "{indent}}};");
+                t
+            }
             HirExpr::Always(_, span)
             | HirExpr::Eventually(_, span)
             | HirExpr::LeadsTo(_, _, span)
+            | HirExpr::WhilePlus(_, _, span)
+            | HirExpr::TempForall { span, .. }
+            | HirExpr::TempExists { span, .. }
             | HirExpr::BoxAction { span, .. }
+            | HirExpr::AngleAction { span, .. }
             | HirExpr::WeakFairness { span, .. }
             | HirExpr::StrongFairness { span, .. } => {
                 let t = self.fresh_tmp("_tmp_err");
@@ -6697,39 +11626,73 @@ impl {sname} {{
         match env.bindings.get(&local).cloned() {
             Some(LocalVarRepr::AValExpr(expr)) => expr,
             Some(LocalVarRepr::FastValExpr(expr)) => {
-                let (sv_expr, ip_expr, ce, d_expr) =
-                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_fv");
-                let _ = writeln!(
-                    self.out,
-                    "{indent}let {t} = eval.resolve_fast_val(ctx, bump, {ce}, {expr}, {sv_expr}, {ip_expr}, {sp}, {d_expr})?;"
-                );
+                if matches!(mode, EvalMode::Action { .. }) {
+                    let inner = format!("{indent}    ");
+                    let _ = writeln!(self.out, "{indent}let {t} = {{");
+                    let (sv_expr, ip_expr, ce, d_expr) =
+                        self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}eval.resolve_fast_val(ctx, bump, {ce}, {expr}, {sv_expr}, {ip_expr}, {sp}, {d_expr})?"
+                    );
+                    let _ = writeln!(self.out, "{indent}}};");
+                } else {
+                    let (sv_expr, ip_expr, ce, d_expr) =
+                        self.emit_split_sv_cache(mode, cache_expr, depth_expr, indent);
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {t} = eval.resolve_fast_val(ctx, bump, {ce}, {expr}, {sv_expr}, {ip_expr}, {sp}, {d_expr})?;"
+                    );
+                }
                 t
             }
             Some(LocalVarRepr::LazyHelper {
                 cell,
+                primed_cell,
                 helper_fn,
                 captured_args,
                 memo_guard_in_pure,
                 memo_guard_in_act,
                 memo_flag,
+                primed_memo_guard_in_pure,
+                primed_memo_guard_in_act,
+                primed_memo_flag,
+                has_prime,
                 ..
             }) => {
                 let emit_helper_call = |this: &mut Self,
                                         cell_expr: &str,
+                                        pcell_expr: &str,
                                         call_indent: &str|
                  -> String {
-                    let (sv_expr, ip_expr, ce, d_expr) =
-                        this.emit_split_sv_cache(mode, cache_expr, depth_expr, call_indent);
                     let res = this.fresh_tmp("_lzc");
-                    let _ = write!(
-                        this.out,
-                        "{call_indent}let {res} = {helper_fn}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, {cell_expr}, "
-                    );
-                    for (arg_expr, _) in &captured_args {
-                        let _ = write!(this.out, "{arg_expr}, ");
+                    if matches!(mode, EvalMode::Action { .. }) {
+                        let inner = format!("{call_indent}    ");
+                        let _ = writeln!(this.out, "{call_indent}let {res} = {{");
+                        let (sv_expr, ip_expr, ce, d_expr) =
+                            this.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
+                        let _ = write!(
+                            this.out,
+                            "{inner}{helper_fn}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, {cell_expr}, {pcell_expr}, "
+                        );
+                        for (arg_expr, _) in &captured_args {
+                            let _ = write!(this.out, "{arg_expr}, ");
+                        }
+                        let _ = writeln!(this.out, "{sp}, {d_expr})?");
+                        let _ = writeln!(this.out, "{call_indent}}};");
+                    } else {
+                        let (sv_expr, ip_expr, ce, d_expr) =
+                            this.emit_split_sv_cache(mode, cache_expr, depth_expr, call_indent);
+                        let _ = write!(
+                            this.out,
+                            "{call_indent}let {res} = {helper_fn}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, {cell_expr}, {pcell_expr}, "
+                        );
+                        for (arg_expr, _) in &captured_args {
+                            let _ = write!(this.out, "{arg_expr}, ");
+                        }
+                        let _ = writeln!(this.out, "{sp}, {d_expr})?;");
                     }
-                    let _ = writeln!(this.out, "{sp}, {d_expr})?;");
                     res
                 };
                 let cond = Self::memo_cond_for_mode(
@@ -6738,33 +11701,51 @@ impl {sname} {{
                     &memo_guard_in_act,
                     memo_flag.as_deref(),
                 );
-                if cond == "false" {
-                    emit_helper_call(self, "None", indent)
+                let pcond = Self::primed_memo_cond_for_mode(
+                    mode,
+                    has_prime,
+                    &primed_memo_guard_in_pure,
+                    &primed_memo_guard_in_act,
+                    primed_memo_flag.as_deref(),
+                );
+                let cell_arg = if cond == "false" {
+                    "None".to_owned()
                 } else if cond == "true" {
-                    let t = self.fresh_tmp("_lz");
-                    let cell_arg = format!("Some({cell})");
-                    let _ = writeln!(
-                        self.out,
-                        "{indent}let {t} = if let Some(_v) = {cell}.get() {{ _v }} else {{"
-                    );
-                    let inner_i = format!("{indent}    ");
-                    let hv = emit_helper_call(self, &cell_arg, &inner_i);
-                    let _ = writeln!(self.out, "{inner_i}{hv}");
-                    let _ = writeln!(self.out, "{indent}}};");
-                    t
+                    format!("Some({cell})")
                 } else {
                     let mc = self.fresh_tmp("_mc");
-                    let t = self.fresh_tmp("_lz");
                     let _ = writeln!(
                         self.out,
                         "{indent}let {mc} = if {cond} {{ Some({cell}) }} else {{ None }};"
                     );
+                    mc
+                };
+                let pcell_arg = if pcond == "false" {
+                    "None".to_owned()
+                } else if pcond == "true" {
+                    format!("Some({primed_cell})")
+                } else {
+                    let pmc = self.fresh_tmp("_pmc");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = if let Some(_v) = {mc}.and_then(std::cell::Cell::get) {{ _v }} else {{"
+                        "{indent}let {pmc} = if {pcond} {{ Some({primed_cell}) }} else {{ None }};"
+                    );
+                    pmc
+                };
+                if cond == "false" {
+                    emit_helper_call(self, &cell_arg, &pcell_arg, indent)
+                } else {
+                    let cur_ep_expr = match mode {
+                        EvalMode::Pure { sv, .. } => format!("{sv}.cur_epoch()"),
+                        EvalMode::Action { .. } => "solver.cur_epoch".to_owned(),
+                    };
+                    let t = self.fresh_tmp("_lz");
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {t} = if let Some((_ce, _v)) = {cell_arg}.and_then(std::cell::Cell::get) && _ce == {cur_ep_expr} && _ce != 0 {{ _v }} else {{"
                     );
                     let inner_i = format!("{indent}    ");
-                    let hv = emit_helper_call(self, &mc, &inner_i);
+                    let hv = emit_helper_call(self, &cell_arg, &pcell_arg, &inner_i);
                     let _ = writeln!(self.out, "{inner_i}{hv}");
                     let _ = writeln!(self.out, "{indent}}};");
                     t
@@ -6796,6 +11777,7 @@ impl {sname} {{
                 let ptr = std::ptr::from_ref::<LocalOpDef>(d) as usize;
                 let thunk_cid = self.closure_by_ptr.get(&ptr).copied().unwrap_or(0);
                 let cell = self.fresh_tmp(&format!("_let_{}", d.local.0));
+                let primed_cell = self.fresh_tmp(&format!("_plet_{}", d.local.0));
                 let helper_id = self.let_helper_seq;
                 self.let_helper_seq += 1;
                 let helper_bucket = Self::cgu_bucket(helper_id);
@@ -6809,51 +11791,87 @@ impl {sname} {{
                     && !Self::expr_has_unsafe_local_or_multiset(&d.body, env);
                 let mut extra_guards: Vec<String> = Vec::new();
                 let mut fastval_flag_terms: Vec<String> = Vec::new();
+                let mut primed_extra_guards: Vec<String> = Vec::new();
+                let mut primed_fastval_flag_terms: Vec<String> = Vec::new();
 
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {cell}: &'a std::cell::Cell<Option<eistla_ir::AVal<'a>>> = bump.alloc_cell(None);"
+                    "{indent}let {cell}: &'a std::cell::Cell<Option<(u64, eistla_ir::AVal<'a>)>> = bump.alloc_cell(None);"
                 );
                 let _ = writeln!(self.out, "{indent}let _ = {cell};");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {primed_cell}: &'a std::cell::Cell<Option<(u64, u64, Option<u32>, eistla_ir::AVal<'a>)>> = bump.alloc_cell(None);"
+                );
+                let _ = writeln!(self.out, "{indent}let _ = {primed_cell};");
 
                 // Collect referenced free locals inside `&d.body` that come from `env`.
                 let free_locals = collect_free_locals_in_env(&d.body, env);
                 let mut helper_params: Vec<(String, String)> = Vec::new();
                 let mut call_args: Vec<(String, String)> = Vec::new();
+                let mut dedup_params: HashMap<(String, String), String> = HashMap::new();
                 let mut helper_env = LocalEnv::new();
 
                 for lid in free_locals {
                     match env.bindings.get(&lid).cloned() {
                         Some(LocalVarRepr::AValExpr(expr_str)) => {
-                            let p = format!("_hl_{}", lid.0);
-                            helper_params.push((p.clone(), "eistla_ir::AVal<'a>".to_owned()));
-                            call_args.push((expr_str, "eistla_ir::AVal<'a>".to_owned()));
+                            let ty = "eistla_ir::AVal<'a>".to_owned();
+                            let p = if let Some(existing) =
+                                dedup_params.get(&(expr_str.clone(), ty.clone()))
+                            {
+                                existing.clone()
+                            } else {
+                                let name = format!("_hl_{}", lid.0);
+                                dedup_params.insert((expr_str.clone(), ty.clone()), name.clone());
+                                helper_params.push((name.clone(), ty.clone()));
+                                call_args.push((expr_str, ty));
+                                name
+                            };
                             helper_env.bind_aval(lid, p);
                         }
                         Some(LocalVarRepr::FastValExpr(expr_str)) => {
                             if !env.closure_cids.contains_key(&lid) {
-                                let f_term = self.fastval_memo_safe_expr(&expr_str, mode);
+                                let f_term = self.fastval_memo_safe_expr(&expr_str, mode, false);
                                 if !fastval_flag_terms.contains(&f_term) {
                                     fastval_flag_terms.push(f_term);
                                 }
+                                let pf_term = self.fastval_memo_safe_expr(&expr_str, mode, true);
+                                if !primed_fastval_flag_terms.contains(&pf_term) {
+                                    primed_fastval_flag_terms.push(pf_term);
+                                }
                             }
-                            let p = format!("_hlf_{}", lid.0);
-                            helper_params.push((p.clone(), "FastVal<'a>".to_owned()));
-                            call_args.push((expr_str, "FastVal<'a>".to_owned()));
+                            let ty = "FastVal<'a>".to_owned();
+                            let p = if let Some(existing) =
+                                dedup_params.get(&(expr_str.clone(), ty.clone()))
+                            {
+                                existing.clone()
+                            } else {
+                                let name = format!("_hlf_{}", lid.0);
+                                dedup_params.insert((expr_str.clone(), ty.clone()), name.clone());
+                                helper_params.push((name.clone(), ty.clone()));
+                                call_args.push((expr_str, ty));
+                                name
+                            };
                             helper_env.bind_fastval(lid, p);
                         }
                         Some(LocalVarRepr::LazyHelper {
                             cell: outer_cell,
+                            primed_cell: outer_primed_cell,
                             helper_fn: outer_hfn,
                             captured_args: outer_caps,
                             memo_guard_in_pure: outer_pure_m,
                             memo_guard_in_act: outer_act_m,
                             memo_flag: outer_flag,
+                            primed_memo_guard_in_pure: outer_primed_pure_m,
+                            primed_memo_guard_in_act: outer_primed_act_m,
+                            primed_memo_flag: outer_primed_flag,
+                            has_prime: outer_has_prime,
                             thunk_cid: outer_tcid,
                             body_ptr: outer_bp,
                             is_pure_total: outer_pure_t,
                         }) => {
-                            if outer_pure_m == "false" || outer_act_m == "false" {
+                            if outer_has_prime || outer_pure_m == "false" || outer_act_m == "false"
+                            {
                                 has_prime = true;
                             } else if outer_pure_m != "true" {
                                 for piece in outer_pure_m.split(" && ") {
@@ -6862,42 +11880,118 @@ impl {sname} {{
                                     }
                                 }
                             }
-                            let forwarded_flag = if let Some(oflag) = outer_flag {
-                                let mf_p = format!("_hm_{}", lid.0);
-                                helper_params.push((mf_p.clone(), "bool".to_owned()));
-                                call_args.push((oflag.clone(), "bool".to_owned()));
-                                if !fastval_flag_terms.contains(&oflag) {
-                                    fastval_flag_terms.push(oflag);
+                            if outer_primed_pure_m == "false" || outer_primed_act_m == "false" {
+                                if !primed_extra_guards.iter().any(|g| g == "false") {
+                                    primed_extra_guards.push("false".to_owned());
                                 }
+                            } else if outer_primed_pure_m != "true" {
+                                for piece in outer_primed_pure_m.split(" && ") {
+                                    if !primed_extra_guards.iter().any(|g| g == piece) {
+                                        primed_extra_guards.push(piece.to_owned());
+                                    }
+                                }
+                            }
+                            let forwarded_flag = if let Some(oflag) = outer_flag {
+                                if !fastval_flag_terms.contains(&oflag) {
+                                    fastval_flag_terms.push(oflag.clone());
+                                }
+                                let ty = "bool".to_owned();
+                                let mf_p = if let Some(existing) =
+                                    dedup_params.get(&(oflag.clone(), ty.clone()))
+                                {
+                                    existing.clone()
+                                } else {
+                                    let name = format!("_hm_{}", lid.0);
+                                    dedup_params.insert((oflag.clone(), ty.clone()), name.clone());
+                                    helper_params.push((name.clone(), ty.clone()));
+                                    call_args.push((oflag, ty));
+                                    name
+                                };
                                 Some(mf_p)
+                            } else {
+                                None
+                            };
+                            let forwarded_primed_flag = if let Some(op_flag) = outer_primed_flag {
+                                if !primed_fastval_flag_terms.contains(&op_flag) {
+                                    primed_fastval_flag_terms.push(op_flag.clone());
+                                }
+                                let ty = "bool".to_owned();
+                                let pmf_p = if let Some(existing) =
+                                    dedup_params.get(&(op_flag.clone(), ty.clone()))
+                                {
+                                    existing.clone()
+                                } else {
+                                    let name = format!("_hpm_{}", lid.0);
+                                    dedup_params
+                                        .insert((op_flag.clone(), ty.clone()), name.clone());
+                                    helper_params.push((name.clone(), ty.clone()));
+                                    call_args.push((op_flag, ty));
+                                    name
+                                };
+                                Some(pmf_p)
                             } else {
                                 None
                             };
                             let mut outer_caps_in_helper = Vec::new();
                             for (idx, (carg_expr, cty)) in outer_caps.into_iter().enumerate() {
-                                let cp = format!("_hoc_{}_{idx}", lid.0);
-                                helper_params.push((cp.clone(), cty.clone()));
-                                call_args.push((carg_expr, cty.clone()));
+                                let cp = if let Some(existing) =
+                                    dedup_params.get(&(carg_expr.clone(), cty.clone()))
+                                {
+                                    existing.clone()
+                                } else {
+                                    let name = format!("_hoc_{}_{idx}", lid.0);
+                                    dedup_params
+                                        .insert((carg_expr.clone(), cty.clone()), name.clone());
+                                    helper_params.push((name.clone(), cty.clone()));
+                                    call_args.push((carg_expr, cty.clone()));
+                                    name
+                                };
                                 outer_caps_in_helper.push((cp, cty));
                             }
-                            let cell_p = format!("_hcell_{}", lid.0);
-                            helper_params.push((
-                                cell_p.clone(),
-                                "&'a std::cell::Cell<Option<eistla_ir::AVal<'a>>>".to_owned(),
-                            ));
-                            call_args.push((
-                                outer_cell,
-                                "&'a std::cell::Cell<Option<eistla_ir::AVal<'a>>>".to_owned(),
-                            ));
+                            let cell_ty = "&'a std::cell::Cell<Option<(u64, eistla_ir::AVal<'a>)>>"
+                                .to_owned();
+                            let cell_p = if let Some(existing) =
+                                dedup_params.get(&(outer_cell.clone(), cell_ty.clone()))
+                            {
+                                existing.clone()
+                            } else {
+                                let name = format!("_hcell_{}", lid.0);
+                                dedup_params
+                                    .insert((outer_cell.clone(), cell_ty.clone()), name.clone());
+                                helper_params.push((name.clone(), cell_ty.clone()));
+                                call_args.push((outer_cell, cell_ty));
+                                name
+                            };
+                            let pcell_ty =
+                                "&'a std::cell::Cell<Option<(u64, u64, Option<u32>, eistla_ir::AVal<'a>)>>".to_owned();
+                            let pcell_p = if let Some(existing) =
+                                dedup_params.get(&(outer_primed_cell.clone(), pcell_ty.clone()))
+                            {
+                                existing.clone()
+                            } else {
+                                let name = format!("_hpcell_{}", lid.0);
+                                dedup_params.insert(
+                                    (outer_primed_cell.clone(), pcell_ty.clone()),
+                                    name.clone(),
+                                );
+                                helper_params.push((name.clone(), pcell_ty.clone()));
+                                call_args.push((outer_primed_cell, pcell_ty));
+                                name
+                            };
                             helper_env.bind_lazy(
                                 lid,
                                 LocalVarRepr::LazyHelper {
                                     cell: cell_p,
+                                    primed_cell: pcell_p,
                                     helper_fn: outer_hfn,
                                     captured_args: outer_caps_in_helper,
                                     memo_guard_in_pure: outer_pure_m,
                                     memo_guard_in_act: outer_act_m,
                                     memo_flag: forwarded_flag,
+                                    primed_memo_guard_in_pure: outer_primed_pure_m,
+                                    primed_memo_guard_in_act: outer_primed_act_m,
+                                    primed_memo_flag: forwarded_primed_flag,
+                                    has_prime: outer_has_prime,
                                     thunk_cid: outer_tcid,
                                     body_ptr: outer_bp,
                                     is_pure_total: outer_pure_t,
@@ -6918,6 +12012,17 @@ impl {sname} {{
                     Some(mf)
                 } else {
                     None
+                };
+                let primed_memo_flag = if primed_fastval_flag_terms.is_empty() {
+                    None
+                } else {
+                    let pmf = self.fresh_tmp("_pletm");
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {pmf}: bool = {};",
+                        primed_fastval_flag_terms.join(" && ")
+                    );
+                    Some(pmf)
                 };
 
                 let mut pure_parts: Vec<String> = Vec::new();
@@ -6947,6 +12052,33 @@ impl {sname} {{
                     format!("!solver.is_init && {}", pure_parts.join(" && "))
                 };
 
+                let mut primed_parts: Vec<String> = Vec::new();
+                for oid in &overridable_ops {
+                    let cond = format!("ctx.can_memo_arg(OpId({}), true)", oid.0);
+                    if !primed_parts.contains(&cond) {
+                        primed_parts.push(cond);
+                    }
+                }
+                for g in &primed_extra_guards {
+                    if !primed_parts.contains(g) {
+                        primed_parts.push(g.clone());
+                    }
+                }
+                let primed_memo_guard_in_pure = if primed_parts.iter().any(|g| g == "false") {
+                    "false".to_owned()
+                } else if primed_parts.is_empty() {
+                    "true".to_owned()
+                } else {
+                    primed_parts.join(" && ")
+                };
+                let primed_memo_guard_in_act = if primed_memo_guard_in_pure == "false" {
+                    "false".to_owned()
+                } else if primed_parts.is_empty() {
+                    "!solver.is_init".to_owned()
+                } else {
+                    format!("!solver.is_init && {primed_memo_guard_in_pure}")
+                };
+
                 // Emit `pub(super) fn fast_let_helper_*` once into `self.let_helper_cgu[helper_bucket]`.
                 let saved_out = std::mem::take(&mut self.out);
                 let _ = writeln!(
@@ -6955,7 +12087,7 @@ impl {sname} {{
                 );
                 let _ = write!(
                     self.out,
-                    "pub(super) fn {helper_fn_name}<'a>(\n    eval: &{sname},\n    ctx: &'a eistla_runtime::FastEvalCtx<'_>,\n    bump: &'a eistla_ir::Bump,\n    mut cache: Option<&mut eistla_runtime::StateCache<'_, 'a>>,\n    sv: &FastStateView<'_, 'a>,\n    in_prime: bool,\n    cell: Option<&'a std::cell::Cell<Option<eistla_ir::AVal<'a>>>>,\n"
+                    "pub(super) fn {helper_fn_name}<'a>(\n    eval: &{sname},\n    ctx: &'a eistla_runtime::FastEvalCtx<'_>,\n    bump: &'a eistla_ir::Bump,\n    mut cache: Option<&mut eistla_runtime::StateCache<'_, 'a>>,\n    sv: &FastStateView<'_, 'a>,\n    in_prime: bool,\n    cell: Option<&'a std::cell::Cell<Option<(u64, eistla_ir::AVal<'a>)>>>,\n    primed_cell: Option<&'a std::cell::Cell<Option<(u64, u64, Option<u32>, eistla_ir::AVal<'a>)>>>,\n"
                 );
                 for (pname, pty) in &helper_params {
                     let _ = writeln!(self.out, "    {pname}: {pty},");
@@ -6966,7 +12098,11 @@ impl {sname} {{
                 );
                 let _ = writeln!(
                     self.out,
-                    "    if let Some(c) = cell && let Some(_hit) = c.get() {{ return Ok(_hit); }}"
+                    "    if !in_prime && sv.cur_epoch() != 0 && let Some(c) = cell && let Some((_ce, _hit)) = c.get() && _ce == sv.cur_epoch() {{ return Ok(_hit); }}"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "    if sv.cur_epoch() != 0 && sv.next_epoch() != 0 && let Some(pc) = primed_cell && let Some((_ce, _ne, _es, _hit)) = pc.get() && _ce == sv.cur_epoch() && _ne == sv.next_epoch() && _es == sv.enabled_next.map(|(sid, _)| sid) {{ return Ok(_hit); }}"
                 );
                 let _ = writeln!(
                     self.out,
@@ -6985,7 +12121,7 @@ impl {sname} {{
                 );
                 let _ = writeln!(
                     self.out,
-                    "    if let Some(c) = cell {{ c.set(Some({res_var})); }}"
+                    "    if !in_prime && sv.cur_epoch() != 0 && let Some(c) = cell {{ c.set(Some((sv.cur_epoch(), {res_var}))); }} else if sv.cur_epoch() != 0 && sv.next_epoch() != 0 && let Some(pc) = primed_cell {{ pc.set(Some((sv.cur_epoch(), sv.next_epoch(), sv.enabled_next.map(|(sid, _)| sid), {res_var}))); }}"
                 );
                 let _ = writeln!(self.out, "    Ok({res_var})");
                 let _ = writeln!(self.out, "}}\n");
@@ -6995,11 +12131,16 @@ impl {sname} {{
                     d.local,
                     LocalVarRepr::LazyHelper {
                         cell,
+                        primed_cell,
                         helper_fn,
                         captured_args: call_args,
                         memo_guard_in_pure,
                         memo_guard_in_act,
                         memo_flag,
+                        primed_memo_guard_in_pure,
+                        primed_memo_guard_in_act,
+                        primed_memo_flag,
+                        has_prime,
                         thunk_cid,
                         body_ptr: std::ptr::from_ref::<HirExpr>(&d.body),
                         is_pure_total,
@@ -7012,11 +12153,21 @@ impl {sname} {{
                 let sibs = self.closures[cid].sibling_closures.clone();
                 if sibs.len() >= 2 {
                     if !bound_siblings.contains(&d.local) {
-                        let cap_vec = self.emit_capture_vec_expr(env, mode, indent);
-                        let cap_slice = self.fresh_tmp("_cap_sl");
-                        let _ = writeln!(
-                            self.out,
-                            "{indent}let {cap_slice} = bump.alloc_slice_copy(&{cap_vec});"
+                        let mut root_lids = Vec::new();
+                        for &(_, sib_cid) in &sibs {
+                            for &lid in &self.closures[sib_cid].captured {
+                                if !root_lids.contains(&lid) {
+                                    root_lids.push(lid);
+                                }
+                            }
+                        }
+                        let cap_slice = self.emit_filtered_capture_slice(
+                            &root_lids,
+                            env.order.len(),
+                            env,
+                            mode,
+                            indent,
+                            "_cap_sl",
                         );
                         for &(sib_lid, sib_cid) in &sibs {
                             self.mark_closure_used(sib_cid);
@@ -7030,13 +12181,8 @@ impl {sname} {{
                         }
                     }
                 } else {
-                    let cap_vec = self.emit_capture_vec_expr(env, mode, indent);
-                    let cap_slice = self.fresh_tmp("_cap_sl");
+                    let cap_slice = self.emit_closure_capture_slice(cid, env, mode, indent);
                     let cname = self.fresh_tmp(&format!("_lfn_{}", d.local.0));
-                    let _ = writeln!(
-                        self.out,
-                        "{indent}let {cap_slice} = bump.alloc_slice_copy(&{cap_vec});"
-                    );
                     let _ = writeln!(
                         self.out,
                         "{indent}let {cname} = FastVal::Callable(FastCallable::Closure {{ id: {cid}, captured: {cap_slice} }});"
@@ -7057,6 +12203,13 @@ impl {sname} {{
                     "false"
                 }
             }
+        }
+    }
+
+    fn mode_enabled_scope_expr(mode: EvalMode) -> String {
+        match mode {
+            EvalMode::Pure { sv, .. } => format!("{sv}.enabled_next.map(|(sid, _)| sid)"),
+            EvalMode::Action { .. } => "solver.enabled_scope_id".to_owned(),
         }
     }
 
@@ -7109,6 +12262,215 @@ impl {sname} {{
         Some(sl)
     }
 
+    fn expr_can_memo_set_pred_thunk(&self, expr: &HirExpr) -> bool {
+        fn check(this: &FastEmitter<'_>, e: &HirExpr, bad: &mut bool) {
+            if *bad {
+                return;
+            }
+            match e {
+                HirExpr::Builtin {
+                    op:
+                        BuiltinOp::Assert
+                        | BuiltinOp::RandomElement
+                        | BuiltinOp::RandomSubset
+                        | BuiltinOp::RandomSetOfSubsets
+                        | BuiltinOp::TestRandomSetOfSubsets
+                        | BuiltinOp::JavaTime
+                        | BuiltinOp::TLCGet
+                        | BuiltinOp::TLCSet
+                        | BuiltinOp::TLCGetOrDefault
+                        | BuiltinOp::Print
+                        | BuiltinOp::PrintT
+                        | BuiltinOp::PickSuccessor
+                        | BuiltinOp::ToolboxTETrace
+                        | BuiltinOp::ToolboxTEPosition
+                        | BuiltinOp::Trace
+                        | BuiltinOp::ToTrace
+                        | BuiltinOp::CounterExample
+                        | BuiltinOp::JsonSerialize
+                        | BuiltinOp::JsonDeserialize
+                        | BuiltinOp::NdJsonSerialize
+                        | BuiltinOp::NdJsonDeserialize
+                        | BuiltinOp::CBORSerialize
+                        | BuiltinOp::CBORDeserialize
+                        | BuiltinOp::IOSerialize
+                        | BuiltinOp::IODeserialize
+                        | BuiltinOp::Serialize
+                        | BuiltinOp::Deserialize
+                        | BuiltinOp::IOExec
+                        | BuiltinOp::IOEnvExec
+                        | BuiltinOp::IOExecTemplate
+                        | BuiltinOp::IOEnvExecTemplate
+                        | BuiltinOp::IOEnv
+                        | BuiltinOp::CSVWrite
+                        | BuiltinOp::CSVWriteRecord
+                        | BuiltinOp::CSVRead
+                        | BuiltinOp::CSVRecords,
+                    ..
+                } => {
+                    *bad = true;
+                }
+                HirExpr::Const { op, .. }
+                | HirExpr::OpCall { op, .. }
+                | HirExpr::OpRef { op, .. }
+                    if this
+                        .op_side_effect_or_overridable
+                        .get(usize::from(op.0))
+                        .copied()
+                        .unwrap_or(false) =>
+                {
+                    *bad = true;
+                }
+                _ => {}
+            }
+            if !*bad {
+                visit_expr_children(e, &mut |c| check(this, c, bad));
+            }
+        }
+        let mut bad = false;
+        check(self, expr, &mut bad);
+        !bad
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn emit_filtered_capture_slice(
+        &mut self,
+        root_lids: &[LocalId],
+        max_len: usize,
+        env: &LocalEnv,
+        mode: EvalMode,
+        indent: &str,
+        prefix: &str,
+    ) -> String {
+        let cap_len = max_len.min(env.order.len());
+        if cap_len == 0 || root_lids.is_empty() {
+            return "&[]".to_owned();
+        }
+        let mut needed: HashSet<LocalId> = HashSet::new();
+        for &lid in &env.order[..cap_len] {
+            if root_lids.contains(&lid) {
+                needed.insert(lid);
+            }
+        }
+        if needed.is_empty() {
+            return "&[]".to_owned();
+        }
+        for k in (0..cap_len).rev() {
+            let lid = env.order[k];
+            if !needed.contains(&lid) {
+                continue;
+            }
+            if let Some(LocalVarRepr::LazyHelper { body_ptr, .. }) = env.bindings.get(&lid) {
+                // SAFETY: `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
+                let body = unsafe { &**body_ptr };
+                for &prev_lid in &env.order[..k] {
+                    if body.uses_local(prev_lid) {
+                        needed.insert(prev_lid);
+                    }
+                }
+            }
+        }
+        let ordered_needed: Vec<LocalId> = env.order[..cap_len]
+            .iter()
+            .copied()
+            .filter(|lid| needed.contains(lid))
+            .collect();
+        if let Some(sl) = self.try_emit_inline_capture_slice(&ordered_needed, env, indent, prefix) {
+            return sl;
+        }
+        let mut emitted_vars: HashMap<LocalId, String> = HashMap::new();
+        let mut emitted_order: Vec<LocalId> = Vec::new();
+        for &lid in &ordered_needed {
+            if let Some(repr) = env.bindings.get(&lid).cloned() {
+                match repr {
+                    LocalVarRepr::AValExpr(e) => {
+                        let fv = self.fresh_tmp("_capv");
+                        let _ = writeln!(self.out, "{indent}let {fv} = FastVal::Val({e});");
+                        emitted_vars.insert(lid, fv);
+                        emitted_order.push(lid);
+                    }
+                    LocalVarRepr::FastValExpr(e) => {
+                        emitted_vars.insert(lid, e);
+                        emitted_order.push(lid);
+                    }
+                    LocalVarRepr::LazyHelper {
+                        cell,
+                        primed_cell,
+                        memo_guard_in_pure,
+                        memo_guard_in_act,
+                        memo_flag,
+                        primed_memo_guard_in_pure,
+                        primed_memo_guard_in_act,
+                        primed_memo_flag,
+                        has_prime,
+                        thunk_cid,
+                        body_ptr,
+                        ..
+                    } => {
+                        self.mark_closure_used(thunk_cid);
+                        // SAFETY: `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
+                        let body = unsafe { &*body_ptr };
+                        let direct: Vec<String> = emitted_order
+                            .iter()
+                            .filter(|&&d| body.uses_local(d))
+                            .map(|d| format!("(LocalId({}), {})", d.0, emitted_vars[d]))
+                            .collect();
+                        let cslice = if direct.is_empty() {
+                            "&[]".to_owned()
+                        } else {
+                            let cs = self.fresh_tmp("_thc");
+                            let _ = writeln!(
+                                self.out,
+                                "{indent}let {cs} = bump.alloc_slice_copy(&[{}]);",
+                                direct.join(", ")
+                            );
+                            cs
+                        };
+                        let memo_expr = Self::lazy_helper_thunk_memo_expr(
+                            mode,
+                            &cell,
+                            &memo_guard_in_pure,
+                            &memo_guard_in_act,
+                            memo_flag.as_deref(),
+                        );
+                        let pcond = Self::primed_memo_cond_for_mode(
+                            mode,
+                            has_prime,
+                            &primed_memo_guard_in_pure,
+                            &primed_memo_guard_in_act,
+                            primed_memo_flag.as_deref(),
+                        );
+                        let pmemo_expr = Self::lazy_helper_cell_opt_expr(&pcond, &primed_cell);
+                        let ip_expr = Self::mode_in_prime_expr(mode);
+                        let es_expr = Self::mode_enabled_scope_expr(mode);
+                        let th_var = self.fresh_tmp("_thv");
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {th_var} = FastVal::Thunk {{ id: {thunk_cid}, captured: {cslice}, memo: {memo_expr}, primed_memo: {pmemo_expr}, in_prime: {ip_expr}, enabled_scope_id: {es_expr} }};"
+                        );
+                        emitted_vars.insert(lid, th_var);
+                        emitted_order.push(lid);
+                    }
+                }
+            }
+        }
+        let root_items: Vec<String> = emitted_order
+            .iter()
+            .filter(|&&d| root_lids.contains(&d))
+            .map(|d| format!("(LocalId({}), {})", d.0, emitted_vars[d]))
+            .collect();
+        if root_items.is_empty() {
+            return "&[]".to_owned();
+        }
+        let sl = self.fresh_tmp(prefix);
+        let _ = writeln!(
+            self.out,
+            "{indent}let {sl} = bump.alloc_slice_copy(&[{}]);",
+            root_items.join(", ")
+        );
+        sl
+    }
+
     fn emit_lazy_helper_capture_slice(
         &mut self,
         target_lid: LocalId,
@@ -7124,125 +12486,20 @@ impl {sname} {{
         if prefix_len == 0 {
             return "&[]".to_owned();
         }
-        if let Some(sl) =
-            self.try_emit_inline_capture_slice(&env.order[..prefix_len], env, indent, "_thsl")
+        let root_lids: Vec<LocalId> = if let Some(LocalVarRepr::LazyHelper { body_ptr, .. }) =
+            env.bindings.get(&target_lid)
         {
-            return sl;
-        }
-        let vname = self.fresh_tmp("_caps");
-        let _ = writeln!(
-            self.out,
-            "{indent}let mut {vname}: Vec<(LocalId, FastVal<'a>)> = Vec::with_capacity({prefix_len});"
-        );
-        for &lid in &env.order[..prefix_len] {
-            if let Some(repr) = env.bindings.get(&lid).cloned() {
-                match repr {
-                    LocalVarRepr::AValExpr(e) => {
-                        let _ = writeln!(
-                            self.out,
-                            "{indent}{vname}.push((LocalId({}), FastVal::Val({e})));",
-                            lid.0
-                        );
-                    }
-                    LocalVarRepr::FastValExpr(e) => {
-                        let _ =
-                            writeln!(self.out, "{indent}{vname}.push((LocalId({}), {e}));", lid.0);
-                    }
-                    LocalVarRepr::LazyHelper {
-                        cell,
-                        memo_guard_in_pure,
-                        memo_guard_in_act,
-                        memo_flag,
-                        thunk_cid,
-                        ..
-                    } => {
-                        self.mark_closure_used(thunk_cid);
-                        let cslice = self.fresh_tmp("_thc");
-                        let memo_expr = Self::lazy_helper_thunk_memo_expr(
-                            mode,
-                            &cell,
-                            &memo_guard_in_pure,
-                            &memo_guard_in_act,
-                            memo_flag.as_deref(),
-                        );
-                        let ip_expr = Self::mode_in_prime_expr(mode);
-                        let _ = writeln!(
-                            self.out,
-                            "{indent}let {cslice} = bump.alloc_slice_copy(&{vname});"
-                        );
-                        let _ = writeln!(
-                            self.out,
-                            "{indent}{vname}.push((LocalId({}), FastVal::Thunk {{ id: {thunk_cid}, captured: {cslice}, memo: {memo_expr}, in_prime: {ip_expr} }}));",
-                            lid.0
-                        );
-                    }
-                }
-            }
-        }
-        let sl = self.fresh_tmp("_thsl");
-        let _ = writeln!(
-            self.out,
-            "{indent}let {sl} = bump.alloc_slice_copy(&{vname});"
-        );
-        sl
-    }
-
-    fn emit_capture_vec_expr(&mut self, env: &LocalEnv, mode: EvalMode, indent: &str) -> String {
-        if env.order.is_empty() {
-            return "Vec::<(LocalId, FastVal<'a>)>::new()".to_owned();
-        }
-        let vname = self.fresh_tmp("_caps");
-        let _ = writeln!(
-            self.out,
-            "{indent}let mut {vname}: Vec<(LocalId, FastVal<'a>)> = Vec::with_capacity({});",
-            env.order.len()
-        );
-        for &lid in &env.order {
-            if let Some(repr) = env.bindings.get(&lid).cloned() {
-                match repr {
-                    LocalVarRepr::AValExpr(e) => {
-                        let _ = writeln!(
-                            self.out,
-                            "{indent}{vname}.push((LocalId({}), FastVal::Val({e})));",
-                            lid.0
-                        );
-                    }
-                    LocalVarRepr::FastValExpr(e) => {
-                        let _ =
-                            writeln!(self.out, "{indent}{vname}.push((LocalId({}), {e}));", lid.0);
-                    }
-                    LocalVarRepr::LazyHelper {
-                        cell,
-                        memo_guard_in_pure,
-                        memo_guard_in_act,
-                        memo_flag,
-                        thunk_cid,
-                        ..
-                    } => {
-                        self.mark_closure_used(thunk_cid);
-                        let cslice = self.fresh_tmp("_thc");
-                        let memo_expr = Self::lazy_helper_thunk_memo_expr(
-                            mode,
-                            &cell,
-                            &memo_guard_in_pure,
-                            &memo_guard_in_act,
-                            memo_flag.as_deref(),
-                        );
-                        let ip_expr = Self::mode_in_prime_expr(mode);
-                        let _ = writeln!(
-                            self.out,
-                            "{indent}let {cslice} = bump.alloc_slice_copy(&{vname});"
-                        );
-                        let _ = writeln!(
-                            self.out,
-                            "{indent}{vname}.push((LocalId({}), FastVal::Thunk {{ id: {thunk_cid}, captured: {cslice}, memo: {memo_expr}, in_prime: {ip_expr} }}));",
-                            lid.0
-                        );
-                    }
-                }
-            }
-        }
-        vname
+            // SAFETY: `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
+            let body = unsafe { &**body_ptr };
+            env.order[..prefix_len]
+                .iter()
+                .copied()
+                .filter(|&lid| body.uses_local(lid))
+                .collect()
+        } else {
+            env.order[..prefix_len].to_vec()
+        };
+        self.emit_filtered_capture_slice(&root_lids, prefix_len, env, mode, indent, "_thsl")
     }
 
     fn emit_closure_capture_slice(
@@ -7255,16 +12512,8 @@ impl {sname} {{
         if self.closures[cid].captured.is_empty() || env.order.is_empty() {
             return "&[]".to_owned();
         }
-        if let Some(sl) = self.try_emit_inline_capture_slice(&env.order, env, indent, "_ccap") {
-            return sl;
-        }
-        let cap_vec = self.emit_capture_vec_expr(env, mode, indent);
-        let sl = self.fresh_tmp("_ccap");
-        let _ = writeln!(
-            self.out,
-            "{indent}let {sl} = bump.alloc_slice_copy(&{cap_vec});"
-        );
-        sl
+        let root_lids = self.closures[cid].captured.clone();
+        self.emit_filtered_capture_slice(&root_lids, env.order.len(), env, mode, indent, "_ccap")
     }
 
     fn expr_has_prime_enabled_or_local_call(expr: &HirExpr) -> bool {
@@ -7273,6 +12522,8 @@ impl {sname} {{
             HirExpr::Prime(_, _)
                 | HirExpr::Unchanged(_, _)
                 | HirExpr::Enabled(_, _)
+                | HirExpr::EnabledScope { .. }
+                | HirExpr::ActionCompose(..)
                 | HirExpr::LocalCall { .. }
         );
         if !bad {
@@ -7283,6 +12534,72 @@ impl {sname} {{
             });
         }
         bad
+    }
+
+    fn arg_primed_memo_guard_for_mode(
+        &self,
+        expr: &HirExpr,
+        env: &LocalEnv,
+        mode: EvalMode,
+    ) -> String {
+        let (_, overridable_ops) = self.analyze_let_memo_safety(expr, None);
+        let mode_cond = match mode {
+            EvalMode::Pure { .. } => String::new(),
+            EvalMode::Action { .. } => "!solver.is_init".to_owned(),
+        };
+        let mut parts: Vec<String> = Vec::new();
+        for oid in overridable_ops {
+            let cond = format!("ctx.can_memo_arg(OpId({}), true)", oid.0);
+            if !parts.contains(&cond) {
+                parts.push(cond);
+            }
+        }
+        for &lid in &env.order {
+            if !crate::opt::expr_uses_local(expr, lid) {
+                continue;
+            }
+            match env.bindings.get(&lid) {
+                Some(LocalVarRepr::FastValExpr(fv_expr)) => {
+                    let f_term = self.fastval_memo_safe_expr(fv_expr, mode, true);
+                    if !parts.contains(&f_term) {
+                        parts.push(f_term);
+                    }
+                }
+                Some(LocalVarRepr::LazyHelper {
+                    primed_memo_guard_in_pure,
+                    primed_memo_guard_in_act,
+                    primed_memo_flag,
+                    ..
+                }) => {
+                    let lg = Self::primed_memo_cond_for_mode(
+                        mode,
+                        true,
+                        primed_memo_guard_in_pure,
+                        primed_memo_guard_in_act,
+                        primed_memo_flag.as_deref(),
+                    );
+                    if lg == "false" {
+                        return "false".to_owned();
+                    }
+                    if lg != "true" {
+                        for piece in lg.split(" && ") {
+                            if !parts.iter().any(|p| p == piece) {
+                                parts.push(piece.to_owned());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !mode_cond.is_empty() && !parts.iter().any(|p| p == &mode_cond) {
+            parts.push(mode_cond);
+        }
+        if parts.is_empty() {
+            "true".to_owned()
+        } else {
+            parts.join(" && ")
+        }
     }
 
     fn arg_memo_guard_for_mode(&self, expr: &HirExpr, env: &LocalEnv, mode: EvalMode) -> String {
@@ -7316,7 +12633,7 @@ impl {sname} {{
             }
             match env.bindings.get(&lid) {
                 Some(LocalVarRepr::FastValExpr(fv_expr)) => {
-                    let f_term = self.fastval_memo_safe_expr(fv_expr, mode);
+                    let f_term = self.fastval_memo_safe_expr(fv_expr, mode, false);
                     if !parts.contains(&f_term) {
                         parts.push(f_term);
                     }
@@ -7359,12 +12676,18 @@ impl {sname} {{
         }
     }
 
-    fn emit_enabled_isolated_env(&mut self, env: &LocalEnv, indent: &str) -> LocalEnv {
+    fn emit_enabled_isolated_env(
+        &mut self,
+        env: &LocalEnv,
+        ip_expr: &str,
+        indent: &str,
+    ) -> LocalEnv {
         let mut sub_env = env.clone();
         sub_env.hoists.clear();
         sub_env.memo0_hoists.clear();
         sub_env.func_entry_vals.clear();
         let mut cell_remap: HashMap<String, String> = HashMap::new();
+        let mut pcell_remap: HashMap<String, String> = HashMap::new();
         let remap_cell = |this: &mut Self, old: &str, map: &mut HashMap<String, String>| {
             if let Some(existing) = map.get(old) {
                 return existing.clone();
@@ -7372,33 +12695,51 @@ impl {sname} {{
             let rf = this.fresh_tmp("_encell");
             let _ = writeln!(
                 this.out,
-                "{indent}let {rf}: &'a std::cell::Cell<Option<eistla_ir::AVal<'a>>> = bump.alloc_cell(None);"
+                "{indent}let {rf}: &'a std::cell::Cell<Option<(u64, eistla_ir::AVal<'a>)>> = bump.alloc_cell(None);"
             );
             let _ = writeln!(this.out, "{indent}let _ = {rf};");
             map.insert(old.to_owned(), rf.clone());
             rf
         };
+        let remap_primed_cell = |this: &mut Self, old: &str, map: &mut HashMap<String, String>| {
+            if let Some(existing) = map.get(old) {
+                return existing.clone();
+            }
+            let rf = this.fresh_tmp("_enpcell");
+            let _ = writeln!(
+                this.out,
+                "{indent}let {rf}: &'a std::cell::Cell<Option<(u64, u64, Option<u32>, eistla_ir::AVal<'a>)>> = bump.alloc_cell(None);"
+            );
+            let _ = writeln!(this.out, "{indent}let _ = {rf};");
+            map.insert(old.to_owned(), rf.clone());
+            rf
+        };
+        let remap_unprimed_cells = ip_expr != "false";
         let order = sub_env.order.clone();
         for lid in order {
             match sub_env.bindings.get_mut(&lid) {
                 Some(LocalVarRepr::LazyHelper {
+                    cell,
+                    primed_cell,
                     captured_args,
-                    memo_guard_in_pure,
-                    memo_guard_in_act,
-                    memo_flag,
                     ..
                 }) => {
-                    "false".clone_into(memo_guard_in_pure);
-                    "false".clone_into(memo_guard_in_act);
-                    *memo_flag = None;
+                    if remap_unprimed_cells {
+                        *cell = remap_cell(self, cell, &mut cell_remap);
+                    }
+                    *primed_cell = remap_primed_cell(self, primed_cell, &mut pcell_remap);
                     let mut fastval_remaps = Vec::new();
                     for (idx, (arg_expr, arg_ty)) in captured_args.iter_mut().enumerate() {
-                        if arg_ty == "&'a std::cell::Cell<Option<eistla_ir::AVal<'a>>>" {
+                        if remap_unprimed_cells
+                            && arg_ty == "&'a std::cell::Cell<Option<(u64, eistla_ir::AVal<'a>)>>"
+                        {
                             *arg_expr = remap_cell(self, arg_expr, &mut cell_remap);
+                        } else if arg_ty
+                            == "&'a std::cell::Cell<Option<(u64, u64, Option<u32>, eistla_ir::AVal<'a>)>>"
+                        {
+                            *arg_expr = remap_primed_cell(self, arg_expr, &mut pcell_remap);
                         } else if arg_ty == "FastVal<'a>" {
                             fastval_remaps.push((idx, arg_expr.clone()));
-                        } else if arg_ty == "bool" {
-                            "false".clone_into(arg_expr);
                         }
                     }
                     for (idx, old) in fastval_remaps {
@@ -7439,6 +12780,10 @@ impl {sname} {{
         let (sv_expr, ip_expr, ce, d_expr) =
             self.emit_split_sv_cache(mode, cache_expr, depth_expr, indent);
         let cur_buf = self.fresh_tmp("_enc");
+        let cur_opt = self.fresh_tmp("_enco");
+        let use_opt = self.fresh_tmp("_encuo");
+        let cur_mask = self.fresh_tmp("_encm");
+        let cur_comp = self.fresh_tmp("_encc");
         let found = self.fresh_tmp("_enf");
         let sp = span_expr(span);
         let sub_ce = match ip_expr {
@@ -7446,24 +12791,64 @@ impl {sname} {{
             "false" => ce,
             _ => format!("if {ip_expr} {{ None }} else {{ {ce} }}"),
         };
-        let _ = writeln!(
-            self.out,
-            "{indent}let mut {cur_buf} = Vec::with_capacity(eval.spec.vars.len());"
-        );
-        let _ = writeln!(
-            self.out,
-            "{indent}{}.cur_slice_checked(&eval.spec, {ip_expr}, {sp}, &mut {cur_buf})?;",
-            sv_expr.trim_start_matches('&')
-        );
+        if self.spec.vars.len() <= 128 {
+            let _ = writeln!(
+                self.out,
+                "{indent}let ({cur_buf}, {cur_mask}, {cur_comp}) = {}.enabled_unprimed_parts(eval.spec.vars.len(), {ip_expr}, {sp})?;",
+                sv_expr.trim_start_matches('&')
+            );
+        } else {
+            let _ = writeln!(
+                self.out,
+                "{indent}let mut {cur_buf} = Vec::with_capacity(eval.spec.vars.len());"
+            );
+            let _ = writeln!(self.out, "{indent}let mut {cur_opt} = Vec::new();");
+            let _ = writeln!(
+                self.out,
+                "{indent}let {use_opt} = {}.enabled_unprimed_parts(eval.spec.vars.len(), {ip_expr}, {sp}, &mut {cur_buf}, &mut {cur_opt})?;",
+                sv_expr.trim_start_matches('&')
+            );
+        }
         let _ = writeln!(self.out, "{indent}let mut {found} = false;");
         let _ = writeln!(self.out, "{indent}{{");
         let inner_block_i = format!("{indent}    ");
-        let mut sub_env = self.emit_enabled_isolated_env(env, &inner_block_i);
+        let mut sub_env = self.emit_enabled_isolated_env(env, ip_expr, &inner_block_i);
+        let _ = writeln!(
+            self.out,
+            "{inner_block_i}let _solver_act_guard = eistla_ir::TlcSolverActionGuard::push(None);"
+        );
         let _ = writeln!(
             self.out,
             "{inner_block_i}let mut _sub = FastActSolver::new(eval, ctx, bump, {sub_ce}, false, &{cur_buf});"
         );
+        if self.spec.vars.len() <= 128 {
+            let _ = writeln!(self.out, "{inner_block_i}_sub.unprimed_mask = {cur_mask};");
+            let _ = writeln!(
+                self.out,
+                "{inner_block_i}_sub.unprimed_complete = {cur_comp};"
+            );
+        } else {
+            let _ = writeln!(
+                self.out,
+                "{inner_block_i}if {use_opt} {{ _sub.unprimed_opt = Some(&{cur_opt}); }}"
+            );
+        }
         let _ = writeln!(self.out, "{inner_block_i}_sub.depth = {d_expr};");
+        if ip_expr == "false" {
+            let _ = writeln!(
+                self.out,
+                "{inner_block_i}_sub.enabled_cur = ({sv_expr}).enabled_cur.to_vec();"
+            );
+            let _ = writeln!(
+                self.out,
+                "{inner_block_i}if ({sv_expr}).has_complete_cur() {{ _sub.cur_epoch = ({sv_expr}).cur_epoch(); }}"
+            );
+        } else if ip_expr != "true" {
+            let _ = writeln!(
+                self.out,
+                "{inner_block_i}if !{ip_expr} {{ _sub.enabled_cur = ({sv_expr}).enabled_cur.to_vec(); if ({sv_expr}).has_complete_cur() {{ _sub.cur_epoch = ({sv_expr}).cur_epoch(); }} }}"
+            );
+        }
         let _ = writeln!(
             self.out,
             "{inner_block_i}let _en_res = (|| -> EvalResult<bool> {{"
@@ -7501,17 +12886,33 @@ impl {sname} {{
         let first_order = def.params.iter().all(|p| p.arity == 0);
 
         if !self.has_compiled_fast_op(def) {
-            let arg_vars =
-                self.emit_bound_fast_args(args, env, mode, cache_expr, depth_expr, indent, "_fva");
-            let (sv_expr, ip_expr, ce, d_expr) =
-                self.emit_split_sv_cache(mode, cache_expr, depth_expr, indent);
-            let t = self.fresh_tmp("_tcall");
-            let _ = writeln!(
-                self.out,
-                "{indent}let {t} = eval.dispatch_op_fast(ctx, bump, {ce}, OpId({}), {sv_expr}, {ip_expr}, &[{}], {sp}, {d_expr} + 1)?;",
-                op_id.0,
-                arg_vars.join(", ")
+            let keep_lazy = self.op_may_prime_param[usize::from(op_id.0)];
+            let arg_vars = self.emit_bound_fast_args(
+                args, env, mode, cache_expr, depth_expr, keep_lazy, indent, "_fva",
             );
+            let t = self.fresh_tmp("_tcall");
+            if matches!(mode, EvalMode::Action { .. }) {
+                let inner = format!("{indent}    ");
+                let _ = writeln!(self.out, "{indent}let {t} = {{");
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.dispatch_op_fast(ctx, bump, {ce}, OpId({}), {sv_expr}, {ip_expr}, &[{}], {sp}, {d_expr} + 1)?",
+                    op_id.0,
+                    arg_vars.join(", ")
+                );
+                let _ = writeln!(self.out, "{indent}}};");
+            } else {
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, indent);
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eval.dispatch_op_fast(ctx, bump, {ce}, OpId({}), {sv_expr}, {ip_expr}, &[{}], {sp}, {d_expr} + 1)?;",
+                    op_id.0,
+                    arg_vars.join(", ")
+                );
+            }
             return t;
         }
 
@@ -7528,7 +12929,7 @@ impl {sname} {{
                     op_id.0
                 );
                 let (sv_expr, ip_expr, ce, d_expr) =
-                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                    self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
                 let _ = writeln!(
                     self.out,
                     "{inner}fast_frame({fname}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, {sp}, {d_expr} + 1), \"{op_name}\", {sp})?"
@@ -7541,19 +12942,35 @@ impl {sname} {{
                                                 call_indent: &str,
                                                 arg_vars: &[String]|
              -> String {
-                let (sv_expr, ip_expr, ce, d_expr) =
-                    this.emit_split_sv_cache(mode, cache_expr, depth_expr, call_indent);
                 let fname = Self::fn_path_op(def);
                 let ct = this.fresh_tmp("_call");
                 let op_name = escape_rust_str(&def.name);
-                let _ = write!(
-                    this.out,
-                    "{call_indent}let {ct} = fast_frame({fname}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, "
-                );
-                for av in arg_vars {
-                    let _ = write!(this.out, "{av}, ");
+                if matches!(mode, EvalMode::Action { .. }) {
+                    let inner = format!("{call_indent}    ");
+                    let _ = writeln!(this.out, "{call_indent}let {ct} = {{");
+                    let (sv_expr, ip_expr, ce, d_expr) =
+                        this.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
+                    let _ = write!(
+                        this.out,
+                        "{inner}fast_frame({fname}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, "
+                    );
+                    for av in arg_vars {
+                        let _ = write!(this.out, "{av}, ");
+                    }
+                    let _ = writeln!(this.out, "{sp}, {d_expr} + 1), \"{op_name}\", {sp})?");
+                    let _ = writeln!(this.out, "{call_indent}}};");
+                } else {
+                    let (sv_expr, ip_expr, ce, d_expr) =
+                        this.emit_split_sv_cache(mode, cache_expr, depth_expr, call_indent);
+                    let _ = write!(
+                        this.out,
+                        "{call_indent}let {ct} = fast_frame({fname}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, "
+                    );
+                    for av in arg_vars {
+                        let _ = write!(this.out, "{av}, ");
+                    }
+                    let _ = writeln!(this.out, "{sp}, {d_expr} + 1), \"{op_name}\", {sp})?;");
                 }
-                let _ = writeln!(this.out, "{sp}, {d_expr} + 1), \"{op_name}\", {sp})?;");
                 ct
             };
             let emit_compiled_call = |this: &mut Self,
@@ -7590,18 +13007,32 @@ impl {sname} {{
                     mode,
                     cache_expr,
                     depth_expr,
+                    this.op_may_prime_param[usize::from(op_id.0)],
                     call_indent,
                 );
                 let da = this.fresh_tmp("_lzdargs");
                 let _ = writeln!(this.out, "{call_indent}let {da} = [{}];", dargs.join(", "));
-                let (sv_expr, ip_expr, ce, d_expr) =
-                    this.emit_split_sv_cache(mode, cache_expr, depth_expr, call_indent);
                 let ct = this.fresh_tmp("_lzdcall");
-                let _ = writeln!(
-                    this.out,
-                    "{call_indent}let {ct} = eval.eval_op_dyn_with_dargs(ctx, bump, {ce}, OpId({}), &{da}, {sv_expr}, {ip_expr}, {sp}, {d_expr} + 1)?;",
-                    op_id.0
-                );
+                if matches!(mode, EvalMode::Action { .. }) {
+                    let inner = format!("{call_indent}    ");
+                    let _ = writeln!(this.out, "{call_indent}let {ct} = {{");
+                    let (sv_expr, ip_expr, ce, d_expr) =
+                        this.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
+                    let _ = writeln!(
+                        this.out,
+                        "{inner}eval.eval_op_dyn_with_dargs(ctx, bump, {ce}, OpId({}), &{da}, {sv_expr}, {ip_expr}, {sp}, {d_expr} + 1)?",
+                        op_id.0
+                    );
+                    let _ = writeln!(this.out, "{call_indent}}};");
+                } else {
+                    let (sv_expr, ip_expr, ce, d_expr) =
+                        this.emit_split_sv_cache(mode, cache_expr, depth_expr, call_indent);
+                    let _ = writeln!(
+                        this.out,
+                        "{call_indent}let {ct} = eval.eval_op_dyn_with_dargs(ctx, bump, {ce}, OpId({}), &{da}, {sv_expr}, {ip_expr}, {sp}, {d_expr} + 1)?;",
+                        op_id.0
+                    );
+                }
                 ct
             };
             let emit_func_with_call = |this: &mut Self,
@@ -7651,24 +13082,44 @@ impl {sname} {{
                     let _ = writeln!(this.out, "{call_indent}{fv}.ensure_is_func({sp})?;");
                     (fv, kv)
                 };
-                let kv_valid = this.fresh_tmp("_fwk");
+                let ft = this.fresh_tmp("_fw");
+                let inner = format!("{call_indent}    ");
+                let mut fw_env = call_env.clone();
                 let _ = writeln!(
                     this.out,
-                    "{call_indent}let {kv_valid} = {fv}.validate_func_with_key({kv}, ctx.shapes(), bump, {sp})?;"
+                    "{call_indent}let {ft} = if !{kv}.contains_str_or_seq() && !{fv}.domain_has_str_or_seq() {{"
+                );
+                let kv_valid = this.fresh_tmp("_fwk");
+                let validate_fn = if func_first {
+                    "validate_func_with_key"
+                } else {
+                    "validate_func_with_key_rev"
+                };
+                let _ = writeln!(
+                    this.out,
+                    "{inner}let {kv_valid} = {fv}.{validate_fn}({kv}, ctx.shapes(), bump, {sp})?;"
                 );
                 let vv = this.emit_aval_expr(
                     &args[pv],
-                    call_env,
+                    &mut fw_env,
                     mode,
                     cache_expr,
                     depth_expr,
-                    call_indent,
+                    &inner,
                 );
-                let ft = this.fresh_tmp("_fw");
+                let apply_fn = if func_first {
+                    "func_with_validated"
+                } else {
+                    "func_with_validated_rev"
+                };
                 let _ = writeln!(
                     this.out,
-                    "{call_indent}let {ft} = {fv}.func_with_validated({kv_valid}, {vv}, ctx.shapes(), bump, {sp})?;"
+                    "{inner}{fv}.{apply_fn}({kv_valid}, {vv}, ctx.shapes(), bump, {sp})?"
                 );
+                let _ = writeln!(this.out, "{call_indent}}} else {{");
+                let dt = emit_lazy_dyn_call(this, call_env, &inner);
+                let _ = writeln!(this.out, "{inner}{dt}");
+                let _ = writeln!(this.out, "{call_indent}}};");
                 ft
             };
             match lazy_plan {
@@ -7722,8 +13173,14 @@ impl {sname} {{
                     }
                     if all_ok && !cell_checks.is_empty() {
                         let mut cond_parts = guards;
+                        let cur_ep_expr = match mode {
+                            EvalMode::Pure { sv, .. } => format!("{sv}.cur_epoch()"),
+                            EvalMode::Action { .. } => "solver.cur_epoch".to_owned(),
+                        };
                         for (_, cell, cv) in &cell_checks {
-                            cond_parts.push(format!("let Some({cv}) = {cell}.get()"));
+                            cond_parts.push(format!(
+                                "let Some((_cce_{cv}, {cv})) = {cell}.get() && _cce_{cv} == {cur_ep_expr} && _cce_{cv} != 0"
+                            ));
                         }
                         let cond = cond_parts.join(" && ");
                         let t = self.fresh_tmp("_cfw");
@@ -7745,7 +13202,7 @@ impl {sname} {{
                             }
                         }
                         let (sv_expr, ip_expr, ce, d_expr) =
-                            self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                            self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
                         let fname = Self::fn_path_op(def);
                         let op_name = escape_rust_str(&def.name);
                         let _ = write!(
@@ -7777,10 +13234,10 @@ impl {sname} {{
                         );
                         let mut f_env = env.clone();
                         let fv_args = self.emit_bound_fast_args(
-                            args, &mut f_env, mode, cache_expr, depth_expr, &inner, "_lzfv",
+                            args, &mut f_env, mode, cache_expr, depth_expr, false, &inner, "_lzfv",
                         );
                         let (sv_expr, ip_expr, ce, d_expr) =
-                            self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                            self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
                         let fname = Self::fn_path_op_lazy(def);
                         let op_name = escape_rust_str(&def.name);
                         let ct = self.fresh_tmp("_lzfc");
@@ -7914,21 +13371,39 @@ impl {sname} {{
                 }
             }
         } else {
-            let arg_vars =
-                self.emit_bound_fast_args(args, env, mode, cache_expr, depth_expr, indent, "_hva");
-            let (sv_expr, ip_expr, ce, d_expr) =
-                self.emit_split_sv_cache(mode, cache_expr, depth_expr, indent);
+            let keep_lazy = self.op_may_prime_param[usize::from(op_id.0)];
+            let arg_vars = self.emit_bound_fast_args(
+                args, env, mode, cache_expr, depth_expr, keep_lazy, indent, "_hva",
+            );
             let fname = Self::fn_path_op(def);
             let t = self.fresh_tmp("_hcall");
             let op_name = escape_rust_str(&def.name);
-            let _ = write!(
-                self.out,
-                "{indent}let {t} = fast_frame({fname}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, "
-            );
-            for av in &arg_vars {
-                let _ = write!(self.out, "{av}, ");
+            if matches!(mode, EvalMode::Action { .. }) {
+                let inner = format!("{indent}    ");
+                let _ = writeln!(self.out, "{indent}let {t} = {{");
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
+                let _ = write!(
+                    self.out,
+                    "{inner}fast_frame({fname}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, "
+                );
+                for av in &arg_vars {
+                    let _ = write!(self.out, "{av}, ");
+                }
+                let _ = writeln!(self.out, "{sp}, {d_expr} + 1), \"{op_name}\", {sp})?");
+                let _ = writeln!(self.out, "{indent}}};");
+            } else {
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, indent);
+                let _ = write!(
+                    self.out,
+                    "{indent}let {t} = fast_frame({fname}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, "
+                );
+                for av in &arg_vars {
+                    let _ = write!(self.out, "{av}, ");
+                }
+                let _ = writeln!(self.out, "{sp}, {d_expr} + 1), \"{op_name}\", {sp})?;");
             }
-            let _ = writeln!(self.out, "{sp}, {d_expr} + 1), \"{op_name}\", {sp})?;");
             t
         }
     }
@@ -7937,6 +13412,11 @@ impl {sname} {{
         match pat {
             BinderPattern::Single(id) => out.push(*id),
             BinderPattern::Tuple(ids) => out.extend_from_slice(ids),
+            BinderPattern::NestedTuple(pats) => {
+                for sub in pats {
+                    Self::collect_pattern_locals(sub, out);
+                }
+            }
         }
     }
 
@@ -7971,6 +13451,22 @@ impl {sname} {{
                     }
                     Self::collect_pattern_locals(&b.pattern, &mut inner);
                 }
+                Self::expr_has_unsafe_env_local(body, env, &inner)
+            }
+            HirExpr::RecFunc {
+                self_local,
+                binders,
+                body,
+                ..
+            } => {
+                let mut inner = allow_locals.to_vec();
+                for b in binders {
+                    if Self::expr_has_unsafe_env_local(&b.set, env, &inner) {
+                        return true;
+                    }
+                    Self::collect_pattern_locals(&b.pattern, &mut inner);
+                }
+                inner.push(*self_local);
                 Self::expr_has_unsafe_env_local(body, env, &inner)
             }
             HirExpr::SetFilter {
@@ -8026,8 +13522,88 @@ impl {sname} {{
         }
     }
 
+    fn expr_is_state_and_local_independent(expr: &HirExpr) -> bool {
+        match expr {
+            HirExpr::Bool(_)
+            | HirExpr::Int(_)
+            | HirExpr::Real(_, _)
+            | HirExpr::Str(_)
+            | HirExpr::BuiltinSet(_)
+            | HirExpr::Unbounded(_) => true,
+            HirExpr::Tuple(items, _)
+            | HirExpr::SetEnum(items, _)
+            | HirExpr::And(items, _)
+            | HirExpr::Or(items, _)
+            | HirExpr::Cross(items, _) => {
+                items.iter().all(Self::expr_is_state_and_local_independent)
+            }
+            HirExpr::RecordCtor(fields, _) => fields
+                .iter()
+                .all(|(_, v)| Self::expr_is_state_and_local_independent(v)),
+            HirExpr::UnaryOp {
+                op: UnaryOp::Neg,
+                expr: inner,
+                ..
+            }
+            | HirExpr::Not(inner, _) => Self::expr_is_state_and_local_independent(inner),
+            HirExpr::BinOp {
+                op:
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::IntDiv
+                    | BinOp::Mod
+                    | BinOp::Pow
+                    | BinOp::Range
+                    | BinOp::Eq
+                    | BinOp::Neq
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::In
+                    | BinOp::NotIn
+                    | BinOp::Subseteq
+                    | BinOp::Union
+                    | BinOp::Intersect
+                    | BinOp::SetDiff,
+                lhs,
+                rhs,
+                ..
+            }
+            | HirExpr::Implies(lhs, rhs, _)
+            | HirExpr::Iff(lhs, rhs, _) => {
+                Self::expr_is_state_and_local_independent(lhs)
+                    && Self::expr_is_state_and_local_independent(rhs)
+            }
+            HirExpr::If {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => {
+                Self::expr_is_state_and_local_independent(cond)
+                    && Self::expr_is_state_and_local_independent(then_br)
+                    && Self::expr_is_state_and_local_independent(else_br)
+            }
+            _ => false,
+        }
+    }
+
     fn arg_is_pure_total(expr: &HirExpr, env: &LocalEnv) -> bool {
         !expr_can_fail_or_side_fx(expr, None) && !Self::expr_has_unsafe_local_or_multiset(expr, env)
+    }
+
+    fn expr_may_be_action_var_target(expr: &HirExpr) -> bool {
+        match expr {
+            HirExpr::StateVar { .. }
+            | HirExpr::Prime(..)
+            | HirExpr::EnabledVar { .. }
+            | HirExpr::LocalVar { .. } => true,
+            HirExpr::OpCall { args, .. } => args.is_empty(),
+            HirExpr::Tuple(items, _) => items.iter().any(Self::expr_may_be_action_var_target),
+            _ => false,
+        }
     }
 
     fn enqueue_referenced_lazy_helpers(
@@ -8207,10 +13783,14 @@ impl {sname} {{
         for fv in fastval_guards {
             cond_parts.push(format!("matches!({fv}, FastVal::Val(_))"));
         }
+        let cur_ep_expr = match mode {
+            EvalMode::Pure { sv, .. } => format!("{sv}.cur_epoch()"),
+            EvalMode::Action { .. } => "solver.cur_epoch".to_owned(),
+        };
         for (i, memo_expr) in memo_checks {
             let cv = self.fresh_tmp(&format!("_cv_{i}"));
             cond_parts.push(format!(
-                "let Some({cv}) = ({memo_expr}).and_then(std::cell::Cell::get)"
+                "let Some((_ce_{i}, {cv})) = ({memo_expr}).and_then(std::cell::Cell::get) && _ce_{i} == {cur_ep_expr} && _ce_{i} != 0"
             ));
             arg_vars[*i] = cv;
         }
@@ -8287,6 +13867,14 @@ impl {sname} {{
             .iter()
             .map(|a| !Self::arg_is_pure_total(a, env))
             .collect();
+        if self.op_may_prime_param[usize::from(op_id.0)]
+            && (args
+                .iter()
+                .any(|a| !Self::expr_is_state_and_local_independent(a))
+                || (is_action_call && args.iter().any(Self::expr_may_be_action_var_target)))
+        {
+            return LazyCallPlan::LazyDynamic;
+        }
         if !is_risky.iter().any(|&r| r) {
             return LazyCallPlan::EagerCompiled {
                 arg_eval: vec![ArgEval::Eval; args.len()],
@@ -8508,21 +14096,72 @@ impl {sname} {{
         guard_ops: &mut Vec<OpId>,
         needs_complete_cur: &mut bool,
     ) -> UncondLocalEval {
-        match expr {
+        let mut memo = HashMap::new();
+        let mut next_scope = 1usize;
+        self.expr_evals_local_unconditionally_first_memo(
+            expr,
+            target,
+            safe_locals,
+            let_defs,
+            visited,
+            is_action_call,
+            guard_ops,
+            needs_complete_cur,
+            0,
+            &mut next_scope,
+            &mut memo,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::type_complexity
+    )]
+    fn expr_evals_local_unconditionally_first_memo(
+        &self,
+        expr: &'a HirExpr,
+        target: LocalId,
+        safe_locals: &HashSet<LocalId>,
+        let_defs: &[(LocalId, Option<&'a HirExpr>)],
+        visited: &mut HashSet<OpId>,
+        is_action_call: bool,
+        guard_ops: &mut Vec<OpId>,
+        needs_complete_cur: &mut bool,
+        scope_id: usize,
+        next_scope: &mut usize,
+        memo: &mut HashMap<(*const HirExpr, usize, usize), (UncondLocalEval, Vec<OpId>, bool)>,
+    ) -> UncondLocalEval {
+        let key = (
+            std::ptr::from_ref::<HirExpr>(expr),
+            scope_id,
+            let_defs.len(),
+        );
+        if let Some((res, cached_guards, cached_cur)) = memo.get(&key) {
+            *needs_complete_cur |= *cached_cur;
+            Self::merge_guard_ops(guard_ops, cached_guards);
+            return *res;
+        }
+        let mut local_guards = Vec::new();
+        let mut local_cur = false;
+        let res = match expr {
             HirExpr::LocalVar { local, .. } => {
                 if *local == target {
                     UncondLocalEval::EvaluatedTargetFirst
                 } else if let Some(pos) = let_defs.iter().rposition(|(id, _)| id == local) {
                     match let_defs[pos].1 {
-                        Some(def_body) => self.expr_evals_local_unconditionally_first(
+                        Some(def_body) => self.expr_evals_local_unconditionally_first_memo(
                             def_body,
                             target,
                             safe_locals,
                             &let_defs[..pos],
                             visited,
                             is_action_call,
-                            guard_ops,
-                            needs_complete_cur,
+                            &mut local_guards,
+                            &mut local_cur,
+                            scope_id,
+                            next_scope,
+                            memo,
                         ),
                         None => UncondLocalEval::UnsafeOrNotFirst,
                     }
@@ -8536,7 +14175,7 @@ impl {sname} {{
                 UncondLocalEval::SafeTotalNoTarget
             }
             HirExpr::StateVar { .. } => {
-                *needs_complete_cur = true;
+                local_cur = true;
                 UncondLocalEval::SafeTotalNoTarget
             }
             HirExpr::UnaryOp { expr: inner, .. }
@@ -8546,15 +14185,18 @@ impl {sname} {{
             | HirExpr::BigUnion(inner, _)
             | HirExpr::FieldAccess { record: inner, .. }
             | HirExpr::Except { base: inner, .. } => {
-                if self.expr_evals_local_unconditionally_first(
+                if self.expr_evals_local_unconditionally_first_memo(
                     inner,
                     target,
                     safe_locals,
                     let_defs,
                     visited,
                     is_action_call,
-                    guard_ops,
-                    needs_complete_cur,
+                    &mut local_guards,
+                    &mut local_cur,
+                    scope_id,
+                    next_scope,
+                    memo,
                 ) == UncondLocalEval::EvaluatedTargetFirst
                 {
                     UncondLocalEval::EvaluatedTargetFirst
@@ -8566,15 +14208,18 @@ impl {sname} {{
                 items
                     .first()
                     .map_or(UncondLocalEval::UnsafeOrNotFirst, |first| {
-                        if self.expr_evals_local_unconditionally_first(
+                        if self.expr_evals_local_unconditionally_first_memo(
                             first,
                             target,
                             safe_locals,
                             let_defs,
                             visited,
                             is_action_call,
-                            guard_ops,
-                            needs_complete_cur,
+                            &mut local_guards,
+                            &mut local_cur,
+                            scope_id,
+                            next_scope,
+                            memo,
                         ) == UncondLocalEval::EvaluatedTargetFirst
                         {
                             UncondLocalEval::EvaluatedTargetFirst
@@ -8586,15 +14231,18 @@ impl {sname} {{
             HirExpr::Implies(lhs, _, _)
             | HirExpr::Iff(lhs, _, _)
             | HirExpr::If { cond: lhs, .. } => {
-                if self.expr_evals_local_unconditionally_first(
+                if self.expr_evals_local_unconditionally_first_memo(
                     lhs,
                     target,
                     safe_locals,
                     let_defs,
                     visited,
                     is_action_call,
-                    guard_ops,
-                    needs_complete_cur,
+                    &mut local_guards,
+                    &mut local_cur,
+                    scope_id,
+                    next_scope,
+                    memo,
                 ) == UncondLocalEval::EvaluatedTargetFirst
                 {
                     UncondLocalEval::EvaluatedTargetFirst
@@ -8603,39 +14251,48 @@ impl {sname} {{
                 }
             }
             HirExpr::FuncApp { func, args, .. } => {
-                match self.expr_evals_local_unconditionally_first(
+                match self.expr_evals_local_unconditionally_first_memo(
                     func,
                     target,
                     safe_locals,
                     let_defs,
                     visited,
                     is_action_call,
-                    guard_ops,
-                    needs_complete_cur,
+                    &mut local_guards,
+                    &mut local_cur,
+                    scope_id,
+                    next_scope,
+                    memo,
                 ) {
                     UncondLocalEval::EvaluatedTargetFirst => UncondLocalEval::EvaluatedTargetFirst,
                     UncondLocalEval::SafeTotalNoTarget => {
+                        let mut out = UncondLocalEval::UnsafeOrNotFirst;
                         for a in args {
-                            match self.expr_evals_local_unconditionally_first(
+                            match self.expr_evals_local_unconditionally_first_memo(
                                 a,
                                 target,
                                 safe_locals,
                                 let_defs,
                                 visited,
                                 is_action_call,
-                                guard_ops,
-                                needs_complete_cur,
+                                &mut local_guards,
+                                &mut local_cur,
+                                scope_id,
+                                next_scope,
+                                memo,
                             ) {
                                 UncondLocalEval::EvaluatedTargetFirst => {
-                                    return UncondLocalEval::EvaluatedTargetFirst;
+                                    out = UncondLocalEval::EvaluatedTargetFirst;
+                                    break;
                                 }
                                 UncondLocalEval::SafeTotalNoTarget => {}
                                 UncondLocalEval::UnsafeOrNotFirst => {
-                                    return UncondLocalEval::UnsafeOrNotFirst;
+                                    out = UncondLocalEval::UnsafeOrNotFirst;
+                                    break;
                                 }
                             }
                         }
-                        UncondLocalEval::UnsafeOrNotFirst
+                        out
                     }
                     UncondLocalEval::UnsafeOrNotFirst => UncondLocalEval::UnsafeOrNotFirst,
                 }
@@ -8643,15 +14300,18 @@ impl {sname} {{
             HirExpr::Case { arms, .. } => {
                 arms.first()
                     .map_or(UncondLocalEval::UnsafeOrNotFirst, |(c0, _)| {
-                        if self.expr_evals_local_unconditionally_first(
+                        if self.expr_evals_local_unconditionally_first_memo(
                             c0,
                             target,
                             safe_locals,
                             let_defs,
                             visited,
                             is_action_call,
-                            guard_ops,
-                            needs_complete_cur,
+                            &mut local_guards,
+                            &mut local_cur,
+                            scope_id,
+                            next_scope,
+                            memo,
                         ) == UncondLocalEval::EvaluatedTargetFirst
                         {
                             UncondLocalEval::EvaluatedTargetFirst
@@ -8661,15 +14321,18 @@ impl {sname} {{
                     })
             }
             HirExpr::Choose { binder, .. } | HirExpr::SetFilter { binder, .. } => {
-                if self.expr_evals_local_unconditionally_first(
+                if self.expr_evals_local_unconditionally_first_memo(
                     &binder.set,
                     target,
                     safe_locals,
                     let_defs,
                     visited,
                     is_action_call,
-                    guard_ops,
-                    needs_complete_cur,
+                    &mut local_guards,
+                    &mut local_cur,
+                    scope_id,
+                    next_scope,
+                    memo,
                 ) == UncondLocalEval::EvaluatedTargetFirst
                 {
                     UncondLocalEval::EvaluatedTargetFirst
@@ -8680,19 +14343,23 @@ impl {sname} {{
             HirExpr::Forall { binders, .. }
             | HirExpr::Exists { binders, .. }
             | HirExpr::SetMap { binders, .. }
-            | HirExpr::FuncCtor { binders, .. } => {
+            | HirExpr::FuncCtor { binders, .. }
+            | HirExpr::RecFunc { binders, .. } => {
                 binders
                     .first()
                     .map_or(UncondLocalEval::UnsafeOrNotFirst, |b| {
-                        if self.expr_evals_local_unconditionally_first(
+                        if self.expr_evals_local_unconditionally_first_memo(
                             &b.set,
                             target,
                             safe_locals,
                             let_defs,
                             visited,
                             is_action_call,
-                            guard_ops,
-                            needs_complete_cur,
+                            &mut local_guards,
+                            &mut local_cur,
+                            scope_id,
+                            next_scope,
+                            memo,
                         ) == UncondLocalEval::EvaluatedTargetFirst
                         {
                             UncondLocalEval::EvaluatedTargetFirst
@@ -8702,169 +14369,216 @@ impl {sname} {{
                     })
             }
             HirExpr::SetEnum(items, _) => {
-                for it in items {
-                    match self.expr_evals_local_unconditionally_first(
-                        it,
-                        target,
-                        safe_locals,
-                        let_defs,
-                        visited,
-                        is_action_call,
-                        guard_ops,
-                        needs_complete_cur,
-                    ) {
-                        UncondLocalEval::EvaluatedTargetFirst => {
-                            return UncondLocalEval::EvaluatedTargetFirst;
-                        }
-                        UncondLocalEval::SafeTotalNoTarget => {}
-                        UncondLocalEval::UnsafeOrNotFirst => {
-                            return UncondLocalEval::UnsafeOrNotFirst;
-                        }
-                    }
-                }
-                if items.len() <= 1 {
+                let mut out = if items.len() <= 1 {
                     UncondLocalEval::SafeTotalNoTarget
                 } else {
                     UncondLocalEval::UnsafeOrNotFirst
+                };
+                for it in items {
+                    match self.expr_evals_local_unconditionally_first_memo(
+                        it,
+                        target,
+                        safe_locals,
+                        let_defs,
+                        visited,
+                        is_action_call,
+                        &mut local_guards,
+                        &mut local_cur,
+                        scope_id,
+                        next_scope,
+                        memo,
+                    ) {
+                        UncondLocalEval::EvaluatedTargetFirst => {
+                            out = UncondLocalEval::EvaluatedTargetFirst;
+                            break;
+                        }
+                        UncondLocalEval::SafeTotalNoTarget => {}
+                        UncondLocalEval::UnsafeOrNotFirst => {
+                            out = UncondLocalEval::UnsafeOrNotFirst;
+                            break;
+                        }
+                    }
                 }
+                out
             }
             HirExpr::Tuple(items, _) => {
+                let mut out = UncondLocalEval::SafeTotalNoTarget;
                 for it in items {
-                    match self.expr_evals_local_unconditionally_first(
+                    match self.expr_evals_local_unconditionally_first_memo(
                         it,
                         target,
                         safe_locals,
                         let_defs,
                         visited,
                         is_action_call,
-                        guard_ops,
-                        needs_complete_cur,
+                        &mut local_guards,
+                        &mut local_cur,
+                        scope_id,
+                        next_scope,
+                        memo,
                     ) {
                         UncondLocalEval::EvaluatedTargetFirst => {
-                            return UncondLocalEval::EvaluatedTargetFirst;
+                            out = UncondLocalEval::EvaluatedTargetFirst;
+                            break;
                         }
                         UncondLocalEval::SafeTotalNoTarget => {}
                         UncondLocalEval::UnsafeOrNotFirst => {
-                            return UncondLocalEval::UnsafeOrNotFirst;
+                            out = UncondLocalEval::UnsafeOrNotFirst;
+                            break;
                         }
                     }
                 }
-                UncondLocalEval::SafeTotalNoTarget
+                out
             }
             HirExpr::Cross(items, _) => {
+                let mut out = UncondLocalEval::UnsafeOrNotFirst;
                 for it in items {
-                    match self.expr_evals_local_unconditionally_first(
+                    match self.expr_evals_local_unconditionally_first_memo(
                         it,
                         target,
                         safe_locals,
                         let_defs,
                         visited,
                         is_action_call,
-                        guard_ops,
-                        needs_complete_cur,
+                        &mut local_guards,
+                        &mut local_cur,
+                        scope_id,
+                        next_scope,
+                        memo,
                     ) {
                         UncondLocalEval::EvaluatedTargetFirst => {
-                            return UncondLocalEval::EvaluatedTargetFirst;
+                            out = UncondLocalEval::EvaluatedTargetFirst;
+                            break;
                         }
                         UncondLocalEval::SafeTotalNoTarget => {}
                         UncondLocalEval::UnsafeOrNotFirst => {
-                            return UncondLocalEval::UnsafeOrNotFirst;
+                            out = UncondLocalEval::UnsafeOrNotFirst;
+                            break;
                         }
                     }
                 }
-                UncondLocalEval::UnsafeOrNotFirst
+                out
             }
             HirExpr::RecordCtor(fields, _) => {
+                let mut out = UncondLocalEval::SafeTotalNoTarget;
                 for (_, e) in fields {
-                    match self.expr_evals_local_unconditionally_first(
+                    match self.expr_evals_local_unconditionally_first_memo(
                         e,
                         target,
                         safe_locals,
                         let_defs,
                         visited,
                         is_action_call,
-                        guard_ops,
-                        needs_complete_cur,
+                        &mut local_guards,
+                        &mut local_cur,
+                        scope_id,
+                        next_scope,
+                        memo,
                     ) {
                         UncondLocalEval::EvaluatedTargetFirst => {
-                            return UncondLocalEval::EvaluatedTargetFirst;
+                            out = UncondLocalEval::EvaluatedTargetFirst;
+                            break;
                         }
                         UncondLocalEval::SafeTotalNoTarget => {}
                         UncondLocalEval::UnsafeOrNotFirst => {
-                            return UncondLocalEval::UnsafeOrNotFirst;
+                            out = UncondLocalEval::UnsafeOrNotFirst;
+                            break;
                         }
                     }
                 }
-                UncondLocalEval::SafeTotalNoTarget
+                out
             }
             HirExpr::BinOp { op, lhs, rhs, .. } => {
                 if is_action_call && *op == BinOp::Eq && extract_compile_var(lhs).is_some() {
-                    *needs_complete_cur = true;
-                    if self.expr_evals_local_unconditionally_first(
+                    local_cur = true;
+                    if self.expr_evals_local_unconditionally_first_memo(
                         rhs,
                         target,
                         safe_locals,
                         let_defs,
                         visited,
                         is_action_call,
-                        guard_ops,
-                        needs_complete_cur,
+                        &mut local_guards,
+                        &mut local_cur,
+                        scope_id,
+                        next_scope,
+                        memo,
                     ) == UncondLocalEval::EvaluatedTargetFirst
                     {
-                        return UncondLocalEval::EvaluatedTargetFirst;
+                        UncondLocalEval::EvaluatedTargetFirst
+                    } else {
+                        UncondLocalEval::UnsafeOrNotFirst
                     }
-                    return UncondLocalEval::UnsafeOrNotFirst;
-                }
-                match self.expr_evals_local_unconditionally_first(
-                    lhs,
-                    target,
-                    safe_locals,
-                    let_defs,
-                    visited,
-                    is_action_call,
-                    guard_ops,
-                    needs_complete_cur,
-                ) {
-                    UncondLocalEval::EvaluatedTargetFirst => UncondLocalEval::EvaluatedTargetFirst,
-                    UncondLocalEval::SafeTotalNoTarget => {
-                        if self.expr_evals_local_unconditionally_first(
-                            rhs,
-                            target,
-                            safe_locals,
-                            let_defs,
-                            visited,
-                            is_action_call,
-                            guard_ops,
-                            needs_complete_cur,
-                        ) == UncondLocalEval::EvaluatedTargetFirst
-                        {
+                } else {
+                    match self.expr_evals_local_unconditionally_first_memo(
+                        lhs,
+                        target,
+                        safe_locals,
+                        let_defs,
+                        visited,
+                        is_action_call,
+                        &mut local_guards,
+                        &mut local_cur,
+                        scope_id,
+                        next_scope,
+                        memo,
+                    ) {
+                        UncondLocalEval::EvaluatedTargetFirst => {
                             UncondLocalEval::EvaluatedTargetFirst
-                        } else {
-                            UncondLocalEval::UnsafeOrNotFirst
                         }
+                        UncondLocalEval::SafeTotalNoTarget => {
+                            if self.expr_evals_local_unconditionally_first_memo(
+                                rhs,
+                                target,
+                                safe_locals,
+                                let_defs,
+                                visited,
+                                is_action_call,
+                                &mut local_guards,
+                                &mut local_cur,
+                                scope_id,
+                                next_scope,
+                                memo,
+                            ) == UncondLocalEval::EvaluatedTargetFirst
+                            {
+                                UncondLocalEval::EvaluatedTargetFirst
+                            } else {
+                                UncondLocalEval::UnsafeOrNotFirst
+                            }
+                        }
+                        UncondLocalEval::UnsafeOrNotFirst => UncondLocalEval::UnsafeOrNotFirst,
                     }
-                    UncondLocalEval::UnsafeOrNotFirst => UncondLocalEval::UnsafeOrNotFirst,
                 }
             }
-            HirExpr::Builtin { args, .. } => {
-                args.first()
-                    .map_or(UncondLocalEval::UnsafeOrNotFirst, |a0| {
-                        if self.expr_evals_local_unconditionally_first(
-                            a0,
-                            target,
-                            safe_locals,
-                            let_defs,
-                            visited,
-                            is_action_call,
-                            guard_ops,
-                            needs_complete_cur,
-                        ) == UncondLocalEval::EvaluatedTargetFirst
-                        {
-                            UncondLocalEval::EvaluatedTargetFirst
-                        } else {
-                            UncondLocalEval::UnsafeOrNotFirst
-                        }
-                    })
+            HirExpr::Builtin { op, args, .. } => {
+                if matches!(
+                    op,
+                    BuiltinOp::TLCDefer | BuiltinOp::TLCCache | BuiltinOp::AssertError
+                ) {
+                    UncondLocalEval::UnsafeOrNotFirst
+                } else {
+                    args.first()
+                        .map_or(UncondLocalEval::UnsafeOrNotFirst, |a0| {
+                            if self.expr_evals_local_unconditionally_first_memo(
+                                a0,
+                                target,
+                                safe_locals,
+                                let_defs,
+                                visited,
+                                is_action_call,
+                                &mut local_guards,
+                                &mut local_cur,
+                                scope_id,
+                                next_scope,
+                                memo,
+                            ) == UncondLocalEval::EvaluatedTargetFirst
+                            {
+                                UncondLocalEval::EvaluatedTargetFirst
+                            } else {
+                                UncondLocalEval::UnsafeOrNotFirst
+                            }
+                        })
+                }
             }
             HirExpr::Let { defs, body, .. } => {
                 if defs.iter().any(|d| d.local == target) {
@@ -8883,15 +14597,20 @@ impl {sname} {{
                             },
                         ));
                     }
-                    self.expr_evals_local_unconditionally_first(
+                    let child_scope = *next_scope;
+                    *next_scope += 1;
+                    self.expr_evals_local_unconditionally_first_memo(
                         body,
                         target,
                         safe_locals,
                         &next_defs,
                         visited,
                         is_action_call,
-                        guard_ops,
-                        needs_complete_cur,
+                        &mut local_guards,
+                        &mut local_cur,
+                        child_scope,
+                        next_scope,
+                        memo,
                     )
                 }
             }
@@ -8900,57 +14619,66 @@ impl {sname} {{
                 if args.len() != inner_def.params.len()
                     || !inner_def.params.iter().all(|p| p.arity == 0)
                 {
-                    return UncondLocalEval::UnsafeOrNotFirst;
-                }
-                let mut inner_safe = HashSet::new();
-                let mut safe_args_needs_cur = false;
-                let mut target_candidates: Vec<(usize, Vec<OpId>, bool)> = Vec::new();
-                for (j, a) in args.iter().enumerate() {
-                    let mut arg_guards = Vec::new();
-                    let mut arg_needs_cur = false;
-                    match self.expr_evals_local_unconditionally_first(
-                        a,
-                        target,
-                        safe_locals,
-                        let_defs,
-                        visited,
-                        is_action_call,
-                        &mut arg_guards,
-                        &mut arg_needs_cur,
-                    ) {
-                        UncondLocalEval::EvaluatedTargetFirst => {
-                            target_candidates.push((j, arg_guards, arg_needs_cur));
+                    UncondLocalEval::UnsafeOrNotFirst
+                } else {
+                    let mut inner_safe = HashSet::new();
+                    let mut safe_args_needs_cur = false;
+                    let mut target_candidates: Vec<(usize, Vec<OpId>, bool)> = Vec::new();
+                    for (j, a) in args.iter().enumerate() {
+                        let mut arg_guards = Vec::new();
+                        let mut arg_needs_cur = false;
+                        match self.expr_evals_local_unconditionally_first_memo(
+                            a,
+                            target,
+                            safe_locals,
+                            let_defs,
+                            visited,
+                            is_action_call,
+                            &mut arg_guards,
+                            &mut arg_needs_cur,
+                            scope_id,
+                            next_scope,
+                            memo,
+                        ) {
+                            UncondLocalEval::EvaluatedTargetFirst => {
+                                target_candidates.push((j, arg_guards, arg_needs_cur));
+                            }
+                            UncondLocalEval::SafeTotalNoTarget => {
+                                safe_args_needs_cur |= arg_needs_cur;
+                                inner_safe.insert(inner_def.params[j].local);
+                            }
+                            UncondLocalEval::UnsafeOrNotFirst => {}
                         }
-                        UncondLocalEval::SafeTotalNoTarget => {
-                            safe_args_needs_cur |= arg_needs_cur;
-                            inner_safe.insert(inner_def.params[j].local);
+                    }
+                    let mut out = UncondLocalEval::UnsafeOrNotFirst;
+                    for (j, arg_guards, arg_needs_cur) in target_candidates {
+                        let mut call_guards = Vec::new();
+                        let mut call_needs_cur = false;
+                        if self.op_param_is_unconditional_first(
+                            *op,
+                            j,
+                            &inner_safe,
+                            visited,
+                            is_action_call,
+                            &mut call_guards,
+                            &mut call_needs_cur,
+                        ) {
+                            local_cur |= safe_args_needs_cur || arg_needs_cur || call_needs_cur;
+                            Self::merge_guard_ops(&mut local_guards, &arg_guards);
+                            Self::merge_guard_ops(&mut local_guards, &call_guards);
+                            out = UncondLocalEval::EvaluatedTargetFirst;
+                            break;
                         }
-                        UncondLocalEval::UnsafeOrNotFirst => {}
                     }
+                    out
                 }
-                for (j, arg_guards, arg_needs_cur) in target_candidates {
-                    let mut call_guards = Vec::new();
-                    let mut call_needs_cur = false;
-                    if self.op_param_is_unconditional_first(
-                        *op,
-                        j,
-                        &inner_safe,
-                        visited,
-                        is_action_call,
-                        &mut call_guards,
-                        &mut call_needs_cur,
-                    ) {
-                        *needs_complete_cur |=
-                            safe_args_needs_cur || arg_needs_cur || call_needs_cur;
-                        Self::merge_guard_ops(guard_ops, &arg_guards);
-                        Self::merge_guard_ops(guard_ops, &call_guards);
-                        return UncondLocalEval::EvaluatedTargetFirst;
-                    }
-                }
-                UncondLocalEval::UnsafeOrNotFirst
             }
             _ => UncondLocalEval::UnsafeOrNotFirst,
-        }
+        };
+        *needs_complete_cur |= local_cur;
+        Self::merge_guard_ops(guard_ops, &local_guards);
+        memo.insert(key, (res, local_guards, local_cur));
+        res
     }
 
     fn memo_cond_for_mode(
@@ -8988,7 +14716,59 @@ impl {sname} {{
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn primed_memo_cond_for_mode(
+        mode: EvalMode,
+        has_prime: bool,
+        primed_guard_in_pure: &str,
+        primed_guard_in_act: &str,
+        primed_flag: Option<&str>,
+    ) -> String {
+        let base = match mode {
+            EvalMode::Pure { in_prime, .. } => {
+                if primed_guard_in_pure == "false" {
+                    "false".to_owned()
+                } else if has_prime || in_prime == "true" {
+                    primed_guard_in_pure.to_owned()
+                } else if in_prime == "false" {
+                    "false".to_owned()
+                } else if primed_guard_in_pure == "true" {
+                    in_prime.to_owned()
+                } else {
+                    format!("{in_prime} && {primed_guard_in_pure}")
+                }
+            }
+            EvalMode::Action { in_prime: true } => primed_guard_in_act.to_owned(),
+            EvalMode::Action { in_prime: false } => {
+                if has_prime {
+                    primed_guard_in_act.to_owned()
+                } else {
+                    "false".to_owned()
+                }
+            }
+        };
+        match primed_flag {
+            Some(flag) if base != "false" => {
+                if base == "true" {
+                    flag.to_owned()
+                } else {
+                    format!("{base} && {flag}")
+                }
+            }
+            _ => base,
+        }
+    }
+
+    fn lazy_helper_cell_opt_expr(cond: &str, cell: &str) -> String {
+        if cond == "false" {
+            "None".to_owned()
+        } else if cond == "true" {
+            format!("Some({cell})")
+        } else {
+            format!("if {cond} {{ Some({cell}) }} else {{ None }}")
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn emit_lazy_dargs_call_inputs(
         &mut self,
         args: &'a [HirExpr],
@@ -8996,6 +14776,7 @@ impl {sname} {{
         mode: EvalMode,
         cache_expr: &str,
         depth_expr: &str,
+        keep_state_lazy: bool,
         indent: &str,
     ) -> Vec<String> {
         let mut dargs = Vec::with_capacity(args.len());
@@ -9022,14 +14803,26 @@ impl {sname} {{
                 match env.bindings.get(local).cloned() {
                     Some(LocalVarRepr::LazyHelper {
                         cell,
+                        primed_cell,
                         memo_guard_in_pure,
                         memo_guard_in_act,
                         memo_flag,
+                        primed_memo_guard_in_pure,
+                        primed_memo_guard_in_act,
+                        primed_memo_flag,
+                        has_prime,
                         thunk_cid,
                         is_pure_total,
+                        body_ptr,
                         ..
                     }) => {
-                        if is_pure_total {
+                        // SAFETY: `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
+                        let body_ref = unsafe { &*body_ptr };
+                        let is_action_target = matches!(mode, EvalMode::Action { .. })
+                            && Self::expr_may_be_action_var_target(body_ref);
+                        let state_lazy =
+                            keep_state_lazy && !Self::expr_is_state_and_local_independent(body_ref);
+                        if is_pure_total && !is_action_target && !state_lazy {
                             let av = self.emit_read_local(
                                 *local, *span, env, mode, cache_expr, depth_expr, indent,
                             );
@@ -9045,15 +14838,24 @@ impl {sname} {{
                                 &memo_guard_in_act,
                                 memo_flag.as_deref(),
                             );
+                            let pcond = Self::primed_memo_cond_for_mode(
+                                mode,
+                                has_prime,
+                                &primed_memo_guard_in_pure,
+                                &primed_memo_guard_in_act,
+                                primed_memo_flag.as_deref(),
+                            );
+                            let pmemo_expr = Self::lazy_helper_cell_opt_expr(&pcond, &primed_cell);
+                            let es_expr = Self::mode_enabled_scope_expr(mode);
                             dargs.push(format!(
-                                "FastDynLocal::FastThunk {{ id: {thunk_cid}, captured: {cslice}, memo: {memo_expr}, in_prime: {ip_expr} }}"
+                                "FastDynLocal::FastThunk {{ id: {thunk_cid}, captured: {cslice}, memo: {memo_expr}, primed_memo: {pmemo_expr}, in_prime: {ip_expr}, enabled_scope_id: {es_expr} }}"
                             ));
                         }
                         continue;
                     }
                     Some(LocalVarRepr::FastValExpr(fv_expr)) => {
                         dargs.push(format!(
-                            "match {fv_expr} {{ FastVal::Val(_v) => FastDynLocal::Val(_v), FastVal::Thunk {{ id: _tid, captured: _tcap, memo: _tm, in_prime: _tip }} => FastDynLocal::FastThunk {{ id: _tid, captured: _tcap, memo: _tm, in_prime: _tip }}, FastVal::Callable(FastCallable::Op(_op)) => FastDynLocal::Call(FastDynCall::Op(_op)), FastVal::Callable(FastCallable::Closure {{ id: _cid, captured: _ccap }}) => FastDynLocal::Call(FastDynCall::FastClosure {{ id: _cid, captured: _ccap }}) }}"
+                            "match {fv_expr} {{ FastVal::Val(_v) => FastDynLocal::Val(_v), FastVal::Thunk {{ id: _tid, captured: _tcap, memo: _tm, primed_memo: _tpm, in_prime: _tip, enabled_scope_id: _tes }} => FastDynLocal::FastThunk {{ id: _tid, captured: _tcap, memo: _tm, primed_memo: _tpm, in_prime: _tip, enabled_scope_id: _tes }}, FastVal::Callable(FastCallable::Op(_op)) => FastDynLocal::Call(FastDynCall::Op(_op)), FastVal::Callable(FastCallable::Closure {{ id: _cid, captured: _ccap }}) => FastDynLocal::Call(FastDynCall::FastClosure {{ id: _cid, captured: _ccap }}) }}"
                         ));
                         continue;
                     }
@@ -9061,7 +14863,10 @@ impl {sname} {{
                 }
             }
             let ptr = std::ptr::from_ref::<HirExpr>(a) as usize;
-            if !Self::arg_is_pure_total(a, env)
+            let force_action_thunk =
+                matches!(mode, EvalMode::Action { .. }) && Self::expr_may_be_action_var_target(a);
+            let state_lazy = keep_state_lazy && !Self::expr_is_state_and_local_independent(a);
+            if (!Self::arg_is_pure_total(a, env) || force_action_thunk || state_lazy)
                 && let Some(&cid) = self.closure_by_ptr.get(&ptr)
             {
                 self.mark_closure_used(cid);
@@ -9074,8 +14879,19 @@ impl {sname} {{
                 } else {
                     format!("if {can_memo} {{ Some(bump.alloc_cell(None)) }} else {{ None }}")
                 };
+                let can_primed_memo = self.arg_primed_memo_guard_for_mode(a, env, mode);
+                let primed_memo_expr = if can_primed_memo == "false" {
+                    "None".to_owned()
+                } else if can_primed_memo == "true" {
+                    "Some(bump.alloc_cell(None))".to_owned()
+                } else {
+                    format!(
+                        "if {can_primed_memo} {{ Some(bump.alloc_cell(None)) }} else {{ None }}"
+                    )
+                };
+                let es_expr = Self::mode_enabled_scope_expr(mode);
                 dargs.push(format!(
-                    "FastDynLocal::FastThunk {{ id: {cid}, captured: {cslice}, memo: {memo_expr}, in_prime: {ip_expr} }}"
+                    "FastDynLocal::FastThunk {{ id: {cid}, captured: {cslice}, memo: {memo_expr}, primed_memo: {primed_memo_expr}, in_prime: {ip_expr}, enabled_scope_id: {es_expr} }}"
                 ));
             } else {
                 let av = self.emit_aval_expr(a, env, mode, cache_expr, depth_expr, indent);
@@ -9097,8 +14913,9 @@ impl {sname} {{
         depth_expr: &str,
         indent: &str,
     ) -> String {
-        let arg_vars =
-            self.emit_bound_fast_args(args, env, mode, cache_expr, depth_expr, indent, "_lva");
+        let arg_vars = self.emit_bound_fast_args(
+            args, env, mode, cache_expr, depth_expr, true, indent, "_lva",
+        );
         let Some(LocalVarRepr::FastValExpr(target_expr)) = env.bindings.get(&local).cloned() else {
             let t = self.fresh_tmp("_lce");
             let _ = writeln!(
@@ -9131,12 +14948,21 @@ impl {sname} {{
         mode: EvalMode,
         cache_expr: &str,
         depth_expr: &str,
+        keep_state_lazy: bool,
         indent: &str,
         prefix: &str,
     ) -> Vec<String> {
         let mut arg_vars = Vec::with_capacity(args.len());
         for a in args {
-            let fv = self.emit_arg_expr(a, env, mode, cache_expr, depth_expr, indent);
+            let fv = self.emit_arg_expr_with_lazy(
+                a,
+                env,
+                mode,
+                cache_expr,
+                depth_expr,
+                keep_state_lazy,
+                indent,
+            );
             let av_t = self.fresh_tmp(prefix);
             let _ = writeln!(self.out, "{indent}let {av_t} = {fv};");
             arg_vars.push(av_t);
@@ -9151,6 +14977,20 @@ impl {sname} {{
         mode: EvalMode,
         cache_expr: &str,
         depth_expr: &str,
+        indent: &str,
+    ) -> String {
+        self.emit_arg_expr_with_lazy(expr, env, mode, cache_expr, depth_expr, false, indent)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn emit_arg_expr_with_lazy(
+        &mut self,
+        expr: &'a HirExpr,
+        env: &mut LocalEnv,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        keep_state_lazy: bool,
         indent: &str,
     ) -> String {
         match expr {
@@ -9173,13 +15013,24 @@ impl {sname} {{
                 Some(LocalVarRepr::FastValExpr(s)) => s,
                 Some(LocalVarRepr::LazyHelper {
                     cell,
+                    primed_cell,
                     memo_guard_in_pure,
                     memo_guard_in_act,
                     memo_flag,
-                    is_pure_total: false,
+                    primed_memo_guard_in_pure,
+                    primed_memo_guard_in_act,
+                    primed_memo_flag,
+                    has_prime,
+                    is_pure_total,
                     thunk_cid,
+                    body_ptr,
                     ..
-                }) => {
+                }) if !is_pure_total
+                    || (matches!(mode, EvalMode::Action { .. })
+                        && Self::expr_may_be_action_var_target(unsafe { &*body_ptr }))
+                    || (keep_state_lazy
+                        && !Self::expr_is_state_and_local_independent(unsafe { &*body_ptr })) =>
+                {
                     self.mark_closure_used(thunk_cid);
                     let cslice = self.emit_lazy_helper_capture_slice(*local, env, mode, indent);
                     let memo_expr = Self::lazy_helper_thunk_memo_expr(
@@ -9189,9 +15040,18 @@ impl {sname} {{
                         &memo_guard_in_act,
                         memo_flag.as_deref(),
                     );
+                    let pcond = Self::primed_memo_cond_for_mode(
+                        mode,
+                        has_prime,
+                        &primed_memo_guard_in_pure,
+                        &primed_memo_guard_in_act,
+                        primed_memo_flag.as_deref(),
+                    );
+                    let pmemo_expr = Self::lazy_helper_cell_opt_expr(&pcond, &primed_cell);
                     let ip_expr = Self::mode_in_prime_expr(mode);
+                    let es_expr = Self::mode_enabled_scope_expr(mode);
                     format!(
-                        "FastVal::Thunk {{ id: {thunk_cid}, captured: {cslice}, memo: {memo_expr}, in_prime: {ip_expr} }}"
+                        "FastVal::Thunk {{ id: {thunk_cid}, captured: {cslice}, memo: {memo_expr}, primed_memo: {pmemo_expr}, in_prime: {ip_expr}, enabled_scope_id: {es_expr} }}"
                     )
                 }
                 _ => {
@@ -9202,12 +15062,17 @@ impl {sname} {{
             },
             _ => {
                 let ptr = std::ptr::from_ref::<HirExpr>(expr) as usize;
-                if !Self::arg_is_pure_total(expr, env)
+                let force_action_thunk = matches!(mode, EvalMode::Action { .. })
+                    && Self::expr_may_be_action_var_target(expr);
+                let state_lazy =
+                    keep_state_lazy && !Self::expr_is_state_and_local_independent(expr);
+                if (!Self::arg_is_pure_total(expr, env) || force_action_thunk || state_lazy)
                     && let Some(&cid) = self.closure_by_ptr.get(&ptr)
                 {
                     self.mark_closure_used(cid);
                     let cslice = self.emit_closure_capture_slice(cid, env, mode, indent);
                     let ip_expr = Self::mode_in_prime_expr(mode);
+                    let es_expr = Self::mode_enabled_scope_expr(mode);
                     let can_memo = self.arg_memo_guard_for_mode(expr, env, mode);
                     let memo_expr = if can_memo == "false" {
                         "None".to_owned()
@@ -9216,8 +15081,18 @@ impl {sname} {{
                     } else {
                         format!("if {can_memo} {{ Some(bump.alloc_cell(None)) }} else {{ None }}")
                     };
+                    let can_primed_memo = self.arg_primed_memo_guard_for_mode(expr, env, mode);
+                    let primed_memo_expr = if can_primed_memo == "false" {
+                        "None".to_owned()
+                    } else if can_primed_memo == "true" {
+                        "Some(bump.alloc_cell(None))".to_owned()
+                    } else {
+                        format!(
+                            "if {can_primed_memo} {{ Some(bump.alloc_cell(None)) }} else {{ None }}"
+                        )
+                    };
                     format!(
-                        "FastVal::Thunk {{ id: {cid}, captured: {cslice}, memo: {memo_expr}, in_prime: {ip_expr} }}"
+                        "FastVal::Thunk {{ id: {cid}, captured: {cslice}, memo: {memo_expr}, primed_memo: {primed_memo_expr}, in_prime: {ip_expr}, enabled_scope_id: {es_expr} }}"
                     )
                 } else {
                     let av = self.emit_aval_expr(expr, env, mode, cache_expr, depth_expr, indent);
@@ -9256,6 +15131,36 @@ impl {sname} {{
                 );
                 format!("eistla_ir::AVal::bool_val({b})")
             }
+            BinOp::Add | BinOp::Sub | BinOp::Mul if self.uses_reals => {
+                let l = self.emit_aval_expr(lhs, env, mode, cache_expr, depth_expr, indent);
+                let r = self.emit_aval_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ra");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {l}.arith_binop(BinOp::{op:?}, {r}, bump, {sp})?;"
+                );
+                t
+            }
+            BinOp::Pow if self.uses_reals => {
+                let l = self.emit_aval_expr(lhs, env, mode, cache_expr, depth_expr, indent);
+                let r = self.emit_aval_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_rpow");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = if let (Ok(_a), Ok(_b)) = ({l}.as_int({sp}), {r}.as_int({sp})) {{ eistla_ir::AVal::int(fast_pow(_a, _b, {sp})?) }} else {{ {l}.arith_binop(BinOp::Pow, {r}, bump, {sp})? }};"
+                );
+                t
+            }
+            BinOp::RealDiv => {
+                let l = self.emit_aval_expr(lhs, env, mode, cache_expr, depth_expr, indent);
+                let r = self.emit_aval_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_div");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {l}.arith_binop(BinOp::RealDiv, {r}, bump, {sp})?;"
+                );
+                t
+            }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::IntDiv | BinOp::Mod | BinOp::Pow => {
                 let n = self.emit_int_binop(
                     op, lhs, rhs, span, env, mode, cache_expr, depth_expr, indent,
@@ -9263,8 +15168,10 @@ impl {sname} {{
                 format!("eistla_ir::AVal::int({n})")
             }
             BinOp::Range => {
-                let lo = self.emit_int_expr(lhs, env, mode, cache_expr, depth_expr, indent);
-                let hi = self.emit_int_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+                let lo =
+                    self.emit_int_expr_inner(lhs, env, mode, cache_expr, depth_expr, indent, true);
+                let hi =
+                    self.emit_int_expr_inner(rhs, env, mode, cache_expr, depth_expr, indent, true);
                 let t = self.fresh_tmp("_rng");
                 let _ = writeln!(
                     self.out,
@@ -9282,7 +15189,7 @@ impl {sname} {{
                     let t = self.fresh_tmp("_unis");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = {l}.union_singleton({e}, ctx.shapes(), bump, {sp})?;"
+                        "{indent}let {t} = {l}.union_singleton({e}, ctx.shapes(), bump, {sp})?.ensure_set_expr_comparable(ctx.shapes(), {sp})?;"
                     );
                     return t;
                 }
@@ -9295,7 +15202,7 @@ impl {sname} {{
                     let t = self.fresh_tmp("_unis");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = {r}.union_singleton({e}, ctx.shapes(), bump, {sp})?;"
+                        "{indent}let {t} = {e}.union_singleton_lhs({r}, ctx.shapes(), bump, {sp})?.ensure_set_expr_comparable(ctx.shapes(), {sp})?;"
                     );
                     return t;
                 }
@@ -9304,7 +15211,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_uni");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {l}.union({r}, ctx.shapes(), bump, {sp})?;"
+                    "{indent}let {t} = {l}.union_expr({r}, ctx.shapes(), bump, {sp})?;"
                 );
                 t
             }
@@ -9314,7 +15221,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_cap");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {l}.intersect({r}, ctx.shapes(), bump, {sp})?;"
+                    "{indent}let {t} = {l}.intersect_expr({r}, ctx.shapes(), bump, {sp})?;"
                 );
                 t
             }
@@ -9329,7 +15236,7 @@ impl {sname} {{
                     let t = self.fresh_tmp("_ddiff");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = if {f1}.bitwise_eq({f2}) {{ eistla_ir::AVal::empty_set() }} else {{ {f1}.domain(ctx.shapes(), bump, {sp1})?.set_diff({f2}.domain(ctx.shapes(), bump, {sp2})?, ctx.shapes(), bump, {sp})? }};"
+                        "{indent}let {t} = if {f1}.bitwise_eq({f2}) {{ let _ = {f1}.domain(ctx.shapes(), bump, {sp1})?; eistla_ir::AVal::empty_set() }} else {{ {f1}.domain(ctx.shapes(), bump, {sp1})?.set_diff_expr({f2}.domain(ctx.shapes(), bump, {sp2})?, ctx.shapes(), bump, {sp})? }};"
                     );
                     return t;
                 }
@@ -9338,7 +15245,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_diff");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {l}.set_diff({r}, ctx.shapes(), bump, {sp})?;"
+                    "{indent}let {t} = {l}.set_diff_expr({r}, ctx.shapes(), bump, {sp})?;"
                 );
                 t
             }
@@ -9348,7 +15255,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_cat");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {l}.seq_concat({r}, bump, {sp})?;"
+                    "{indent}let {t} = {l}.str_or_seq_concat({r}, bump, ctx.intern(), {sp})?;"
                 );
                 t
             }
@@ -9375,7 +15282,6 @@ impl {sname} {{
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn emit_bool_expr(
         &mut self,
         expr: &'a HirExpr,
@@ -9385,12 +15291,34 @@ impl {sname} {{
         depth_expr: &str,
         indent: &str,
     ) -> String {
+        self.emit_bool_expr_inner(expr, env, mode, cache_expr, depth_expr, indent, true)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn emit_bool_expr_inner(
+        &mut self,
+        expr: &'a HirExpr,
+        env: &mut LocalEnv,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        indent: &str,
+        tag_spec_err: bool,
+    ) -> String {
+        let map_spec_bool = if tag_spec_err {
+            ".map_err(eistla_ir::EvalError::with_next_spec_eval)"
+        } else {
+            ""
+        };
         let ptr = std::ptr::from_ref::<HirExpr>(expr) as usize;
         if env.hoists.contains_key(&ptr) {
             let hv = self.emit_aval_expr(expr, env, mode, cache_expr, depth_expr, indent);
             let sp = span_expr(expr.span().unwrap_or_default());
             let tb = self.fresh_tmp("_hb");
-            let _ = writeln!(self.out, "{indent}let {tb} = {hv}.as_bool({sp})?;");
+            let _ = writeln!(
+                self.out,
+                "{indent}let {tb} = {hv}.as_bool({sp}){map_spec_bool}?;"
+            );
             return tb;
         }
         match expr {
@@ -9441,7 +15369,7 @@ impl {sname} {{
                         let fsp = span_expr(*f_span);
                         let _ = writeln!(
                             self.out,
-                            "{inner_indent}let Some({fv}) = {f_v}.get_opt({k_v}, ctx.shapes(), {fsp})? else {{ break {lbl} false; }};"
+                            "{inner_indent}let Some({fv}) = {f_v}.get_opt_expr({k_v}, ctx.shapes(), bump, {fsp})? else {{ break {lbl} false; }};"
                         );
                         env.bind_func_entry_val(fkey, scope, *k_lid, fv);
                         continue;
@@ -9510,7 +15438,7 @@ impl {sname} {{
                         let fsp = span_expr(*f_span);
                         let _ = writeln!(
                             self.out,
-                            "{inner_indent}let Some({fv}) = {f_v}.get_opt({k_v}, ctx.shapes(), {fsp})? else {{ break {lbl} true; }};"
+                            "{inner_indent}let Some({fv}) = {f_v}.get_opt_expr({k_v}, ctx.shapes(), bump, {fsp})? else {{ break {lbl} true; }};"
                         );
                         env.bind_func_entry_val(fkey, scope, *k_lid, fv);
                         continue;
@@ -9604,50 +15532,54 @@ impl {sname} {{
                     let inner_indent = format!("{indent}    ");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t}: bool = if let Some({fv}) = {f_v}.get_opt({k_v}, ctx.shapes(), {fsp})? {{"
+                        "{indent}let {t}: bool = if let Some({fv}) = {f_v}.get_opt_expr({k_v}, ctx.shapes(), bump, {fsp})? {{"
                     );
                     if positive {
                         env.bind_func_entry_val(fkey, scope, k_lid, fv);
-                        let tv = self.emit_bool_expr(
+                        let tv = self.emit_bool_expr_inner(
                             then_br,
                             env,
                             mode,
                             cache_expr,
                             depth_expr,
                             &inner_indent,
+                            tag_spec_err,
                         );
                         let _ = writeln!(self.out, "{inner_indent}{tv}");
                         *env = saved;
                         let _ = writeln!(self.out, "{indent}}} else {{");
-                        let ev = self.emit_bool_expr(
+                        let ev = self.emit_bool_expr_inner(
                             else_br,
                             env,
                             mode,
                             cache_expr,
                             depth_expr,
                             &inner_indent,
+                            tag_spec_err,
                         );
                         let _ = writeln!(self.out, "{inner_indent}{ev}");
                     } else {
                         env.bind_func_entry_val(fkey, scope, k_lid, fv);
-                        let ev = self.emit_bool_expr(
+                        let ev = self.emit_bool_expr_inner(
                             else_br,
                             env,
                             mode,
                             cache_expr,
                             depth_expr,
                             &inner_indent,
+                            tag_spec_err,
                         );
                         let _ = writeln!(self.out, "{inner_indent}{ev}");
                         *env = saved;
                         let _ = writeln!(self.out, "{indent}}} else {{");
-                        let tv = self.emit_bool_expr(
+                        let tv = self.emit_bool_expr_inner(
                             then_br,
                             env,
                             mode,
                             cache_expr,
                             depth_expr,
                             &inner_indent,
+                            tag_spec_err,
                         );
                         let _ = writeln!(self.out, "{inner_indent}{tv}");
                     }
@@ -9657,23 +15589,25 @@ impl {sname} {{
                 let c = self.emit_bool_expr(cond, env, mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_bif");
                 let _ = writeln!(self.out, "{indent}let {t}: bool = if {c} {{");
-                let tv = self.emit_bool_expr(
+                let tv = self.emit_bool_expr_inner(
                     then_br,
                     env,
                     mode,
                     cache_expr,
                     depth_expr,
                     &format!("{indent}    "),
+                    tag_spec_err,
                 );
                 let _ = writeln!(self.out, "{indent}    {tv}");
                 let _ = writeln!(self.out, "{indent}}} else {{");
-                let ev = self.emit_bool_expr(
+                let ev = self.emit_bool_expr_inner(
                     else_br,
                     env,
                     mode,
                     cache_expr,
                     depth_expr,
                     &format!("{indent}    "),
+                    tag_spec_err,
                 );
                 let _ = writeln!(self.out, "{indent}    {ev}");
                 let _ = writeln!(self.out, "{indent}}};");
@@ -9685,8 +15619,15 @@ impl {sname} {{
                 let saved = env.clone();
                 let inner_indent = format!("{indent}    ");
                 self.setup_let_defs(defs, env, mode, &inner_indent);
-                let bv =
-                    self.emit_bool_expr(body, env, mode, cache_expr, depth_expr, &inner_indent);
+                let bv = self.emit_bool_expr_inner(
+                    body,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    &inner_indent,
+                    tag_spec_err,
+                );
                 *env = saved;
                 let _ = writeln!(self.out, "{inner_indent}{bv}");
                 let _ = writeln!(self.out, "{indent}}};");
@@ -9696,7 +15637,10 @@ impl {sname} {{
                 let v = self.emit_aval_expr(expr, env, mode, cache_expr, depth_expr, indent);
                 let sp = span_expr(expr.span().unwrap_or_default());
                 let t = self.fresh_tmp("_b");
-                let _ = writeln!(self.out, "{indent}let {t} = {v}.as_bool({sp})?;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {v}.as_bool({sp}){map_spec_bool}?;"
+                );
                 t
             }
         }
@@ -9724,7 +15668,7 @@ impl {sname} {{
                     let t = self.fresh_tmp("_eqi");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = {neg}({l}.eq_scalar(eistla_ir::AVal::int({}), ctx.shapes(), {sp})?);",
+                        "{indent}let {t} = {neg}({l}.eq_scalar_expr(eistla_ir::AVal::int({}), ctx.shapes(), {sp})?);",
                         i64_lit_expr(*k)
                     );
                     return t;
@@ -9734,7 +15678,7 @@ impl {sname} {{
                     let t = self.fresh_tmp("_eqb");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = {neg}({l}.eq_scalar(eistla_ir::AVal::bool_val({b}), ctx.shapes(), {sp})?);"
+                        "{indent}let {t} = {neg}({l}.eq_scalar_expr(eistla_ir::AVal::bool_val({b}), ctx.shapes(), {sp})?);"
                     );
                     return t;
                 }
@@ -9743,12 +15687,12 @@ impl {sname} {{
                     let t = self.fresh_tmp("_eqs");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = {neg}({l}.eq_scalar(eistla_ir::AVal::str_id(StrId({})), ctx.shapes(), {sp})?);",
+                        "{indent}let {t} = {neg}({l}.eq_scalar_expr(eistla_ir::AVal::str_id(StrId({})), ctx.shapes(), {sp})?);",
                         s.0
                     );
                     return t;
                 }
-                if let Some((vars_list, guard_ops)) =
+                if let Some((vars_list, guard_ops, lhs_is_primed)) =
                     extract_var_tuple_pair(self.spec, &self.op_static_side_effect, lhs, rhs)
                 {
                     let guard_prefix = if guard_ops.is_empty() {
@@ -9773,7 +15717,7 @@ impl {sname} {{
                             Some((
                                 true,
                                 format!(
-                                    "!solver.is_init && {guard_prefix}(solver.bound_mask & {vars_mask}u128) == {vars_mask}u128"
+                                    "!solver.is_init && (solver.unprimed_complete || (solver.unprimed_mask & {vars_mask}u128) == {vars_mask}u128) && {guard_prefix}(solver.bound_mask & {vars_mask}u128) == {vars_mask}u128"
                                 ),
                             ))
                         }
@@ -9786,7 +15730,7 @@ impl {sname} {{
                             Some((
                                 false,
                                 format!(
-                                    "{prime_prefix}{guard_prefix}let Some(_all) = {sv}.eq_vars_direct(ctx.shapes(), &[{var_indices}])"
+                                    "{prime_prefix}{guard_prefix}let Some(_res) = {sv}.eq_vars_direct(ctx.shapes(), &[{var_indices}], {lhs_is_primed}, {sp})"
                                 ),
                             ))
                         }
@@ -9800,11 +15744,20 @@ impl {sname} {{
                             let _ = writeln!(self.out, "{inner_indent}let mut _all = true;");
                             let _ =
                                 writeln!(self.out, "{inner_indent}for &_vi in &[{var_indices}] {{");
-                            let _ = writeln!(
-                                self.out,
-                                "{inner_indent}    if !solver.unprimed[_vi].eq_val(solver.partial[_vi], ctx.shapes()) {{ _all = false; break; }}"
-                            );
+                            if lhs_is_primed {
+                                let _ = writeln!(
+                                    self.out,
+                                    "{inner_indent}    if !solver.partial[_vi].tla_expr_eq(solver.unprimed[_vi], ctx.shapes(), {sp})? {{ _all = false; break; }}"
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    self.out,
+                                    "{inner_indent}    if !solver.unprimed[_vi].tla_expr_eq(solver.partial[_vi], ctx.shapes(), {sp})? {{ _all = false; break; }}"
+                                );
+                            }
                             let _ = writeln!(self.out, "{inner_indent}}}");
+                        } else {
+                            let _ = writeln!(self.out, "{inner_indent}let _all = _res?;");
                         }
                         let _ = writeln!(self.out, "{inner_indent}{cmp_res}");
                         let _ = writeln!(self.out, "{indent}}} else {{");
@@ -9827,7 +15780,7 @@ impl {sname} {{
                         );
                         let _ = writeln!(
                             self.out,
-                            "{inner_indent}{neg}({l}.tla_eq({r}, ctx.shapes(), {sp})?)"
+                            "{inner_indent}{neg}({l}.tla_expr_eq({r}, ctx.shapes(), {sp})?)"
                         );
                         let _ = writeln!(self.out, "{indent}}};");
                         return t;
@@ -9838,23 +15791,34 @@ impl {sname} {{
                 let t = self.fresh_tmp("_eq");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {neg}({l}.tla_eq({r}, ctx.shapes(), {sp})?);"
+                    "{indent}let {t} = {neg}({l}.tla_expr_eq({r}, ctx.shapes(), {sp})?);"
                 );
                 t
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let a = self.emit_int_expr(lhs, env, mode, cache_expr, depth_expr, indent);
-                let b = self.emit_int_expr(rhs, env, mode, cache_expr, depth_expr, indent);
-                let cmp = match op {
-                    BinOp::Lt => "<",
-                    BinOp::Le => "<=",
-                    BinOp::Gt => ">",
-                    BinOp::Ge => ">=",
-                    _ => unreachable!(),
-                };
-                let t = self.fresh_tmp("_cmp");
-                let _ = writeln!(self.out, "{indent}let {t} = {a} {cmp} {b};");
-                t
+                if self.uses_reals {
+                    let l = self.emit_aval_expr(lhs, env, mode, cache_expr, depth_expr, indent);
+                    let r = self.emit_aval_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+                    let t = self.fresh_tmp("_rcmp");
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {t} = {l}.arith_cmp(BinOp::{op:?}, {r}, {sp})?;"
+                    );
+                    t
+                } else {
+                    let a = self.emit_int_expr(lhs, env, mode, cache_expr, depth_expr, indent);
+                    let b = self.emit_int_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+                    let cmp = match op {
+                        BinOp::Lt => "<",
+                        BinOp::Le => "<=",
+                        BinOp::Gt => ">",
+                        BinOp::Ge => ">=",
+                        _ => unreachable!(),
+                    };
+                    let t = self.fresh_tmp("_cmp");
+                    let _ = writeln!(self.out, "{indent}let {t} = {a} {cmp} {b};");
+                    t
+                }
             }
             BinOp::In | BinOp::NotIn => {
                 let neg = if op == BinOp::NotIn { "!" } else { "" };
@@ -9866,13 +15830,13 @@ impl {sname} {{
                         SmallSetConst::IntMask(mask) => {
                             let _ = writeln!(
                                 self.out,
-                                "{indent}let {t} = {neg}({l}.in_int_set_mask_checked({mask}u64, ctx.shapes(), {sp})?);"
+                                "{indent}let {t} = {neg}({l}.in_int_set_mask_expr({mask}u64, ctx.shapes(), {sp})?);"
                             );
                         }
                         SmallSetConst::StrMask(mask) => {
                             let _ = writeln!(
                                 self.out,
-                                "{indent}let {t} = {neg}({l}.in_str_set_mask_checked({mask}u64, ctx.shapes(), {sp})?);"
+                                "{indent}let {t} = {neg}({l}.in_str_set_mask_expr({mask}u64, ctx.shapes(), {sp})?);"
                             );
                         }
                     }
@@ -9887,8 +15851,92 @@ impl {sname} {{
                         let t = self.fresh_tmp("_ind");
                         let _ = writeln!(
                             self.out,
-                            "{indent}let {t} = {neg}({f}.domain_contains({l}, ctx.shapes(), {dsp})?);"
+                            "{indent}let {t} = {neg}({f}.domain_contains_expr({l}, ctx.shapes(), {dsp})?);"
                         );
+                        return t;
+                    }
+                    HirExpr::SetFilter { binder, pred, .. } => {
+                        let l = self.emit_aval_expr(lhs, env, mode, cache_expr, depth_expr, indent);
+                        let t = self.fresh_tmp("_insf");
+                        let inner = format!("{indent}    ");
+                        if matches!(binder.pattern, BinderPattern::Single(_))
+                            && matches!(
+                                binder.set.as_ref(),
+                                HirExpr::BuiltinSet(_)
+                                    | HirExpr::BinOp {
+                                        op: BinOp::Range,
+                                        ..
+                                    }
+                                    | HirExpr::Cross(..)
+                                    | HirExpr::FuncSet { .. }
+                                    | HirExpr::Builtin {
+                                        op: BuiltinOp::Seq,
+                                        ..
+                                    }
+                                    | HirExpr::Subset(..)
+                            )
+                        {
+                            let in_base = self.emit_set_contains_expr(
+                                &l,
+                                &binder.set,
+                                span,
+                                env,
+                                mode,
+                                cache_expr,
+                                depth_expr,
+                                indent,
+                            );
+                            let _ = writeln!(self.out, "{indent}let {t} = {neg}(if {in_base} {{");
+                            let saved = env.clone();
+                            self.emit_pattern_bind_local(
+                                &binder.pattern,
+                                &l,
+                                binder.span,
+                                env,
+                                &inner,
+                            );
+                            let pv = self
+                                .emit_bool_expr(pred, env, mode, cache_expr, depth_expr, &inner);
+                            *env = saved;
+                            let _ = writeln!(self.out, "{inner}{pv}");
+                            let _ = writeln!(self.out, "{indent}}} else {{ false }});");
+                        } else {
+                            let base_v = self.emit_aval_expr(
+                                &binder.set,
+                                env,
+                                mode,
+                                cache_expr,
+                                depth_expr,
+                                indent,
+                            );
+                            let _ = writeln!(
+                                self.out,
+                                "{indent}{base_v}.ensure_set_normalized(ctx.shapes(), bump, {sp})?;"
+                            );
+                            let allow_str_v = self.fresh_tmp("_sfas");
+                            let _ = writeln!(
+                                self.out,
+                                "{indent}let {allow_str_v} = {base_v}.is_normalized_lazy_set();"
+                            );
+                            let _ = writeln!(
+                                self.out,
+                                "{indent}let {t} = {neg}(if {base_v}.contains_expr({l}, ctx.shapes(), bump, {sp})? {{"
+                            );
+                            let saved = env.clone();
+                            self.emit_pattern_bind_local_mode(
+                                &binder.pattern,
+                                &l,
+                                binder.span,
+                                env,
+                                &inner,
+                                Some(&allow_str_v),
+                            );
+                            let pv = self
+                                .emit_bool_expr(pred, env, mode, cache_expr, depth_expr, &inner);
+                            *env = saved;
+                            let _ = writeln!(self.out, "{inner}{pv}");
+                            let _ = writeln!(self.out, "{indent}}} else {{ false }});");
+                        }
                         return t;
                     }
                     HirExpr::BuiltinSet(BuiltinSet::Nat) => {
@@ -9912,6 +15960,21 @@ impl {sname} {{
                             writeln!(self.out, "{indent}let {t} = {neg}({l}.in_str_fast({sp})?);");
                         return t;
                     }
+                    HirExpr::BuiltinSet(BuiltinSet::Real) => {
+                        let l = self.emit_aval_expr(lhs, env, mode, cache_expr, depth_expr, indent);
+                        let t = self.fresh_tmp("_inreal");
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {t} = {neg}({l}.in_real_fast({sp})?);"
+                        );
+                        return t;
+                    }
+                    HirExpr::BuiltinSet(BuiltinSet::Any) => {
+                        let l = self.emit_aval_expr(lhs, env, mode, cache_expr, depth_expr, indent);
+                        let t = self.fresh_tmp("_inany");
+                        let _ = writeln!(self.out, "{indent}let {t} = {neg}({l}.in_any_fast());");
+                        return t;
+                    }
                     HirExpr::FuncSet {
                         domain, codomain, ..
                     } => {
@@ -9923,7 +15986,7 @@ impl {sname} {{
                         let t = self.fresh_tmp("_infs");
                         let _ = writeln!(
                             self.out,
-                            "{indent}let {t} = {neg}({l}.in_func_set_fast({d}, {c}, ctx.shapes(), bump, {sp})?);"
+                            "{indent}let {t} = {neg}({l}.in_func_set_expr({d}, {c}, ctx.shapes(), bump, {sp})?);"
                         );
                         return t;
                     }
@@ -9951,7 +16014,7 @@ impl {sname} {{
                             let t = self.fresh_tmp("_inrs");
                             let _ = writeln!(
                                 self.out,
-                                "{indent}let {t} = {neg}({l}.in_record_set_shape(eistla_ir::aval::ShapeId({sid}), &[{}], ctx.shapes(), bump, {sp})?);",
+                                "{indent}let {t} = {neg}({l}.in_record_set_shape_expr(eistla_ir::aval::ShapeId({sid}), &[{}], ctx.shapes(), bump, {sp})?);",
                                 set_args.join(", ")
                             );
                             return t;
@@ -9963,6 +16026,7 @@ impl {sname} {{
                     op: BinOp::SetDiff | BinOp::Union | BinOp::Intersect,
                     ..
                 } = rhs
+                    && Self::set_expr_uses_contains_decomp(rhs)
                 {
                     let l = self.emit_aval_expr(lhs, env, mode, cache_expr, depth_expr, indent);
                     let hit = self.emit_set_contains_expr(
@@ -9980,7 +16044,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_in");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {neg}({r}.contains_fast({l}, ctx.shapes(), bump, {sp})?);"
+                    "{indent}let {t} = {neg}({r}.contains_expr({l}, ctx.shapes(), bump, {sp})?);"
                 );
                 t
             }
@@ -9993,7 +16057,7 @@ impl {sname} {{
                     let t = self.fresh_tmp("_domsube");
                     let _ = writeln!(
                         self.out,
-                        "{indent}let {t} = {f_v}.is_domain_subset_of({g_v}, ctx.shapes(), {}, {})?;",
+                        "{indent}let {t} = {f_v}.is_domain_subset_of_expr({g_v}, ctx.shapes(), bump, {}, {})?;",
                         span_expr(*f_sp),
                         span_expr(*g_sp)
                     );
@@ -10004,7 +16068,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_sube");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {l}.is_subset_of({r}, ctx.shapes(), bump, {sp})?;"
+                    "{indent}let {t} = {l}.is_subset_of_expr({r}, ctx.shapes(), bump, {sp})?;"
                 );
                 t
             }
@@ -10021,14 +16085,29 @@ impl {sname} {{
         depth_expr: &str,
         indent: &str,
     ) -> String {
+        self.emit_int_expr_inner(expr, env, mode, cache_expr, depth_expr, indent, false)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn emit_int_expr_inner(
+        &mut self,
+        expr: &'a HirExpr,
+        env: &mut LocalEnv,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        indent: &str,
+        tag_spec_err: bool,
+    ) -> String {
         match expr {
             HirExpr::Int(n) => i64_lit_expr(*n),
             HirExpr::UnaryOp {
                 op: UnaryOp::Neg,
                 expr: inner,
                 span,
-            } => {
-                let v = self.emit_int_expr(inner, env, mode, cache_expr, depth_expr, indent);
+            } if !self.uses_reals => {
+                let v = self
+                    .emit_int_expr_inner(inner, env, mode, cache_expr, depth_expr, indent, true);
                 let t = self.fresh_tmp("_neg");
                 let _ = writeln!(
                     self.out,
@@ -10038,9 +16117,15 @@ impl {sname} {{
                 t
             }
             HirExpr::BinOp {
-                op:
-                    op
-                    @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::IntDiv | BinOp::Mod | BinOp::Pow),
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Pow),
+                lhs,
+                rhs,
+                span,
+            } if !self.uses_reals => self.emit_int_binop(
+                *op, lhs, rhs, *span, env, mode, cache_expr, depth_expr, indent,
+            ),
+            HirExpr::BinOp {
+                op: op @ (BinOp::IntDiv | BinOp::Mod),
                 lhs,
                 rhs,
                 span,
@@ -10057,7 +16142,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_len");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = i64::try_from({v}.as_seq({sp})?.len()).map_err(|_| fast_overflow_err({sp}, \"Sequence length exceeds i64\"))?;"
+                    "{indent}let {t} = {v}.str_or_seq_len(ctx.intern(), {sp})?;"
                 );
                 t
             }
@@ -10084,23 +16169,25 @@ impl {sname} {{
                 let c = self.emit_bool_expr(cond, env, mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_iif");
                 let _ = writeln!(self.out, "{indent}let {t}: i64 = if {c} {{");
-                let tv = self.emit_int_expr(
+                let tv = self.emit_int_expr_inner(
                     then_br,
                     env,
                     mode,
                     cache_expr,
                     depth_expr,
                     &format!("{indent}    "),
+                    tag_spec_err,
                 );
                 let _ = writeln!(self.out, "{indent}    {tv}");
                 let _ = writeln!(self.out, "{indent}}} else {{");
-                let ev = self.emit_int_expr(
+                let ev = self.emit_int_expr_inner(
                     else_br,
                     env,
                     mode,
                     cache_expr,
                     depth_expr,
                     &format!("{indent}    "),
+                    tag_spec_err,
                 );
                 let _ = writeln!(self.out, "{indent}    {ev}");
                 let _ = writeln!(self.out, "{indent}}};");
@@ -10110,7 +16197,15 @@ impl {sname} {{
                 let v = self.emit_aval_expr(expr, env, mode, cache_expr, depth_expr, indent);
                 let sp = span_expr(expr.span().unwrap_or_default());
                 let t = self.fresh_tmp("_i");
-                let _ = writeln!(self.out, "{indent}let {t} = {v}.as_int({sp})?;");
+                let map_spec_int = if tag_spec_err {
+                    ".map_err(eistla_ir::EvalError::with_next_spec_eval)"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {v}.as_int({sp}){map_spec_int}?;"
+                );
                 t
             }
         }
@@ -10129,8 +16224,8 @@ impl {sname} {{
         depth_expr: &str,
         indent: &str,
     ) -> String {
-        let a = self.emit_int_expr(lhs, env, mode, cache_expr, depth_expr, indent);
-        let b = self.emit_int_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+        let a = self.emit_int_expr_inner(lhs, env, mode, cache_expr, depth_expr, indent, true);
+        let b = self.emit_int_expr_inner(rhs, env, mode, cache_expr, depth_expr, indent, true);
         let sp = span_expr(span);
         let t = self.fresh_tmp("_iv");
         match op {
@@ -10204,6 +16299,59 @@ impl {sname} {{
         }
     }
 
+    fn expr_may_be_infinite_set(expr: &HirExpr) -> bool {
+        match expr {
+            HirExpr::BuiltinSet(..)
+            | HirExpr::Builtin {
+                op: BuiltinOp::Seq, ..
+            } => true,
+            HirExpr::FuncSet {
+                domain, codomain, ..
+            } => Self::expr_may_be_infinite_set(domain) || Self::expr_may_be_infinite_set(codomain),
+            HirExpr::RecordSet(fields, _) => fields
+                .iter()
+                .any(|(_, s)| Self::expr_may_be_infinite_set(s)),
+            HirExpr::Subset(base, _) | HirExpr::BigUnion(base, _) => {
+                Self::expr_may_be_infinite_set(base)
+            }
+            HirExpr::Cross(parts, _) => parts.iter().any(Self::expr_may_be_infinite_set),
+            HirExpr::SetFilter { binder, .. } => Self::expr_may_be_infinite_set(&binder.set),
+            HirExpr::SetMap { binders, .. } => binders
+                .iter()
+                .any(|b| Self::expr_may_be_infinite_set(&b.set)),
+            HirExpr::If {
+                then_br, else_br, ..
+            } => Self::expr_may_be_infinite_set(then_br) || Self::expr_may_be_infinite_set(else_br),
+            HirExpr::Case { arms, other, .. } => {
+                arms.iter().any(|(_, v)| Self::expr_may_be_infinite_set(v))
+                    || other.as_deref().is_some_and(Self::expr_may_be_infinite_set)
+            }
+            HirExpr::Let { body, .. } => Self::expr_may_be_infinite_set(body),
+            HirExpr::BinOp {
+                op: BinOp::Union,
+                lhs,
+                rhs,
+                ..
+            } => Self::expr_may_be_infinite_set(lhs) || Self::expr_may_be_infinite_set(rhs),
+            HirExpr::BinOp {
+                op: BinOp::SetDiff,
+                lhs,
+                ..
+            } => Self::expr_may_be_infinite_set(lhs),
+            HirExpr::BinOp {
+                op: BinOp::Intersect,
+                lhs,
+                rhs,
+                ..
+            } => Self::expr_may_be_infinite_set(lhs) && Self::expr_may_be_infinite_set(rhs),
+            _ => false,
+        }
+    }
+
+    fn set_expr_uses_contains_decomp(expr: &HirExpr) -> bool {
+        Self::expr_may_be_infinite_set(expr)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prep_set_contains_tree(
         &mut self,
@@ -10221,6 +16369,7 @@ impl {sname} {{
             rhs,
             ..
         } = set_expr
+            && Self::set_expr_uses_contains_decomp(set_expr)
         {
             let l = Box::new(self.prep_set_contains_tree(
                 lhs, outer_span, env, mode, cache_expr, depth_expr, indent,
@@ -10258,7 +16407,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_inm");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {needle}.in_int_set_mask_checked({mask}u64, ctx.shapes(), {sp})?;"
+                    "{indent}let {t} = {needle}.in_int_set_mask_expr({mask}u64, ctx.shapes(), {sp})?;"
                 );
                 t
             }
@@ -10266,7 +16415,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_inm");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {needle}.in_str_set_mask_checked({mask}u64, ctx.shapes(), {sp})?;"
+                    "{indent}let {t} = {needle}.in_str_set_mask_expr({mask}u64, ctx.shapes(), {sp})?;"
                 );
                 t
             }
@@ -10274,7 +16423,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_ind");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {f_v}.domain_contains({needle}, ctx.shapes(), {})?;",
+                    "{indent}let {t} = {f_v}.domain_contains_expr({needle}, ctx.shapes(), {})?;",
                     span_expr(*f_sp)
                 );
                 t
@@ -10294,12 +16443,149 @@ impl {sname} {{
                 let _ = writeln!(self.out, "{indent}let {t} = {needle}.in_str_fast({sp})?;");
                 t
             }
+            FastSetLeaf::Builtin(BuiltinSet::Real) => {
+                let t = self.fresh_tmp("_inreal");
+                let _ = writeln!(self.out, "{indent}let {t} = {needle}.in_real_fast({sp})?;");
+                t
+            }
+            FastSetLeaf::Builtin(BuiltinSet::Any) => {
+                let t = self.fresh_tmp("_inany");
+                let _ = writeln!(self.out, "{indent}let {t} = {needle}.in_any_fast();");
+                t
+            }
             FastSetLeaf::Plain(s_v) => {
                 let t = self.fresh_tmp("_in");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = {s_v}.contains_fast({needle}, ctx.shapes(), bump, {sp})?;"
+                    "{indent}let {t} = {s_v}.contains_expr({needle}, ctx.shapes(), bump, {sp})?;"
                 );
+                t
+            }
+        }
+    }
+
+    fn prepared_tree_concrete_expr(tree: &PreparedSetTree<'a>) -> TreeConcrete {
+        match tree {
+            PreparedSetTree::Leaf { leaf, .. } => match leaf {
+                FastSetLeaf::Small(_) => TreeConcrete::StaticConcrete,
+                FastSetLeaf::Builtin(_) => TreeConcrete::StaticLazy,
+                FastSetLeaf::Plain(sv) => {
+                    TreeConcrete::Runtime(format!("!{sv}.is_normalized_lazy_set()"))
+                }
+                FastSetLeaf::Domain(fv, _) => {
+                    TreeConcrete::Runtime(format!("!{fv}.has_lazy_domain()"))
+                }
+            },
+            PreparedSetTree::Bin {
+                op: BinOp::Union | BinOp::Intersect,
+                lhs,
+                rhs,
+            } => {
+                match (
+                    Self::prepared_tree_concrete_expr(lhs),
+                    Self::prepared_tree_concrete_expr(rhs),
+                ) {
+                    (TreeConcrete::StaticLazy, _) | (_, TreeConcrete::StaticLazy) => {
+                        TreeConcrete::StaticLazy
+                    }
+                    (TreeConcrete::StaticConcrete, TreeConcrete::StaticConcrete) => {
+                        TreeConcrete::StaticConcrete
+                    }
+                    (TreeConcrete::Runtime(e), TreeConcrete::StaticConcrete)
+                    | (TreeConcrete::StaticConcrete, TreeConcrete::Runtime(e)) => {
+                        TreeConcrete::Runtime(e)
+                    }
+                    (TreeConcrete::Runtime(le), TreeConcrete::Runtime(re)) => {
+                        TreeConcrete::Runtime(format!("({le}) && ({re})"))
+                    }
+                }
+            }
+            PreparedSetTree::Bin {
+                op: BinOp::SetDiff,
+                lhs,
+                ..
+            } => Self::prepared_tree_concrete_expr(lhs),
+            PreparedSetTree::Bin { .. } => TreeConcrete::StaticLazy,
+        }
+    }
+
+    fn emit_prepared_union_contains(
+        &mut self,
+        needle: &str,
+        lhs: &PreparedSetTree<'a>,
+        rhs: &PreparedSetTree<'a>,
+        outer_span: Span,
+        indent: &str,
+    ) -> String {
+        enum UnionOrder {
+            LhsFirst,
+            RhsFirst,
+            RuntimeSwap(String),
+        }
+        let inner = format!("{indent}    ");
+        let lc = Self::prepared_tree_concrete_expr(lhs);
+        let rc = Self::prepared_tree_concrete_expr(rhs);
+        let order = match (lc, rc) {
+            (TreeConcrete::StaticConcrete, _) | (_, TreeConcrete::StaticLazy) => {
+                UnionOrder::LhsFirst
+            }
+            (TreeConcrete::StaticLazy, TreeConcrete::StaticConcrete) => UnionOrder::RhsFirst,
+            (TreeConcrete::StaticLazy, TreeConcrete::Runtime(r_cond)) => {
+                UnionOrder::RuntimeSwap(r_cond)
+            }
+            (TreeConcrete::Runtime(l_cond), TreeConcrete::StaticConcrete) => {
+                UnionOrder::RuntimeSwap(format!("!({l_cond})"))
+            }
+            (TreeConcrete::Runtime(l_cond), TreeConcrete::Runtime(r_cond)) => {
+                UnionOrder::RuntimeSwap(format!("!({l_cond}) && ({r_cond})"))
+            }
+        };
+        match order {
+            UnionOrder::LhsFirst => {
+                let l_var = self.emit_prepared_set_contains(needle, lhs, outer_span, indent);
+                let t = self.fresh_tmp("_setin");
+                let _ = writeln!(self.out, "{indent}let {t} = if {l_var} {{");
+                let _ = writeln!(self.out, "{inner}true");
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                let r_var = self.emit_prepared_set_contains(needle, rhs, outer_span, &inner);
+                let _ = writeln!(self.out, "{inner}{r_var}");
+                let _ = writeln!(self.out, "{indent}}};");
+                t
+            }
+            UnionOrder::RhsFirst => {
+                let r_var = self.emit_prepared_set_contains(needle, rhs, outer_span, indent);
+                let t = self.fresh_tmp("_setin");
+                let _ = writeln!(self.out, "{indent}let {t} = if {r_var} {{");
+                let _ = writeln!(self.out, "{inner}true");
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                let l_var = self.emit_prepared_set_contains(needle, lhs, outer_span, &inner);
+                let _ = writeln!(self.out, "{inner}{l_var}");
+                let _ = writeln!(self.out, "{indent}}};");
+                t
+            }
+            UnionOrder::RuntimeSwap(swap_cond) => {
+                let l_fn = self.fresh_tmp("_uchk_l");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {l_fn} = || -> eistla_ir::EvalResult<bool> {{"
+                );
+                let l_var = self.emit_prepared_set_contains(needle, lhs, outer_span, &inner);
+                let _ = writeln!(self.out, "{inner}Ok({l_var})");
+                let _ = writeln!(self.out, "{indent}}};");
+                let r_fn = self.fresh_tmp("_uchk_r");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {r_fn} = || -> eistla_ir::EvalResult<bool> {{"
+                );
+                let r_var = self.emit_prepared_set_contains(needle, rhs, outer_span, &inner);
+                let _ = writeln!(self.out, "{inner}Ok({r_var})");
+                let _ = writeln!(self.out, "{indent}}};");
+                let t = self.fresh_tmp("_setin");
+                let _ = writeln!(self.out, "{indent}let {t} = if {swap_cond} {{");
+                let _ = writeln!(self.out, "{inner}{r_fn}()? || {l_fn}()?");
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                let _ = writeln!(self.out, "{inner}{l_fn}()? || {r_fn}()?");
+                let _ = writeln!(self.out, "{indent}}};");
                 t
             }
         }
@@ -10320,35 +16606,7 @@ impl {sname} {{
                 op: BinOp::Union,
                 lhs,
                 rhs,
-            } => {
-                let inner = format!("{indent}    ");
-                let lhs_res = self.fresh_tmp("_ulhs");
-                let _ = writeln!(
-                    self.out,
-                    "{indent}let {lhs_res}: EvalResult<bool> = (|| -> EvalResult<bool> {{"
-                );
-                let l_var = self.emit_prepared_set_contains(needle, lhs, outer_span, &inner);
-                let _ = writeln!(self.out, "{inner}Ok({l_var})");
-                let _ = writeln!(self.out, "{indent}}})();");
-                let chk_rhs = self.fresh_tmp("_urhs");
-                let _ = writeln!(
-                    self.out,
-                    "{indent}let {chk_rhs} = || -> EvalResult<bool> {{"
-                );
-                let r_var = self.emit_prepared_set_contains(needle, rhs, outer_span, &inner);
-                let _ = writeln!(self.out, "{inner}Ok({r_var})");
-                let _ = writeln!(self.out, "{indent}}};");
-                let t = self.fresh_tmp("_setin");
-                let _ = writeln!(self.out, "{indent}let {t} = match {lhs_res} {{");
-                let _ = writeln!(self.out, "{inner}Ok(true) => true,");
-                let _ = writeln!(self.out, "{inner}Ok(false) => {chk_rhs}()?,");
-                let _ = writeln!(self.out, "{inner}Err(_ea) => match {chk_rhs}() {{");
-                let _ = writeln!(self.out, "{inner}    Ok(true) => true,");
-                let _ = writeln!(self.out, "{inner}    _ => return Err(_ea),");
-                let _ = writeln!(self.out, "{inner}}},");
-                let _ = writeln!(self.out, "{indent}}};");
-                t
-            }
+            } => self.emit_prepared_union_contains(needle, lhs, rhs, outer_span, indent),
             PreparedSetTree::Bin { op, lhs, rhs } => {
                 let inner = format!("{indent}    ");
                 let l_var = self.emit_prepared_set_contains(needle, lhs, outer_span, indent);
@@ -10427,20 +16685,67 @@ impl {sname} {{
             HirExpr::Prime(_, _)
                 | HirExpr::Unchanged(_, _)
                 | HirExpr::Enabled(_, _)
+                | HirExpr::EnabledScope { .. }
                 | HirExpr::LocalCall { .. }
                 | HirExpr::OpRef { .. }
                 | HirExpr::Lambda { .. }
                 | HirExpr::Always(_, _)
                 | HirExpr::Eventually(_, _)
                 | HirExpr::LeadsTo(_, _, _)
+                | HirExpr::WhilePlus(_, _, _)
+                | HirExpr::TempForall { .. }
+                | HirExpr::TempExists { .. }
+                | HirExpr::ActionCompose(_, _, _)
+                | HirExpr::Real(_, _)
+                | HirExpr::Unbounded(_)
                 | HirExpr::BoxAction { .. }
+                | HirExpr::AngleAction { .. }
                 | HirExpr::WeakFairness { .. }
                 | HirExpr::StrongFairness { .. }
                 | HirExpr::Builtin {
                     op: BuiltinOp::Print
                         | BuiltinOp::PrintT
                         | BuiltinOp::Assert
-                        | BuiltinOp::RandomElement,
+                        | BuiltinOp::AssertEq
+                        | BuiltinOp::AssertError
+                        | BuiltinOp::TLCModelValue
+                        | BuiltinOp::RandomElement
+                        | BuiltinOp::RandomSubset
+                        | BuiltinOp::RandomSetOfSubsets
+                        | BuiltinOp::TestRandomSetOfSubsets
+                        | BuiltinOp::JavaTime
+                        | BuiltinOp::TLCEval
+                        | BuiltinOp::TLCDefer
+                        | BuiltinOp::ToolboxTETrace
+                        | BuiltinOp::ToolboxTEPosition
+                        | BuiltinOp::TLCGet
+                        | BuiltinOp::TLCSet
+                        | BuiltinOp::TLCGetOrDefault
+                        | BuiltinOp::Trace
+                        | BuiltinOp::CounterExample
+                        | BuiltinOp::PickSuccessor
+                        | BuiltinOp::TLCCache
+                        | BuiltinOp::JsonSerialize
+                        | BuiltinOp::JsonDeserialize
+                        | BuiltinOp::NdJsonSerialize
+                        | BuiltinOp::NdJsonDeserialize
+                        | BuiltinOp::CBORSerialize
+                        | BuiltinOp::CBORDeserialize
+                        | BuiltinOp::FromCBOR
+                        | BuiltinOp::DotDiGraph
+                        | BuiltinOp::IOSerialize
+                        | BuiltinOp::IODeserialize
+                        | BuiltinOp::Serialize
+                        | BuiltinOp::Deserialize
+                        | BuiltinOp::IOExec
+                        | BuiltinOp::IOEnvExec
+                        | BuiltinOp::IOExecTemplate
+                        | BuiltinOp::IOEnvExecTemplate
+                        | BuiltinOp::IOEnv
+                        | BuiltinOp::CSVWrite
+                        | BuiltinOp::CSVWriteRecord
+                        | BuiltinOp::CSVRead
+                        | BuiltinOp::CSVRecords,
                     ..
                 }
         ) {
@@ -10479,6 +16784,95 @@ impl {sname} {{
         env: &mut LocalEnv,
         indent: &str,
     ) {
+        self.emit_pattern_bind_local_mode(pat, elem_var, span, env, indent, Some("true"));
+    }
+
+    fn emit_pattern_bind_local_strict(
+        &mut self,
+        pat: &BinderPattern,
+        elem_var: &str,
+        span: Span,
+        env: &mut LocalEnv,
+        indent: &str,
+    ) {
+        self.emit_pattern_bind_local_mode(pat, elem_var, span, env, indent, None);
+    }
+
+    fn emit_pattern_bind_local_strict_cloned(
+        &mut self,
+        pat: &BinderPattern,
+        elem_var: &str,
+        span: Span,
+        env: &mut LocalEnv,
+        indent: &str,
+    ) {
+        match pat {
+            BinderPattern::Single(id) => {
+                let cv = self.fresh_tmp("_cl");
+                let _ = writeln!(self.out, "{indent}let {cv} = {elem_var}.clone_in(bump);");
+                env.bind_aval(*id, cv);
+            }
+            BinderPattern::Tuple(ids) => {
+                let seq = self.fresh_tmp("_tup_b");
+                let sp = span_expr(span);
+                if ids.is_empty() {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}return Err(fast_type_err({sp}, \"Argument mismatch in operator application (empty tuple binder <<>>)\"));"
+                    );
+                    return;
+                }
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {seq} = {elem_var}.as_seq({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)?;"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if {seq}.len() != {} {{ return Err(fast_type_err({sp}, \"Tuple pattern length mismatch\")); }}",
+                    ids.len()
+                );
+                for (i, &id) in ids.iter().enumerate() {
+                    let cv = self.fresh_tmp("_cl");
+                    let _ = writeln!(self.out, "{indent}let {cv} = {seq}[{i}].clone_in(bump);");
+                    env.bind_aval(id, cv);
+                }
+            }
+            BinderPattern::NestedTuple(pats) => {
+                let seq = self.fresh_tmp("_tup_b");
+                let sp = span_expr(span);
+                if pats.is_empty() {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}return Err(fast_type_err({sp}, \"Argument mismatch in operator application (empty tuple binder <<>>)\"));"
+                    );
+                    return;
+                }
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {seq} = {elem_var}.as_seq({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)?;"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if {seq}.len() != {} {{ return Err(fast_type_err({sp}, \"Tuple pattern length mismatch\")); }}",
+                    pats.len()
+                );
+                for (i, sub) in pats.iter().enumerate() {
+                    let elem_i = format!("{seq}[{i}]");
+                    self.emit_pattern_bind_local_strict_cloned(sub, &elem_i, span, env, indent);
+                }
+            }
+        }
+    }
+
+    fn emit_pattern_bind_local_mode(
+        &mut self,
+        pat: &BinderPattern,
+        elem_var: &str,
+        span: Span,
+        env: &mut LocalEnv,
+        indent: &str,
+        allow_str_cond: Option<&str>,
+    ) {
         match pat {
             BinderPattern::Single(id) => {
                 env.bind_aval(*id, elem_var.to_owned());
@@ -10486,7 +16880,33 @@ impl {sname} {{
             BinderPattern::Tuple(ids) => {
                 let seq = self.fresh_tmp("_tup_b");
                 let sp = span_expr(span);
-                let _ = writeln!(self.out, "{indent}let {seq} = {elem_var}.as_seq({sp})?;");
+                if ids.is_empty() {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}return Err(fast_type_err({sp}, \"Argument mismatch in operator application (empty tuple binder <<>>)\"));"
+                    );
+                    return;
+                }
+                match allow_str_cond {
+                    Some("true") => {
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {seq} = {elem_var}.str_or_seq_elements(bump, ctx.intern(), {sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)?;"
+                        );
+                    }
+                    Some(cond) => {
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {seq} = if {cond} {{ {elem_var}.str_or_seq_elements(bump, ctx.intern(), {sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? }} else {{ {elem_var}.as_seq({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? }};"
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {seq} = {elem_var}.as_seq({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)?;"
+                        );
+                    }
+                }
                 let _ = writeln!(
                     self.out,
                     "{indent}if {seq}.len() != {} {{ return Err(fast_type_err({sp}, \"Tuple pattern length mismatch\")); }}",
@@ -10494,6 +16914,53 @@ impl {sname} {{
                 );
                 for (i, &id) in ids.iter().enumerate() {
                     env.bind_aval(id, format!("{seq}[{i}]"));
+                }
+            }
+            BinderPattern::NestedTuple(pats) => {
+                let seq = self.fresh_tmp("_tup_b");
+                let sp = span_expr(span);
+                if pats.is_empty() {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}return Err(fast_type_err({sp}, \"Argument mismatch in operator application (empty tuple binder <<>>)\"));"
+                    );
+                    return;
+                }
+                match allow_str_cond {
+                    Some("true") => {
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {seq} = {elem_var}.str_or_seq_elements(bump, ctx.intern(), {sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)?;"
+                        );
+                    }
+                    Some(cond) => {
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {seq} = if {cond} {{ {elem_var}.str_or_seq_elements(bump, ctx.intern(), {sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? }} else {{ {elem_var}.as_seq({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? }};"
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {seq} = {elem_var}.as_seq({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)?;"
+                        );
+                    }
+                }
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if {seq}.len() != {} {{ return Err(fast_type_err({sp}, \"Tuple pattern length mismatch\")); }}",
+                    pats.len()
+                );
+                for (i, sub) in pats.iter().enumerate() {
+                    let elem_i = format!("{seq}[{i}]");
+                    self.emit_pattern_bind_local_mode(
+                        sub,
+                        &elem_i,
+                        span,
+                        env,
+                        indent,
+                        allow_str_cond,
+                    );
                 }
             }
         }
@@ -10519,7 +16986,8 @@ impl {sname} {{
             && let HirExpr::Prime(var_inner, _) = dom_inner.as_ref()
             && let HirExpr::StateVar { var, span: vsp } = var_inner.as_ref()
             && let HirExpr::Implies(lhs, _, _) = body
-            && forall_domain_prime_lhs_false_when_unchanged(lhs, b_local, *var)
+            && let Some(req_mask) =
+                forall_domain_prime_lhs_false_when_unchanged_guarded(lhs, b_local, *var)
         {
             let skip_supported = matches!(mode, EvalMode::Pure { .. })
                 || matches!(mode, EvalMode::Action { in_prime: false } if self.spec.vars.len() <= 128);
@@ -10531,20 +16999,33 @@ impl {sname} {{
                     "{indent}{next_v}.ensure_is_func({})?;",
                     span_expr(*bsp)
                 );
+                let req_guard = if req_mask == 0 {
+                    String::new()
+                } else {
+                    format!(" && {next_v}.all_func_range_compatible_with_lit_mask({req_mask}u8)")
+                };
                 let cv = self.fresh_tmp("_fcv");
                 match mode {
                     EvalMode::Pure { sv, .. } => {
                         let _ = writeln!(
                             self.out,
-                            "{indent}let {cv} = {sv}.has_complete_cur() && !{next_v}.has_lazy_set() && {next_v}.bitwise_eq({sv}.get_var_cur(&eval.spec, {}, {})?);",
+                            "{indent}let {cv} = {sv}.has_complete_cur() && !{next_v}.has_lazy_set() && {next_v}.bitwise_eq({sv}.get_var_cur(&eval.spec, {}, {})?){req_guard};",
                             var.0,
                             span_expr(*vsp)
                         );
                     }
                     EvalMode::Action { in_prime: false } => {
+                        let var_guard = if self.spec.vars.len() <= 128 {
+                            let bit = 1u128 << var.0;
+                            format!(
+                                "(solver.unprimed_complete || (solver.unprimed_mask & {bit}u128) != 0) && "
+                            )
+                        } else {
+                            "solver.unprimed_opt.is_none() && ".to_owned()
+                        };
                         let _ = writeln!(
                             self.out,
-                            "{indent}let {cv} = !solver.is_init && !{next_v}.has_lazy_set() && {next_v}.bitwise_eq(solver.unprimed[{}]);",
+                            "{indent}let {cv} = !solver.is_init && {var_guard}!{next_v}.has_lazy_set() && {next_v}.bitwise_eq(solver.unprimed[{}]){req_guard};",
                             var.0
                         );
                     }
@@ -10607,8 +17088,8 @@ impl {sname} {{
                 ..
             } = set_expr
         {
-            let lo = self.emit_int_expr(lhs, env, mode, cache_expr, depth_expr, indent);
-            let hi = self.emit_int_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+            let lo = self.emit_int_expr_inner(lhs, env, mode, cache_expr, depth_expr, indent, true);
+            let hi = self.emit_int_expr_inner(rhs, env, mode, cache_expr, depth_expr, indent, true);
             let nv = self.fresh_tmp("_mn");
             let ev = self.fresh_tmp("_me");
             let _ = writeln!(self.out, "{indent}for {nv} in {lo}..={hi} {{");
@@ -10624,7 +17105,7 @@ impl {sname} {{
             let vv = self.fresh_tmp("_dv");
             let _ = writeln!(
                 self.out,
-                "{indent}{f_v}.for_each_entry(ctx.shapes(), {bsp}, |{kv}, {vv}| {{"
+                "{indent}{f_v}.for_each_entry(ctx.shapes(), bump, {bsp}, |{kv}, {vv}| {{"
             );
             let inner = format!("{indent}    ");
             let dom_info = self
@@ -10652,7 +17133,7 @@ impl {sname} {{
             let kv = self.fresh_tmp("_duk");
             let _ = writeln!(
                 self.out,
-                "{indent}{f_v}.for_each_domain_union_key({g_v}, ctx.shapes(), {}, {}, |{kv}| {{",
+                "{indent}{f_v}.for_each_domain_union_key({g_v}, ctx.shapes(), bump, {}, {}, |{kv}| {{",
                 span_expr(*f_sp),
                 span_expr(*g_sp)
             );
@@ -10767,7 +17248,7 @@ impl {sname} {{
             tail_ok,
             |this, env, inner, in_closure, ev, dom_info| {
                 let body_saved = env.clone();
-                this.emit_pattern_bind_local(pat, &ev, b_span, env, inner);
+                this.emit_pattern_bind_local_strict(pat, &ev, b_span, env, inner);
                 if let BinderPattern::Single(lid) = *pat
                     && let Some((fkey, scope, vv)) = dom_info
                     && !pure_func_key_uses_local(fkey, lid)
@@ -10917,19 +17398,26 @@ impl {sname} {{
             return t;
         }
 
-        if let Some(ArgExtremum {
-            x_local,
-            set,
-            guard,
-            key,
-            find_max,
-        }) = try_argmax_choose_with_spec(
-            self.spec,
-            &self.op_side_effect_or_overridable,
-            binder,
-            body,
-        ) {
+        if !self.uses_reals
+            && let Some(ArgExtremum {
+                x_local,
+                set,
+                guard,
+                key,
+                find_max,
+            }) = try_argmax_choose_with_spec(
+                self.spec,
+                &self.op_side_effect_or_overridable,
+                binder,
+                body,
+            )
+        {
             let set_v = self.emit_aval_expr(set, env, mode, cache_expr, depth_expr, indent);
+            let _ = writeln!(
+                self.out,
+                "{indent}{set_v}.ensure_choose_domain_allowed(ctx.shapes(), bump, {})?;",
+                span_expr(binder.span)
+            );
             let best_elem = self.fresh_tmp("_b_el");
             let best_key = self.fresh_tmp("_b_k");
             let res = self.fresh_tmp("_ares");
@@ -10999,11 +17487,8 @@ impl {sname} {{
         if items.is_empty() {
             return "eistla_ir::AVal::empty_set()".to_owned();
         }
-        if let Some(ssc) = try_const_small_set(full_expr) {
-            return match ssc {
-                SmallSetConst::IntMask(m) => format!("eistla_ir::AVal::int_set({m}u64)"),
-                SmallSetConst::StrMask(m) => format!("eistla_ir::AVal::str_set({m}u64)"),
-            };
+        if let Some(SmallSetConst::IntMask(m)) = try_const_small_set(full_expr) {
+            return format!("eistla_ir::AVal::int_set({m}u64)");
         }
         let mut vs = Vec::with_capacity(items.len());
         for it in items {
@@ -11012,7 +17497,7 @@ impl {sname} {{
         let t = self.fresh_tmp("_set");
         let _ = writeln!(
             self.out,
-            "{indent}let {t} = eistla_ir::AVal::make_set(&[{}], ctx.shapes(), bump, {})?;",
+            "{indent}let {t} = eistla_ir::AVal::make_set_enum(&[{}], ctx.shapes(), bump, {})?;",
             vs.join(", "),
             span_expr(span)
         );
@@ -11020,6 +17505,385 @@ impl {sname} {{
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_set_pred_capture_parts(
+        &mut self,
+        free_lids: &[LocalId],
+        span: Span,
+        saved_env: &LocalEnv,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        indent: &str,
+    ) -> (String, String, String, String, String) {
+        let in_prime_expr = match mode {
+            EvalMode::Pure { in_prime, .. } => in_prime.to_owned(),
+            EvalMode::Action { in_prime } => {
+                if in_prime {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                }
+            }
+        };
+        let sp = span_expr(span);
+        let mut cap_env = saved_env.clone();
+        let mut pairs = Vec::with_capacity(free_lids.len());
+        let mut sp_memo: Option<String> = None;
+        for &lid in free_lids {
+            let cap_expr = match cap_env.bindings.get(&lid).cloned() {
+                Some(LocalVarRepr::FastValExpr(fv_expr)) => {
+                    let memo_var = sp_memo.get_or_insert_with(|| {
+                        let m = self.fresh_tmp("_spm");
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let mut {m} = std::collections::HashMap::new();"
+                        );
+                        m
+                    });
+                    let cvar = self.fresh_tmp("_spc");
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {cvar} = eval.fast_val_to_set_pred_capture(ctx, {fv_expr}, {in_prime_expr}, {sp}, 0, &mut {memo_var})?;"
+                    );
+                    cvar
+                }
+                Some(LocalVarRepr::LazyHelper {
+                    thunk_cid,
+                    body_ptr,
+                    ..
+                }) if self.expr_may_read_unbound_var(unsafe { &*body_ptr }, &cap_env, false) => {
+                    self.mark_closure_used(thunk_cid);
+                    let cslice = self.emit_lazy_helper_capture_slice(lid, &cap_env, mode, indent);
+                    let es_expr = Self::mode_enabled_scope_expr(mode);
+                    let fv_expr = format!(
+                        "FastVal::Thunk {{ id: {thunk_cid}, captured: {cslice}, memo: None, primed_memo: None, in_prime: {in_prime_expr}, enabled_scope_id: {es_expr} }}"
+                    );
+                    let memo_var = sp_memo.get_or_insert_with(|| {
+                        let m = self.fresh_tmp("_spm");
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let mut {m} = std::collections::HashMap::new();"
+                        );
+                        m
+                    });
+                    let cvar = self.fresh_tmp("_spc");
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {cvar} = eval.fast_val_to_set_pred_capture(ctx, {fv_expr}, {in_prime_expr}, {sp}, 0, &mut {memo_var})?;"
+                    );
+                    cvar
+                }
+                _ => {
+                    let v_expr = self.emit_read_local(
+                        lid,
+                        span,
+                        &mut cap_env,
+                        mode,
+                        cache_expr,
+                        depth_expr,
+                        indent,
+                    );
+                    format!("eistla_runtime::SetPredCapture::Val({v_expr}.to_value(ctx.shapes()))")
+                }
+            };
+            pairs.push(format!("(eistla_ir::LocalId({}), {cap_expr})", lid.0));
+        }
+        let parts_expr = match mode {
+            EvalMode::Pure { sv, .. } => {
+                format!("{sv}.to_set_pred_parts({})", self.spec.vars.len())
+            }
+            EvalMode::Action { .. } => {
+                format!("solver.to_set_pred_parts({})", self.spec.vars.len())
+            }
+        };
+        let cv = self.fresh_tmp("_sp_c");
+        let nv = self.fresh_tmp("_sp_n");
+        let iv = self.fresh_tmp("_sp_i");
+        let _ = writeln!(self.out, "{indent}let ({cv}, {nv}, {iv}) = {parts_expr};");
+        (cv, nv, iv, in_prime_expr, pairs.join(", "))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_set_pred_branch(
+        &mut self,
+        set_v: &str,
+        binder: &'a Binder,
+        pred: &'a HirExpr,
+        span: Span,
+        saved_env: &LocalEnv,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        indent: &str,
+    ) -> Option<String> {
+        let fid = *self.set_filter_ids.get(&(
+            std::ptr::from_ref::<Binder>(binder) as usize,
+            std::ptr::from_ref::<HirExpr>(pred) as usize,
+        ))?;
+        let mut free_lids = Vec::new();
+        for &lid in &saved_env.order {
+            if !eistla_ir::pattern_binds_local(&binder.pattern, lid) && pred.uses_local(lid) {
+                free_lids.push(lid);
+            }
+        }
+        let (cv, nv, iv, in_prime_expr, pairs_joined) = self.emit_set_pred_capture_parts(
+            &free_lids, span, saved_env, mode, cache_expr, depth_expr, indent,
+        );
+        let sp_var = self.fresh_tmp("_spred");
+        let _ = writeln!(
+            self.out,
+            "{indent}let {sp_var} = ctx.make_set_pred_by_id_captures({set_v}, {fid}usize, {cv}.as_deref(), {nv}.as_deref(), {iv}.as_deref(), {in_prime_expr}, vec![{pairs_joined}], bump);",
+        );
+        Some(sp_var)
+    }
+
+    fn can_emit_lazy_func_branch(
+        &self,
+        binders: &'a [Binder],
+        body: &'a HirExpr,
+        _saved_env: &LocalEnv,
+    ) -> bool {
+        self.func_ctor_ids.contains_key(&(
+            binders.as_ptr() as usize,
+            std::ptr::from_ref::<HirExpr>(body) as usize,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_lazy_func_branch(
+        &mut self,
+        dom_v: &str,
+        binders: &'a [Binder],
+        body: &'a HirExpr,
+        span: Span,
+        saved_env: &LocalEnv,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        indent: &str,
+    ) -> Option<String> {
+        let fid = *self.func_ctor_ids.get(&(
+            binders.as_ptr() as usize,
+            std::ptr::from_ref::<HirExpr>(body) as usize,
+        ))?;
+        let mut free_lids = Vec::new();
+        for &lid in &saved_env.order {
+            let bound_by_binder = binders
+                .iter()
+                .any(|b| eistla_ir::pattern_binds_local(&b.pattern, lid));
+            if !bound_by_binder
+                && (body.uses_local(lid) || binders.iter().any(|b| b.set.uses_local(lid)))
+            {
+                free_lids.push(lid);
+            }
+        }
+        let (cv, nv, iv, in_prime_expr, pairs_joined) = self.emit_set_pred_capture_parts(
+            &free_lids, span, saved_env, mode, cache_expr, depth_expr, indent,
+        );
+        let lf_var = self.fresh_tmp("_lfunc");
+        let _ = writeln!(
+            self.out,
+            "{indent}let {lf_var} = ctx.make_lazy_func_by_id_captures({dom_v}, {fid}usize, {cv}.as_deref(), {nv}.as_deref(), {iv}.as_deref(), {in_prime_expr}, vec![{pairs_joined}], bump);",
+        );
+        Some(lf_var)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_dependent_rec_domain(
+        &mut self,
+        binders: &'a [Binder],
+        idx: usize,
+        keys: &mut Vec<String>,
+        acc: &str,
+        env: &mut LocalEnv,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        indent: &str,
+    ) {
+        if idx == binders.len() {
+            let kv = if keys.len() == 1 {
+                keys[0].clone()
+            } else {
+                let kt = self.fresh_tmp("_rdk");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {kt} = eistla_ir::AVal::make_seq(&[{}], bump);",
+                    keys.join(", ")
+                );
+                kt
+            };
+            let _ = writeln!(self.out, "{indent}{acc}.push({kv});");
+            return;
+        }
+        let b = &binders[idx];
+        let set_v = self.emit_aval_expr(&b.set, env, mode, cache_expr, depth_expr, indent);
+        let bsp = span_expr(b.span);
+        let _ = writeln!(self.out, "{indent}{set_v}.ensure_is_set({bsp})?;");
+        let _ = writeln!(
+            self.out,
+            "{indent}if !{set_v}.is_finite() {{ return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Cannot construct dependent function over infinite domain\".to_owned() }}, {bsp})); }}"
+        );
+        let ev = self.fresh_tmp("_rde");
+        let _ = writeln!(
+            self.out,
+            "{indent}{set_v}.for_each_elem(ctx.shapes(), bump, {bsp}, |{ev}| {{"
+        );
+        let inner = format!("{indent}    ");
+        let saved = env.clone();
+        self.emit_pattern_bind_local(&b.pattern, &ev, b.span, env, &inner);
+        keys.push(ev);
+        self.emit_dependent_rec_domain(
+            binders,
+            idx + 1,
+            keys,
+            acc,
+            env,
+            mode,
+            cache_expr,
+            depth_expr,
+            &inner,
+        );
+        keys.pop();
+        *env = saved;
+        let _ = writeln!(self.out, "{inner}Ok(true)");
+        let _ = writeln!(self.out, "{indent}}})?;");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_rec_func(
+        &mut self,
+        self_local: LocalId,
+        binders: &'a [Binder],
+        body: &'a HirExpr,
+        span: Span,
+        env: &mut LocalEnv,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        indent: &str,
+    ) -> String {
+        let saved_env = env.clone();
+        let sp = span_expr(span);
+        let dom_v = if func_has_dependent_binders(binders) {
+            let acc = self.fresh_tmp("_rd_acc");
+            let _ = writeln!(
+                self.out,
+                "{indent}let mut {acc} = eistla_ir::BumpVec::new(bump);"
+            );
+            let mut keys = Vec::with_capacity(binders.len());
+            self.emit_dependent_rec_domain(
+                binders, 0, &mut keys, &acc, env, mode, cache_expr, depth_expr, indent,
+            );
+            *env = saved_env.clone();
+            let d = self.fresh_tmp("_rdom");
+            let _ = writeln!(
+                self.out,
+                "{indent}let {d} = eistla_ir::AVal::normalize_set_vec({acc}, ctx.shapes(), {sp})?;"
+            );
+            d
+        } else {
+            let mut sets = Vec::with_capacity(binders.len());
+            for b in binders {
+                let sv = self.emit_aval_expr(&b.set, env, mode, cache_expr, depth_expr, indent);
+                let bsp = span_expr(b.span);
+                let _ = writeln!(self.out, "{indent}{sv}.ensure_is_set({bsp})?;");
+                sets.push(sv);
+            }
+            if sets.len() == 1 {
+                sets.into_iter().next().expect("non-empty")
+            } else {
+                let d = self.fresh_tmp("_rdom");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {d} = eistla_ir::AVal::make_cross(&[{}], bump, {sp})?;",
+                    sets.join(", ")
+                );
+                d
+            }
+        };
+
+        let rid = *self
+            .rec_func_ids
+            .get(&(
+                binders.as_ptr() as usize,
+                std::ptr::from_ref::<HirExpr>(body) as usize,
+            ))
+            .expect("RecFunc collected in spec");
+        let mut free_lids = Vec::new();
+        for &lid in &saved_env.order {
+            if lid == self_local {
+                continue;
+            }
+            let bound_by_binder = binders
+                .iter()
+                .any(|b| eistla_ir::pattern_binds_local(&b.pattern, lid));
+            if !bound_by_binder
+                && (body.uses_local(lid) || binders.iter().any(|b| b.set.uses_local(lid)))
+            {
+                free_lids.push(lid);
+            }
+        }
+        let (cv, nv, iv, in_prime_expr, pairs_joined) = self.emit_set_pred_capture_parts(
+            &free_lids, span, &saved_env, mode, cache_expr, depth_expr, indent,
+        );
+        let rf_var = self.fresh_tmp("_rfunc");
+        let _ = writeln!(
+            self.out,
+            "{indent}let {rf_var} = ctx.make_rec_func_by_id_captures({dom_v}, {rid}usize, {cv}.as_deref(), {nv}.as_deref(), {iv}.as_deref(), {in_prime_expr}, vec![{pairs_joined}], bump);",
+        );
+        rf_var
+    }
+
+    fn write_set_pred_local_op_def(out: &mut String, c: &OwnedClosure<'_>, self_lid: LocalId) {
+        let sp = span_expr(c.span);
+        let bytes = c.body.to_bytes();
+        let _ = write!(
+            out,
+            "eistla_ir::LocalOpDef {{ local: LocalId({}), name: String::new(), params: vec![",
+            self_lid.0
+        );
+        for p in &c.params {
+            let _ = write!(
+                out,
+                "eistla_ir::OpParam {{ name: String::new(), arity: 0, local: LocalId({}) }}, ",
+                p.0
+            );
+        }
+        let _ = write!(out, "], body: eistla_ir::HirExpr::from_bytes(&[");
+        for b in &bytes {
+            let _ = write!(out, "{b}u8, ");
+        }
+        let _ = write!(out, "]), span: {sp} }}");
+    }
+
+    fn collect_reachable_siblings(&self, start_cid: usize) -> Vec<(LocalId, usize)> {
+        let start = &self.closures[start_cid];
+        if start.is_thunk || start.sibling_closures.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::<usize>::new();
+        let mut stack = vec![start_cid];
+        seen.insert(start_cid);
+        let mut order = Vec::new();
+        while let Some(cid) = stack.pop() {
+            let c = &self.closures[cid];
+            for &(sib_lid, sib_cid) in &c.sibling_closures {
+                if !c.params.contains(&sib_lid)
+                    && c.body.uses_local(sib_lid)
+                    && seen.insert(sib_cid)
+                {
+                    stack.push(sib_cid);
+                }
+            }
+            if let Some(sl) = c.self_local {
+                order.push((sl, cid));
+            }
+        }
+        order
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn emit_set_filter(
         &mut self,
         binder: &'a Binder,
@@ -11049,86 +17913,211 @@ impl {sname} {{
                 ..
             } = &*binder.set
         {
-            let lo = self.emit_int_expr(lhs, env, mode, cache_expr, depth_expr, indent);
-            let hi = self.emit_int_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+            let lo = self.emit_int_expr_inner(lhs, env, mode, cache_expr, depth_expr, indent, true);
+            let hi = self.emit_int_expr_inner(rhs, env, mode, cache_expr, depth_expr, indent, true);
+            let rng_v = self.fresh_tmp("_sf_rng");
+            let inner_if = format!("{indent}    ");
+            let mut branch_env = env.clone();
+            let _ = writeln!(
+                self.out,
+                "{indent}let {t} = if {hi} >= {lo} && (i128::from({hi}) - i128::from({lo}) + 1) > 1_000_000i128 {{"
+            );
+            let _ = writeln!(
+                self.out,
+                "{inner_if}let {rng_v} = eistla_ir::AVal::make_int_range({lo}, {hi}, bump);"
+            );
+            if let Some(sp_var) = self.try_emit_set_pred_branch(
+                &rng_v, binder, pred, span, &saved, mode, cache_expr, depth_expr, &inner_if,
+            ) {
+                let _ = writeln!(self.out, "{inner_if}{sp_var}");
+            } else {
+                let bsp = span_expr(binder.span);
+                let _ = writeln!(
+                    self.out,
+                    "{inner_if}return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Integer range exceeds enumeration limit\".to_owned() }}, {bsp}))"
+                );
+            }
+            let _ = writeln!(self.out, "{indent}}} else {{");
             let nv = self.fresh_tmp("_fn");
             let ev = self.fresh_tmp("_fe");
-            let _ = writeln!(self.out, "{indent}for {nv} in {lo}..={hi} {{");
-            let inner = format!("{indent}    ");
+            let _ = writeln!(self.out, "{inner_if}for {nv} in {lo}..={hi} {{");
+            let inner = format!("{inner_if}    ");
             let _ = writeln!(self.out, "{inner}let {ev} = eistla_ir::AVal::int({nv});");
-            env.bind_aval(lid, ev.clone());
-            let pv = self.emit_bool_expr(pred, env, mode, cache_expr, depth_expr, &inner);
-            let _ = writeln!(self.out, "{inner}if {pv} {{ {acc}.push({ev}); }}");
-            let _ = writeln!(self.out, "{indent}}}");
-        } else if let BinderPattern::Single(lid) = binder.pattern
+            branch_env.bind_aval(lid, ev.clone());
+            let pv =
+                self.emit_bool_expr(pred, &mut branch_env, mode, cache_expr, depth_expr, &inner);
+            let _ = writeln!(
+                self.out,
+                "{inner}if {pv} {{ {acc}.push({ev}); eistla_ir::check_max_set_size_tlc({acc}.len(), {sp})?; }}"
+            );
+            let _ = writeln!(self.out, "{inner_if}}}");
+            let _ = writeln!(
+                self.out,
+                "{inner_if}eistla_ir::AVal::canonicalize_sorted_unique_set_vec({acc})"
+            );
+            let _ = writeln!(self.out, "{indent}}};");
+            *env = saved;
+            return t;
+        }
+        if let BinderPattern::Single(lid) = binder.pattern
             && let HirExpr::Domain(f_expr, _) = &*binder.set
         {
             let f_v = self.emit_aval_expr(f_expr, env, mode, cache_expr, depth_expr, indent);
+            let inner_if = format!("{indent}    ");
+            let mut branch_env = env.clone();
+            let _ = writeln!(
+                self.out,
+                "{indent}let {t} = if {f_v}.is_lazy_func_exceeding_enum_limit({sp})? {{"
+            );
+            let dom_fv = self.fresh_tmp("_sf_fdom");
+            let _ = writeln!(
+                self.out,
+                "{inner_if}let {dom_fv} = {f_v}.domain(ctx.shapes(), bump, {sp})?;"
+            );
+            if let Some(sp_var) = self.try_emit_set_pred_branch(
+                &dom_fv, binder, pred, span, &saved, mode, cache_expr, depth_expr, &inner_if,
+            ) {
+                let _ = writeln!(self.out, "{inner_if}{sp_var}");
+            } else {
+                let bsp = span_expr(binder.span);
+                let _ = writeln!(
+                    self.out,
+                    "{inner_if}return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Set exceeds enumeration limit\".to_owned() }}, {bsp}))"
+                );
+            }
+            let _ = writeln!(self.out, "{indent}}} else {{");
             let kv = self.fresh_tmp("_fdk");
             let vv = self.fresh_tmp("_fdv");
             let _ = writeln!(
                 self.out,
-                "{indent}{f_v}.for_each_entry(ctx.shapes(), {}, |{kv}, {vv}| {{",
+                "{inner_if}{f_v}.for_each_entry(ctx.shapes(), bump, {}, |{kv}, {vv}| {{",
                 span_expr(binder.span)
             );
-            let inner = format!("{indent}    ");
-            env.bind_aval(lid, kv.clone());
+            let inner = format!("{inner_if}    ");
+            branch_env.bind_aval(lid, kv.clone());
             if let Some(fkey) = self.extract_func_key(f_expr)
                 && !pure_func_key_uses_local(fkey, lid)
                 && let Some(scope) = eval_mode_prime_scope(mode)
             {
-                env.bind_func_entry_val(fkey, scope, lid, vv);
+                branch_env.bind_func_entry_val(fkey, scope, lid, vv);
             }
-            let pv = self.emit_bool_expr(pred, env, mode, cache_expr, depth_expr, &inner);
-            let _ = writeln!(self.out, "{inner}if {pv} {{ {acc}.push({kv}); }}");
-            let _ = writeln!(self.out, "{inner}Ok(true)");
-            let _ = writeln!(self.out, "{indent}}})?;");
-            *env = saved;
+            let pv =
+                self.emit_bool_expr(pred, &mut branch_env, mode, cache_expr, depth_expr, &inner);
             let _ = writeln!(
                 self.out,
-                "{indent}let {t} = eistla_ir::AVal::canonicalize_sorted_unique_set_vec({acc});"
+                "{inner}if {pv} {{ {acc}.push({kv}); eistla_ir::check_max_set_size_tlc({acc}.len(), {sp})?; }}"
             );
+            let _ = writeln!(self.out, "{inner}Ok(true)");
+            let _ = writeln!(self.out, "{inner_if}}})?;");
+            let _ = writeln!(
+                self.out,
+                "{inner_if}eistla_ir::AVal::canonicalize_sorted_unique_set_vec({acc})"
+            );
+            let _ = writeln!(self.out, "{indent}}};");
+            *env = saved;
             return t;
-        } else if let HirExpr::Subset(base_expr, _) = &*binder.set {
+        }
+        if let HirExpr::Subset(base_expr, _) = &*binder.set {
             let base_v = self.emit_aval_expr(base_expr, env, mode, cache_expr, depth_expr, indent);
+            let sub_v = self.fresh_tmp("_sf_sub");
+            let _ = writeln!(
+                self.out,
+                "{indent}let {sub_v} = eistla_ir::AVal::make_subset({base_v}, bump);"
+            );
+            let inner_if = format!("{indent}    ");
+            let mut branch_env = env.clone();
+            let _ = writeln!(
+                self.out,
+                "{indent}let {t} = if {sub_v}.exceeds_enum_limit(ctx.shapes(), bump, {sp})? {{"
+            );
+            if let Some(sp_var) = self.try_emit_set_pred_branch(
+                &sub_v, binder, pred, span, &saved, mode, cache_expr, depth_expr, &inner_if,
+            ) {
+                let _ = writeln!(self.out, "{inner_if}{sp_var}");
+            } else {
+                let bsp = span_expr(binder.span);
+                let _ = writeln!(
+                    self.out,
+                    "{inner_if}return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Subset exceeds enumeration limit\".to_owned() }}, {bsp}))"
+                );
+            }
+            let _ = writeln!(self.out, "{indent}}} else {{");
             let ev = self.fresh_tmp("_fse");
             let _ = writeln!(
                 self.out,
-                "{indent}{base_v}.for_each_subset_fast(ctx.shapes(), bump, {}, |{ev}| {{",
+                "{inner_if}{base_v}.for_each_subset_fast(ctx.shapes(), bump, {}, |{ev}| {{",
                 span_expr(binder.span)
             );
-            let inner = format!("{indent}    ");
-            self.emit_pattern_bind_local(&binder.pattern, &ev, binder.span, env, &inner);
-            let pv = self.emit_bool_expr(pred, env, mode, cache_expr, depth_expr, &inner);
-            let _ = writeln!(self.out, "{inner}if {pv} {{ {acc}.push({ev}); }}");
+            let inner = format!("{inner_if}    ");
+            self.emit_pattern_bind_local_strict(
+                &binder.pattern,
+                &ev,
+                binder.span,
+                &mut branch_env,
+                &inner,
+            );
+            let pv =
+                self.emit_bool_expr(pred, &mut branch_env, mode, cache_expr, depth_expr, &inner);
+            let _ = writeln!(
+                self.out,
+                "{inner}if {pv} {{ {acc}.push({ev}); eistla_ir::check_max_set_size_tlc({acc}.len(), {sp})?; }}"
+            );
             let _ = writeln!(self.out, "{inner}Ok(true)");
-            let _ = writeln!(self.out, "{indent}}})?;");
+            let _ = writeln!(self.out, "{inner_if}}})?;");
+            let _ = writeln!(
+                self.out,
+                "{inner_if}eistla_ir::AVal::normalize_set_vec({acc}, ctx.shapes(), {sp})?"
+            );
+            let _ = writeln!(self.out, "{indent}}};");
             *env = saved;
-            let _ = writeln!(
-                self.out,
-                "{indent}let {t} = eistla_ir::AVal::normalize_set_vec({acc}, ctx.shapes(), {sp})?;"
-            );
             return t;
-        } else {
-            let set_v = self.emit_aval_expr(&binder.set, env, mode, cache_expr, depth_expr, indent);
-            let ev = self.fresh_tmp("_fe");
-            let _ = writeln!(
-                self.out,
-                "{indent}{set_v}.for_each_elem(ctx.shapes(), bump, {}, |{ev}| {{",
-                span_expr(binder.span)
-            );
-            let inner = format!("{indent}    ");
-            self.emit_pattern_bind_local(&binder.pattern, &ev, binder.span, env, &inner);
-            let pv = self.emit_bool_expr(pred, env, mode, cache_expr, depth_expr, &inner);
-            let _ = writeln!(self.out, "{inner}if {pv} {{ {acc}.push({ev}); }}");
-            let _ = writeln!(self.out, "{inner}Ok(true)");
-            let _ = writeln!(self.out, "{indent}}})?;");
         }
-        *env = saved;
+        let set_v = self.emit_aval_expr(&binder.set, env, mode, cache_expr, depth_expr, indent);
+        let inner_if = format!("{indent}    ");
+        let mut branch_env = env.clone();
         let _ = writeln!(
             self.out,
-            "{indent}let {t} = eistla_ir::AVal::canonicalize_sorted_unique_set_vec({acc});"
+            "{indent}let {t} = if {set_v}.exceeds_enum_limit(ctx.shapes(), bump, {sp})? {{"
         );
+        if let Some(sp_var) = self.try_emit_set_pred_branch(
+            &set_v, binder, pred, span, &saved, mode, cache_expr, depth_expr, &inner_if,
+        ) {
+            let _ = writeln!(self.out, "{inner_if}{sp_var}");
+        } else {
+            let bsp = span_expr(binder.span);
+            let _ = writeln!(
+                self.out,
+                "{inner_if}return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Set exceeds enumeration limit\".to_owned() }}, {bsp}))"
+            );
+        }
+        let _ = writeln!(self.out, "{indent}}} else {{");
+        let ev = self.fresh_tmp("_fe");
+        let _ = writeln!(
+            self.out,
+            "{inner_if}{set_v}.for_each_elem(ctx.shapes(), bump, {}, |{ev}| {{",
+            span_expr(binder.span)
+        );
+        let inner = format!("{inner_if}    ");
+        self.emit_pattern_bind_local_strict(
+            &binder.pattern,
+            &ev,
+            binder.span,
+            &mut branch_env,
+            &inner,
+        );
+        let pv = self.emit_bool_expr(pred, &mut branch_env, mode, cache_expr, depth_expr, &inner);
+        let _ = writeln!(
+            self.out,
+            "{inner}if {pv} {{ {acc}.push({ev}); eistla_ir::check_max_set_size_tlc({acc}.len(), {sp})?; }}"
+        );
+        let _ = writeln!(self.out, "{inner}Ok(true)");
+        let _ = writeln!(self.out, "{inner_if}}})?;");
+        let _ = writeln!(
+            self.out,
+            "{inner_if}eistla_ir::AVal::canonicalize_sorted_unique_set_vec({acc})"
+        );
+        let _ = writeln!(self.out, "{indent}}};");
+        *env = saved;
         t
     }
 
@@ -11153,12 +18142,21 @@ impl {sname} {{
             "{indent}let mut {acc} = eistla_ir::BumpVec::new(bump);"
         );
         self.emit_set_map_nest(
-            binders, 0, map_expr, &acc, env, mode, cache_expr, depth_expr, indent,
+            binders,
+            0,
+            map_expr,
+            &acc,
+            Some(span),
+            env,
+            mode,
+            cache_expr,
+            depth_expr,
+            indent,
         );
         *env = saved;
         let _ = writeln!(
             self.out,
-            "{indent}let {t} = eistla_ir::AVal::normalize_set_vec({acc}, ctx.shapes(), {})?;",
+            "{indent}let {t} = eistla_ir::AVal::normalize_set_enum_vec({acc}, ctx.shapes(), {})?;",
             span_expr(span)
         );
         t
@@ -11244,6 +18242,7 @@ impl {sname} {{
         idx: usize,
         map_expr: &'a HirExpr,
         acc: &str,
+        check_max_size_span: Option<Span>,
         env: &mut LocalEnv,
         mode: EvalMode,
         cache_expr: &str,
@@ -11253,6 +18252,13 @@ impl {sname} {{
         if idx == binders.len() {
             let v = self.emit_aval_expr(map_expr, env, mode, cache_expr, depth_expr, indent);
             let _ = writeln!(self.out, "{indent}{acc}.push({v});");
+            if let Some(sp) = check_max_size_span {
+                let _ = writeln!(
+                    self.out,
+                    "{indent}eistla_ir::check_max_set_size_tlc({acc}.len(), {})?;",
+                    span_expr(sp)
+                );
+            }
             return;
         }
         let saved_hoists = if idx > 0 {
@@ -11281,6 +18287,7 @@ impl {sname} {{
                     idx + 1,
                     map_expr,
                     acc,
+                    check_max_size_span,
                     env,
                     mode,
                     cache_expr,
@@ -11309,11 +18316,13 @@ impl {sname} {{
     ) -> String {
         let sp = span_expr(span);
         if let Some(m) = try_func_with(full_expr)
+            && self.can_emit_lazy_func_branch(binders, body, env)
             && !expr_calls_flagged_op(m.func, &self.op_side_effect_or_overridable)
             && !expr_calls_flagged_op(m.key, &self.op_side_effect_or_overridable)
             && !Self::expr_has_unsafe_env_local(m.func, env, &[])
             && !Self::expr_has_unsafe_env_local(m.key, env, &[])
         {
+            let saved_fw = env.clone();
             let (fv, kv) = if m.func_first {
                 let fv = self.emit_aval_expr(m.func, env, mode, cache_expr, depth_expr, indent);
                 let _ = writeln!(self.out, "{indent}{fv}.ensure_is_func({sp})?;");
@@ -11325,17 +18334,58 @@ impl {sname} {{
                 let _ = writeln!(self.out, "{indent}{fv}.ensure_is_func({sp})?;");
                 (fv, kv)
             };
-            let kv_valid = self.fresh_tmp("_fwith_k");
-            let _ = writeln!(
-                self.out,
-                "{indent}let {kv_valid} = {fv}.validate_func_with_key({kv}, ctx.shapes(), bump, {sp})?;"
-            );
-            let vv = self.emit_aval_expr(m.val, env, mode, cache_expr, depth_expr, indent);
             let t = self.fresh_tmp("_fwith");
+            let inner = format!("{indent}    ");
             let _ = writeln!(
                 self.out,
-                "{indent}let {t} = {fv}.func_with_validated({kv_valid}, {vv}, ctx.shapes(), bump, {sp})?;"
+                "{indent}let {t} = if !{kv}.contains_str_or_seq() && !{fv}.domain_has_str_or_seq() && !{fv}.lazy_func_needs_lazy_domain_fallback() {{"
             );
+            let kv_valid = self.fresh_tmp("_fwith_k");
+            let validate_fn = if m.func_first {
+                "validate_func_with_key"
+            } else {
+                "validate_func_with_key_rev"
+            };
+            let _ = writeln!(
+                self.out,
+                "{inner}let {kv_valid} = {fv}.{validate_fn}({kv}, ctx.shapes(), bump, {sp})?;"
+            );
+            let vv = self.emit_aval_expr(m.val, env, mode, cache_expr, depth_expr, &inner);
+            let apply_fn = if m.func_first {
+                "func_with_validated"
+            } else {
+                "func_with_validated_rev"
+            };
+            let _ = writeln!(
+                self.out,
+                "{inner}{fv}.{apply_fn}({kv_valid}, {vv}, ctx.shapes(), bump, {sp})?"
+            );
+            let _ = writeln!(self.out, "{indent}}} else {{");
+            let fdom = self.fresh_tmp("_fwdom");
+            let _ = writeln!(
+                self.out,
+                "{inner}let {fdom} = {fv}.domain(ctx.shapes(), bump, {sp})?;"
+            );
+            let dom_v = self.fresh_tmp("_fwunion");
+            if m.func_first {
+                let _ = writeln!(
+                    self.out,
+                    "{inner}let {dom_v} = {fdom}.union_singleton({kv}, ctx.shapes(), bump, {sp})?;"
+                );
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "{inner}let {dom_v} = {kv}.union_singleton_lhs({fdom}, ctx.shapes(), bump, {sp})?;"
+                );
+            }
+            let lf_v = self
+                .try_emit_lazy_func_branch(
+                    &dom_v, binders, body, span, &saved_fw, mode, cache_expr, depth_expr, &inner,
+                )
+                .expect("checked can_emit_lazy_func_branch");
+            let _ = writeln!(self.out, "{inner}{lf_v}");
+            let _ = writeln!(self.out, "{indent}}};");
+            *env = saved_fw;
             return t;
         }
         if let Some(m) = try_func_without(full_expr)
@@ -11344,15 +18394,48 @@ impl {sname} {{
             && !Self::expr_has_unsafe_env_local(m.func, env, &[])
             && !Self::expr_has_unsafe_env_local(m.keys_set, env, &[])
         {
+            let saved_fwo = env.clone();
             let fv = self.emit_aval_expr(m.func, env, mode, cache_expr, depth_expr, indent);
             let _ = writeln!(self.out, "{indent}{fv}.ensure_is_func({sp})?;");
             let ksv = self.emit_aval_expr(m.keys_set, env, mode, cache_expr, depth_expr, indent);
             let _ = writeln!(self.out, "{indent}{ksv}.ensure_is_set({sp})?;");
             let t = self.fresh_tmp("_fwo");
-            let _ = writeln!(
-                self.out,
-                "{indent}let {t} = {fv}.func_without({ksv}, ctx.shapes(), bump, {sp})?;"
-            );
+            if self.can_emit_lazy_func_branch(binders, body, &saved_fwo) {
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = if {fv}.lazy_func_needs_lazy_domain_fallback() || eistla_ir::value::has_active_lazy_func() {{"
+                );
+                let fdom = self.fresh_tmp("_fwodom");
+                let _ = writeln!(
+                    self.out,
+                    "{inner}let {fdom} = {fv}.domain(ctx.shapes(), bump, {sp})?;"
+                );
+                let dom_v = self.fresh_tmp("_fwodiff");
+                let _ = writeln!(
+                    self.out,
+                    "{inner}let {dom_v} = {fdom}.set_diff({ksv}, ctx.shapes(), bump, {sp})?;"
+                );
+                let lf_v = self
+                    .try_emit_lazy_func_branch(
+                        &dom_v, binders, body, span, &saved_fwo, mode, cache_expr, depth_expr,
+                        &inner,
+                    )
+                    .expect("checked can_emit_lazy_func_branch");
+                let _ = writeln!(self.out, "{inner}{lf_v}");
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                let _ = writeln!(
+                    self.out,
+                    "{inner}{fv}.func_without({ksv}, ctx.shapes(), bump, {sp})?"
+                );
+                let _ = writeln!(self.out, "{indent}}};");
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {fv}.func_without({ksv}, ctx.shapes(), bump, {sp})?;"
+                );
+            }
+            *env = saved_fwo;
             return t;
         }
         if let Some(m) = try_filtered_domain_func_ctor(full_expr)
@@ -11364,20 +18447,68 @@ impl {sname} {{
         {
             let saved = env.clone();
             let fv = self.emit_aval_expr(m.func, env, mode, cache_expr, depth_expr, indent);
-            self.prepare_licm_hoists(m.body, binders, env, indent);
             let pairs = self.fresh_tmp("_ffpairs");
             let kv = self.fresh_tmp("_ffk");
             let vv = self.fresh_tmp("_ffv");
             let t = self.fresh_tmp("_func");
+            let inner_br = format!("{indent}    ");
+            let can_lazy = matches!(
+                &*binders[0].set,
+                HirExpr::SetFilter {
+                    binder: sf_b,
+                    pred: sf_p,
+                    ..
+                } if self.set_filter_ids.contains_key(&(
+                    std::ptr::from_ref::<Binder>(sf_b) as usize,
+                    std::ptr::from_ref::<HirExpr>(sf_p) as usize,
+                ))
+            ) && self.can_emit_lazy_func_branch(binders, body, &saved);
+            let lazy_cond = if can_lazy {
+                format!(
+                    "{fv}.lazy_func_needs_lazy_domain_fallback() || eistla_ir::value::has_active_lazy_func()"
+                )
+            } else {
+                format!("{fv}.is_infinite_lazy_func() || eistla_ir::value::has_active_lazy_func()")
+            };
+            let _ = writeln!(self.out, "{indent}let {t} = if {lazy_cond} {{");
+            let dom_fv = self.fresh_tmp("_ffdom");
             let _ = writeln!(
                 self.out,
-                "{indent}let mut {pairs} = eistla_ir::BumpVec::new(bump);"
+                "{inner_br}let {dom_fv} = {fv}.domain(ctx.shapes(), bump, {sp})?;"
+            );
+            let lazy_ok = if let HirExpr::SetFilter {
+                binder: sf_b,
+                pred: sf_p,
+                span: sf_sp,
+            } = &*binders[0].set
+                && let Some(sf_v) = self.try_emit_set_pred_branch(
+                    &dom_fv, sf_b, sf_p, *sf_sp, &saved, mode, cache_expr, depth_expr, &inner_br,
+                )
+                && let Some(lf_v) = self.try_emit_lazy_func_branch(
+                    &sf_v, binders, body, span, &saved, mode, cache_expr, depth_expr, &inner_br,
+                ) {
+                let _ = writeln!(self.out, "{inner_br}{lf_v}");
+                true
+            } else {
+                false
+            };
+            if !lazy_ok {
+                let _ = writeln!(
+                    self.out,
+                    "{inner_br}return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Cannot construct function over infinite domain\".to_owned() }}, {sp}));"
+                );
+            }
+            let _ = writeln!(self.out, "{indent}}} else {{");
+            self.prepare_licm_hoists(m.body, binders, env, &inner_br);
+            let _ = writeln!(
+                self.out,
+                "{inner_br}let mut {pairs} = eistla_ir::BumpVec::new(bump);"
             );
             let _ = writeln!(
                 self.out,
-                "{indent}{fv}.for_each_entry(ctx.shapes(), {sp}, |{kv}, {vv}| {{"
+                "{inner_br}{fv}.for_each_entry(ctx.shapes(), bump, {sp}, |{kv}, {vv}| {{"
             );
-            let inner = format!("{indent}    ");
+            let inner = format!("{inner_br}    ");
             let loop_saved = env.clone();
             env.bind_aval(m.y_local, kv.clone());
             if let Some(fkey) = self.extract_func_key(m.func)
@@ -11403,31 +18534,58 @@ impl {sname} {{
             let _ = writeln!(self.out, "{inner}}}");
             *env = loop_saved;
             let _ = writeln!(self.out, "{inner}Ok(true)");
-            let _ = writeln!(self.out, "{indent}}})?;");
+            let _ = writeln!(self.out, "{inner_br}}})?;");
             let _ = writeln!(
                 self.out,
-                "{indent}let {t} = eistla_ir::AVal::finish_func_from_sorted_unique_vec({pairs}, ctx.shapes());"
+                "{inner_br}eistla_ir::AVal::finish_func_from_sorted_unique_vec({pairs}, ctx.shapes())"
             );
+            let _ = writeln!(self.out, "{indent}}};");
             *env = saved;
             return t;
         }
         if let Some(m) = try_domain_func_ctor(full_expr) {
             let saved = env.clone();
             let fv = self.emit_aval_expr(m.func, env, mode, cache_expr, depth_expr, indent);
-            self.prepare_licm_hoists(m.body, binders, env, indent);
             let pairs = self.fresh_tmp("_dfpairs");
             let kv = self.fresh_tmp("_dfk");
             let vv = self.fresh_tmp("_dfv");
             let t = self.fresh_tmp("_func");
+            let inner_br = format!("{indent}    ");
+            let dom_fv = self.fresh_tmp("_dfdom");
+            let can_lazy = self.can_emit_lazy_func_branch(binders, body, &saved);
+            let lazy_cond = if can_lazy {
+                format!(
+                    "{fv}.lazy_func_needs_lazy_domain_fallback() || eistla_ir::value::has_active_lazy_func()"
+                )
+            } else {
+                format!("{fv}.is_infinite_lazy_func() || eistla_ir::value::has_active_lazy_func()")
+            };
+            let _ = writeln!(self.out, "{indent}let {t} = if {lazy_cond} {{");
             let _ = writeln!(
                 self.out,
-                "{indent}let mut {pairs} = eistla_ir::BumpVec::new(bump);"
+                "{inner_br}let {dom_fv} = {fv}.domain(ctx.shapes(), bump, {sp})?;"
+            );
+            if let Some(lf_v) = self.try_emit_lazy_func_branch(
+                &dom_fv, binders, body, span, &saved, mode, cache_expr, depth_expr, &inner_br,
+            ) {
+                let _ = writeln!(self.out, "{inner_br}{lf_v}");
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "{inner_br}return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Cannot construct function over infinite domain\".to_owned() }}, {sp}));"
+                );
+            }
+            let _ = writeln!(self.out, "{indent}}} else {{");
+            self.prepare_licm_hoists(m.body, binders, env, &inner_br);
+            let _ = writeln!(
+                self.out,
+                "{inner_br}let mut {pairs} = eistla_ir::BumpVec::new(bump);"
             );
             let _ = writeln!(
                 self.out,
-                "{indent}{fv}.for_each_entry(ctx.shapes(), {sp}, |{kv}, {vv}| {{"
+                "{inner_br}{fv}.for_each_entry(ctx.shapes(), bump, {sp}, |{kv}, {vv}| {{"
             );
-            let inner = format!("{indent}    ");
+            let inner = format!("{inner_br}    ");
             let loop_saved = env.clone();
             env.bind_aval(m.x_local, kv.clone());
             if let Some(fkey) = self.extract_func_key(m.func)
@@ -11440,11 +18598,12 @@ impl {sname} {{
             *env = loop_saved;
             let _ = writeln!(self.out, "{inner}{pairs}.push(({kv}, {bv}));");
             let _ = writeln!(self.out, "{inner}Ok(true)");
-            let _ = writeln!(self.out, "{indent}}})?;");
+            let _ = writeln!(self.out, "{inner_br}}})?;");
             let _ = writeln!(
                 self.out,
-                "{indent}let {t} = eistla_ir::AVal::finish_func_from_sorted_unique_vec({pairs}, ctx.shapes());"
+                "{inner_br}eistla_ir::AVal::finish_func_from_sorted_unique_vec({pairs}, ctx.shapes())"
             );
+            let _ = writeln!(self.out, "{indent}}};");
             *env = saved;
             return t;
         }
@@ -11464,16 +18623,42 @@ impl {sname} {{
                 ..
             } = &*b.set
             {
-                let lo = self.emit_int_expr(lhs, env, mode, cache_expr, depth_expr, indent);
-                let hi = self.emit_int_expr(rhs, env, mode, cache_expr, depth_expr, indent);
+                let lo =
+                    self.emit_int_expr_inner(lhs, env, mode, cache_expr, depth_expr, indent, true);
+                let hi =
+                    self.emit_int_expr_inner(rhs, env, mode, cache_expr, depth_expr, indent, true);
                 let vals = self.fresh_tmp("_fvals");
                 let nv = self.fresh_tmp("_fn");
                 let len_v = self.fresh_tmp("_flen");
+                let can_lazy_rng = self.can_emit_lazy_func_branch(binders, body, &saved);
+                let rng_lazy_cond = if can_lazy_rng {
+                    format!(
+                        "eistla_ir::value::has_active_lazy_func() || ({hi} >= {lo} && (i128::from({hi}) - i128::from({lo}) + 1) > 1_000_000i128)"
+                    )
+                } else {
+                    "eistla_ir::value::has_active_lazy_func()".to_owned()
+                };
+                let _ = writeln!(self.out, "{indent}let {t} = if {rng_lazy_cond} {{");
+                let inner = format!("{indent}    ");
+                let dom_rng = self.fresh_tmp("_frdom");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = if {lo} > {hi} {{ eistla_ir::AVal::empty_seq() }} else {{"
+                    "{inner}let {dom_rng} = eistla_ir::AVal::make_int_range({lo}, {hi}, bump);"
                 );
-                let inner = format!("{indent}    ");
+                if let Some(lf_v) = self.try_emit_lazy_func_branch(
+                    &dom_rng, binders, body, span, &saved, mode, cache_expr, depth_expr, &inner,
+                ) {
+                    let _ = writeln!(self.out, "{inner}{lf_v}");
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Cannot construct function over infinite domain\".to_owned() }}, {sp}));"
+                    );
+                }
+                let _ = writeln!(
+                    self.out,
+                    "{indent}}} else if {lo} > {hi} {{ eistla_ir::AVal::empty_func() }} else {{"
+                );
                 let _ = writeln!(
                     self.out,
                     "{inner}let {len_v} = usize::try_from({hi}.saturating_sub({lo}).saturating_add(1)).unwrap_or(0).min(4096);"
@@ -11516,14 +18701,20 @@ impl {sname} {{
             let rn_v = self.fresh_tmp("_frn");
             let dk_v = self.fresh_tmp("_fdk");
             let len_v = self.fresh_tmp("_flen");
+            let can_lazy = self.can_emit_lazy_func_branch(binders, body, &saved);
+            let lazy_range_guard = if can_lazy {
+                format!(" && !{dom_v}.should_build_lazy_func(ctx.shapes())")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 self.out,
-                "{indent}let {t} = if let Some(({lo_v}, {hi_v})) = {dom_v}.try_as_int_range() {{"
+                "{indent}let {t} = if !eistla_ir::value::has_active_lazy_func(){lazy_range_guard} && let Some(({lo_v}, {hi_v})) = {dom_v}.try_as_int_range() {{"
             );
             let inner = format!("{indent}    ");
             let _ = writeln!(
                 self.out,
-                "{inner}if {lo_v} > {hi_v} {{ eistla_ir::AVal::empty_seq() }} else {{"
+                "{inner}if {lo_v} > {hi_v} {{ eistla_ir::AVal::empty_func() }} else {{"
             );
             let _ = writeln!(
                 self.out,
@@ -11558,17 +18749,33 @@ impl {sname} {{
             let _ = writeln!(self.out, "{indent}}} else {{");
             let bsp = span_expr(b.span);
             let _ = writeln!(self.out, "{inner}{dom_v}.ensure_is_set({bsp})?;");
+            let lazy_cond = if can_lazy {
+                format!(
+                    "!{dom_v}.is_finite() || {dom_v}.should_build_lazy_func(ctx.shapes()) || eistla_ir::value::has_active_lazy_func()"
+                )
+            } else {
+                format!("!{dom_v}.is_finite() || eistla_ir::value::has_active_lazy_func()")
+            };
+            let _ = writeln!(self.out, "{inner}if {lazy_cond} {{");
+            let inner2 = format!("{inner}    ");
+            if let Some(lf_v) = self.try_emit_lazy_func_branch(
+                &dom_v, binders, body, span, &saved, mode, cache_expr, depth_expr, &inner2,
+            ) {
+                let _ = writeln!(self.out, "{inner2}{lf_v}");
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "{inner2}return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Cannot construct function over infinite domain\".to_owned() }}, {bsp}));"
+                );
+            }
+            let _ = writeln!(self.out, "{inner}}} else {{");
             let _ = writeln!(
                 self.out,
-                "{inner}if !{dom_v}.is_finite() {{ return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Cannot construct function over infinite domain\".to_owned() }}, {bsp})); }}"
+                "{inner2}let mut {pairs} = eistla_ir::BumpVec::new(bump);"
             );
             let _ = writeln!(
                 self.out,
-                "{inner}let mut {pairs} = eistla_ir::BumpVec::new(bump);"
-            );
-            let _ = writeln!(
-                self.out,
-                "{inner}{dom_v}.for_each_elem(ctx.shapes(), bump, {bsp}, |{dk_v}| {{"
+                "{inner2}{dom_v}.for_each_elem(ctx.shapes(), bump, {bsp}, |{dk_v}| {{"
             );
             env.bind_aval(lid, dk_v.clone());
             let bv_gen = self.emit_aval_expr(
@@ -11577,17 +18784,105 @@ impl {sname} {{
                 mode,
                 cache_expr,
                 depth_expr,
-                &format!("{inner}    "),
+                &format!("{inner2}    "),
             );
-            let _ = writeln!(self.out, "{inner}    {pairs}.push(({dk_v}, {bv_gen}));");
-            let _ = writeln!(self.out, "{inner}    Ok(true)");
-            let _ = writeln!(self.out, "{inner}}})?;");
+            let _ = writeln!(self.out, "{inner2}    {pairs}.push(({dk_v}, {bv_gen}));");
+            let _ = writeln!(self.out, "{inner2}    Ok(true)");
+            let _ = writeln!(self.out, "{inner2}}})?;");
             let _ = writeln!(
                 self.out,
-                "{inner}eistla_ir::AVal::finish_func_from_ordered_vec({pairs}, {dom_v}, ctx.shapes(), {sp})?"
+                "{inner2}eistla_ir::AVal::finish_lambda_func_from_ordered_vec({pairs}, {dom_v}, ctx.shapes(), {sp})?"
             );
+            let _ = writeln!(self.out, "{inner}}}");
             let _ = writeln!(self.out, "{indent}}};");
             *env = saved;
+            return t;
+        }
+
+        let dependent = func_has_dependent_binders(binders);
+        if !dependent {
+            let mut set_vars = Vec::with_capacity(binders.len());
+            for b in binders {
+                let sv = self.emit_aval_expr(&b.set, env, mode, cache_expr, depth_expr, indent);
+                let bsp = span_expr(b.span);
+                let _ = writeln!(self.out, "{indent}{sv}.ensure_is_set({bsp})?;");
+                set_vars.push(sv);
+            }
+            let dom_v = if set_vars.len() == 1 {
+                set_vars[0].clone()
+            } else {
+                let d = self.fresh_tmp("_fdom");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {d} = eistla_ir::AVal::make_cross(&[{}], bump, {sp})?;",
+                    set_vars.join(", ")
+                );
+                d
+            };
+            let can_lazy = self.can_emit_lazy_func_branch(binders, body, &saved);
+            if can_lazy && binders.len() > 1 {
+                let _ = writeln!(self.out, "{indent}let {t} = {{");
+                let inner = format!("{indent}    ");
+                let lf_v = self
+                    .try_emit_lazy_func_branch(
+                        &dom_v, binders, body, span, &saved, mode, cache_expr, depth_expr, &inner,
+                    )
+                    .expect("checked can_emit_lazy_func_branch");
+                let _ = writeln!(self.out, "{inner}{lf_v}");
+                let _ = writeln!(self.out, "{indent}}};");
+                return t;
+            }
+            let lazy_cond = if can_lazy {
+                format!(
+                    "!{dom_v}.is_finite() || {dom_v}.should_build_lazy_func(ctx.shapes()) || eistla_ir::value::has_active_lazy_func()"
+                )
+            } else {
+                format!("!{dom_v}.is_finite() || eistla_ir::value::has_active_lazy_func()")
+            };
+            let _ = writeln!(self.out, "{indent}let {t} = if {lazy_cond} {{");
+            let inner = format!("{indent}    ");
+            if let Some(lf_v) = self.try_emit_lazy_func_branch(
+                &dom_v, binders, body, span, &saved, mode, cache_expr, depth_expr, &inner,
+            ) {
+                let _ = writeln!(self.out, "{inner}{lf_v}");
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "{inner}return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Cannot construct function over infinite domain\".to_owned() }}, {sp}));"
+                );
+            }
+            let _ = writeln!(self.out, "{indent}}} else {{");
+            let pairs = self.fresh_tmp("_fpairs");
+            let _ = writeln!(
+                self.out,
+                "{inner}let mut {pairs} = eistla_ir::BumpVec::new(bump);"
+            );
+            let mut keys = Vec::with_capacity(binders.len());
+            self.emit_func_ctor_nest(
+                binders,
+                Some(&set_vars),
+                false,
+                0,
+                body,
+                &pairs,
+                &mut keys,
+                env,
+                mode,
+                cache_expr,
+                depth_expr,
+                &inner,
+            );
+            *env = saved;
+            let dom_arg = if set_vars.len() == 1 {
+                format!("Some({dom_v})")
+            } else {
+                "None".to_owned()
+            };
+            let _ = writeln!(
+                self.out,
+                "{inner}eistla_ir::AVal::normalize_lambda_func_vec({pairs}, {dom_arg}, ctx.shapes(), {sp})?"
+            );
+            let _ = writeln!(self.out, "{indent}}};");
             return t;
         }
 
@@ -11598,12 +18893,13 @@ impl {sname} {{
         );
         let mut keys = Vec::with_capacity(binders.len());
         self.emit_func_ctor_nest(
-            binders, 0, body, &pairs, &mut keys, env, mode, cache_expr, depth_expr, indent,
+            binders, None, true, 0, body, &pairs, &mut keys, env, mode, cache_expr, depth_expr,
+            indent,
         );
         *env = saved;
         let _ = writeln!(
             self.out,
-            "{indent}let {t} = eistla_ir::AVal::normalize_func_vec({pairs}, ctx.shapes(), {sp})?;"
+            "{indent}let {t} = eistla_ir::AVal::normalize_lambda_func_vec({pairs}, None, ctx.shapes(), {sp})?;"
         );
         t
     }
@@ -11612,6 +18908,8 @@ impl {sname} {{
     fn emit_func_ctor_nest(
         &mut self,
         binders: &'a [Binder],
+        pre_sets: Option<&[String]>,
+        dependent: bool,
         idx: usize,
         body: &'a HirExpr,
         pairs: &str,
@@ -11639,7 +18937,8 @@ impl {sname} {{
             return;
         }
         let b = &binders[idx];
-        if let BinderPattern::Single(lid) = b.pattern
+        if pre_sets.is_none()
+            && let BinderPattern::Single(lid) = b.pattern
             && let HirExpr::Domain(f_expr, _) = &*b.set
         {
             let f_v = self.emit_aval_expr(f_expr, env, mode, cache_expr, depth_expr, indent);
@@ -11647,7 +18946,7 @@ impl {sname} {{
             let vv = self.fresh_tmp("_fdv");
             let _ = writeln!(
                 self.out,
-                "{indent}{f_v}.for_each_entry(ctx.shapes(), {}, |{kv}, {vv}| {{",
+                "{indent}{f_v}.for_each_entry(ctx.shapes(), bump, {}, |{kv}, {vv}| {{",
                 span_expr(b.span)
             );
             let inner = format!("{indent}    ");
@@ -11662,6 +18961,8 @@ impl {sname} {{
             keys.push(kv);
             self.emit_func_ctor_nest(
                 binders,
+                pre_sets,
+                dependent,
                 idx + 1,
                 body,
                 pairs,
@@ -11678,7 +18979,9 @@ impl {sname} {{
             let _ = writeln!(self.out, "{indent}}})?;");
             return;
         }
-        if let HirExpr::Subset(base_expr, _) = &*b.set {
+        if pre_sets.is_none()
+            && let HirExpr::Subset(base_expr, _) = &*b.set
+        {
             let base_v = self.emit_aval_expr(base_expr, env, mode, cache_expr, depth_expr, indent);
             let ev = self.fresh_tmp("_fse");
             let _ = writeln!(
@@ -11692,6 +18995,8 @@ impl {sname} {{
             keys.push(ev);
             self.emit_func_ctor_nest(
                 binders,
+                pre_sets,
+                dependent,
                 idx + 1,
                 body,
                 pairs,
@@ -11708,12 +19013,22 @@ impl {sname} {{
             let _ = writeln!(self.out, "{indent}}})?;");
             return;
         }
-        let set_v = self.emit_aval_expr(&b.set, env, mode, cache_expr, depth_expr, indent);
         let bsp = span_expr(b.span);
-        let _ = writeln!(self.out, "{indent}{set_v}.ensure_is_set({bsp})?;");
+        let set_v = if let Some(sets) = pre_sets {
+            sets[idx].clone()
+        } else {
+            let sv = self.emit_aval_expr(&b.set, env, mode, cache_expr, depth_expr, indent);
+            let _ = writeln!(self.out, "{indent}{sv}.ensure_is_set({bsp})?;");
+            sv
+        };
+        let inf_msg = if dependent {
+            "Cannot construct dependent function over infinite domain"
+        } else {
+            "Cannot construct function over infinite domain"
+        };
         let _ = writeln!(
             self.out,
-            "{indent}if !{set_v}.is_finite() {{ return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"Cannot construct function over infinite domain\".to_owned() }}, {bsp})); }}"
+            "{indent}if !{set_v}.is_finite() {{ return Err(eistla_ir::EvalError::new(eistla_ir::EvalErrorKind::InfiniteSet {{ message: \"{inf_msg}\".to_owned() }}, {bsp})); }}"
         );
         let ev = self.fresh_tmp("_fce");
         let _ = writeln!(
@@ -11726,6 +19041,8 @@ impl {sname} {{
         keys.push(ev);
         self.emit_func_ctor_nest(
             binders,
+            pre_sets,
+            dependent,
             idx + 1,
             body,
             pairs,
@@ -11761,7 +19078,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_len");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = eistla_ir::AVal::int(i64::try_from({v}.as_seq({sp})?.len()).map_err(|_| fast_overflow_err({sp}, \"Sequence length exceeds i64\"))?);"
+                    "{indent}let {t} = eistla_ir::AVal::int({v}.str_or_seq_len(ctx.intern(), {sp})?);"
                 );
                 t
             }
@@ -11770,7 +19087,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_card");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = eistla_ir::AVal::int({v}.cardinality(ctx.shapes(), bump, {sp})?);"
+                    "{indent}let {t} = eistla_ir::AVal::int({v}.cardinality_tla(ctx.shapes(), bump, {sp})?);"
                 );
                 t
             }
@@ -11786,13 +19103,19 @@ impl {sname} {{
             BuiltinOp::Head if args.len() == 1 => {
                 let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_hd");
-                let _ = writeln!(self.out, "{indent}let {t} = {v}.seq_head({sp})?;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {v}.str_or_seq_head(ctx.intern(), {sp})?;"
+                );
                 t
             }
             BuiltinOp::Tail if args.len() == 1 => {
                 let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_tl");
-                let _ = writeln!(self.out, "{indent}let {t} = {v}.seq_tail({sp})?;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {v}.str_or_seq_tail(ctx.intern(), {sp})?;"
+                );
                 t
             }
             BuiltinOp::SubSeq if args.len() == 3 => {
@@ -11800,14 +19123,20 @@ impl {sname} {{
                 let m = self.emit_int_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
                 let n = self.emit_int_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_ssq");
-                let _ = writeln!(self.out, "{indent}let {t} = {s}.subseq({m}, {n}, {sp})?;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {s}.str_or_seq_subseq({m}, {n}, ctx.intern(), {sp})?;"
+                );
                 t
             }
             BuiltinOp::Append if args.len() == 2 => {
                 let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
                 let e = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_app");
-                let _ = writeln!(self.out, "{indent}let {t} = {s}.append({e}, bump, {sp})?;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {s}.str_or_seq_append({e}, bump, ctx.intern(), {sp})?;"
+                );
                 t
             }
             BuiltinOp::SelectSeq if args.len() == 2 => {
@@ -11817,7 +19146,10 @@ impl {sname} {{
                 let el_v = self.fresh_tmp("_sel_el");
                 let ok_v = self.fresh_tmp("_sel_ok");
                 let t = self.fresh_tmp("_sel");
-                let _ = writeln!(self.out, "{indent}let {items_v} = {s}.as_seq({sp})?;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {items_v} = {s}.str_or_seq_elements(bump, ctx.intern(), {sp})?;"
+                );
                 let pre_sel_callable = match &args[1] {
                     HirExpr::Lambda { params, .. } if params.len() == 1 => None,
                     HirExpr::Lambda { .. } => {
@@ -11864,8 +19196,9 @@ impl {sname} {{
                     HirExpr::Lambda { params, body, .. } if params.len() == 1 => {
                         let saved = env.clone();
                         env.bind_aval(params[0], el_v.clone());
-                        let pv =
-                            self.emit_bool_expr(body, env, mode, cache_expr, depth_expr, &inner);
+                        let pv = self.emit_bool_expr_inner(
+                            body, env, mode, cache_expr, depth_expr, &inner, false,
+                        );
                         *env = saved;
                         let _ = writeln!(self.out, "{inner}if {pv} {{ {acc}.push({el_v}); }}");
                     }
@@ -11889,7 +19222,7 @@ impl {sname} {{
                     _ => {
                         let sel_c = pre_sel_callable.as_deref().unwrap();
                         let (sv_expr, ip_expr, ce, d_expr) =
-                            self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                            self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
                         let _ = writeln!(
                             self.out,
                             "{inner}let {ok_v} = eval.invoke_callable_fast(ctx, bump, {ce}, {sel_c}, &[FastVal::Val({el_v})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?.as_bool({sp})?;"
@@ -11922,7 +19255,7 @@ impl {sname} {{
                 let t = self.fresh_tmp("_prt");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t} = ctx.eval_print({out_v}, {ret_v});"
+                    "{indent}let {t} = ctx.eval_print({out_v}, {ret_v}, {sp})?;"
                 );
                 t
             }
@@ -11930,7 +19263,10 @@ impl {sname} {{
                 let out_v =
                     self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_prtt");
-                let _ = writeln!(self.out, "{indent}let {t} = ctx.eval_print_t({out_v});");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_print_t({out_v}, {sp})?;"
+                );
                 t
             }
             BuiltinOp::Assert if args.len() == 2 => {
@@ -11977,8 +19313,9 @@ impl {sname} {{
                         let saved = env.clone();
                         env.bind_aval(params[0], sa);
                         env.bind_aval(params[1], sb);
-                        let bv =
-                            self.emit_bool_expr(body, env, mode, cache_expr, depth_expr, &inner);
+                        let bv = self.emit_bool_expr_inner(
+                            body, env, mode, cache_expr, depth_expr, &inner, false,
+                        );
                         *env = saved;
                         let _ = writeln!(self.out, "{inner}Ok({bv})");
                         let _ = writeln!(self.out, "{indent}}})?;");
@@ -12032,7 +19369,7 @@ impl {sname} {{
                             "{indent}let {t} = ctx.sort_seq({s}, bump, {sp}, &mut |{sa}, {sb}| {{"
                         );
                         let (sv_expr, ip_expr, ce, d_expr) =
-                            self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                            self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
                         let _ = writeln!(
                             self.out,
                             "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {srt_c}, &[FastVal::Val({sa}), FastVal::Val({sb})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?.as_bool({sp})"
@@ -12045,14 +19382,1836 @@ impl {sname} {{
             BuiltinOp::ToString if args.len() == 1 => {
                 let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
                 let t = self.fresh_tmp("_str");
-                let _ = writeln!(self.out, "{indent}let {t} = ctx.eval_to_string({v});");
-                t
-            }
-            BuiltinOp::Any => {
-                let t = self.fresh_tmp("_any");
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {t}: eistla_ir::AVal<'a> = return Err(EvalError::new(EvalErrorKind::InfiniteSet {{ message: \"TLC!Any cannot be evaluated directly\".to_owned() }}, {sp}));"
+                    "{indent}let {t} = ctx.eval_to_string({v}, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::TLCGet if args.len() == 1 => {
+                let r = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let ip_expr = match mode {
+                    EvalMode::Pure { in_prime, .. } => in_prime,
+                    EvalMode::Action { in_prime } => {
+                        if in_prime {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    }
+                };
+                let t = self.fresh_tmp("_tlc_get");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_tlc_get_with_prime({r}, {ip_expr}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::TLCSet if args.len() == 2 => {
+                let r = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let v = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_tlc_set");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_tlc_set({r}, {v}, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::Any => "eistla_ir::AVal::make_builtin_set(BuiltinSet::Any, bump)".to_owned(),
+            BuiltinOp::JavaTime => {
+                let t = self.fresh_tmp("_jtime");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_java_time());"
+                );
+                t
+            }
+            BuiltinOp::TLCEval if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_tlc_ev");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = {v}.canonicalize_finite_lazy_sets(bump, ctx.shapes(), {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::TLCFP if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_tlcfp");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_tlc_fp({v}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::TLCDefer if args.len() == 1 => "eistla_ir::AVal::bool_val(true)".to_owned(),
+            BuiltinOp::EmptyBag => "eistla_ir::AVal::empty_func()".to_owned(),
+            BuiltinOp::IsABag if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_isbag");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_is_a_bag({v}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::BagToSet if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_b2s");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_bag_to_set({v}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::SetToBag if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_s2b");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_set_to_bag({v}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::BagIn if args.len() == 2 => {
+                let e = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_bagin");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_bag_in({e}, {b}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::CopiesIn if args.len() == 2 => {
+                let e = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_copies");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_copies_in({e}, {b}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::BagAdd if args.len() == 2 => {
+                let l = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let r = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_badd");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_bag_add({l}, {r}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::BagSub if args.len() == 2 => {
+                let l = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let r = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_bsub");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_bag_sub({l}, {r}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::BagLeq if args.len() == 2 => {
+                let l = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let r = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_bleq");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_bag_leq({l}, {r}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::BagUnion if args.len() == 1 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_buni");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_bag_union({s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::SubBag if args.len() == 1 => {
+                let b = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_subbag");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_sub_bag({b}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::BagCardinality if args.len() == 1 => {
+                let b = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_bcard");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_bag_cardinality({b}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::BagOfAll if args.len() == 2 => {
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let el_v = self.fresh_tmp("_boa_el");
+                let t = self.fresh_tmp("_boa");
+                let pre_boa_callable = match &args[0] {
+                    HirExpr::Lambda { params, .. } if params.len() == 1 => None,
+                    HirExpr::Lambda { .. } => {
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}return Err(fast_type_err({sp}, \"BagOfAll operator must take 1 argument\"));"
+                        );
+                        None
+                    }
+                    HirExpr::OpRef { op: f_op, .. }
+                        if self.has_compiled_fast_op(self.spec.op(*f_op)) =>
+                    {
+                        let def = self.spec.op(*f_op);
+                        if !(def.params.len() == 1 && def.params[0].arity == 0) {
+                            let _ = writeln!(
+                                self.out,
+                                "{indent}return Err(fast_type_err({sp}, \"BagOfAll operator must take 1 argument\"));"
+                            );
+                        }
+                        None
+                    }
+                    _ => {
+                        let cb =
+                            self.emit_arg_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                        let boa_c = self.fresh_tmp("_boa_c");
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {boa_c} = match {cb} {{ FastVal::Callable(_c) => _c, _ => return Err(fast_type_err({sp}, \"BagOfAll first argument must be an operator or LAMBDA\")) }};"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}if eval.callable_arity(ctx, {boa_c}) != Some(1) {{ return Err(fast_type_err({sp}, \"BagOfAll operator must take 1 argument\")); }}"
+                        );
+                        Some(boa_c)
+                    }
+                };
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_bag_of_all({b}, bump, {sp}, |{el_v}| -> EvalResult<eistla_ir::AVal<'a>> {{"
+                );
+                let inner = format!("{indent}    ");
+                let mapped_expr = match &args[0] {
+                    HirExpr::Lambda { params, body, .. } if params.len() == 1 => {
+                        let saved = env.clone();
+                        env.bind_aval(params[0], el_v);
+                        let rv =
+                            self.emit_aval_expr(body, env, mode, cache_expr, depth_expr, &inner);
+                        *env = saved;
+                        rv
+                    }
+                    HirExpr::Lambda { .. } => "eistla_ir::AVal::bool_val(false)".to_owned(),
+                    HirExpr::OpRef { op: f_op, .. }
+                        if self.has_compiled_fast_op(self.spec.op(*f_op)) =>
+                    {
+                        let def = self.spec.op(*f_op);
+                        if def.params.len() == 1 && def.params[0].arity == 0 {
+                            let (sv_expr, ip_expr, ce, d_expr) =
+                                self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                            let fname = Self::fn_path_op(def);
+                            format!(
+                                "{fname}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, {el_v}, {sp}, {d_expr} + 1)?"
+                            )
+                        } else {
+                            "eistla_ir::AVal::bool_val(false)".to_owned()
+                        }
+                    }
+                    _ => {
+                        let boa_c = pre_boa_callable.as_deref().unwrap();
+                        let (sv_expr, ip_expr, ce, d_expr) =
+                            self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
+                        format!(
+                            "eval.invoke_callable_fast(ctx, bump, {ce}, {boa_c}, &[FastVal::Val({el_v})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?"
+                        )
+                    }
+                };
+                let _ = writeln!(self.out, "{inner}Ok({mapped_expr})");
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::RandomSubset if args.len() == 2 => {
+                let k = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let s = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_rsub");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_random_subset({k}, {s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::RandomSetOfSubsets if args.len() == 3 => {
+                let k = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let n = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let s = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_rsos");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_random_set_of_subsets({k}, {n}, {s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::TestRandomSetOfSubsets if args.len() == 3 => {
+                let k = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let n = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let s = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_trsos");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_test_random_set_of_subsets({k}, {n}, {s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::Warshall if args.len() == 1 => {
+                let r = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_war");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_warshall({r}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::Cons if args.len() == 2 => {
+                let e = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let s = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_cons");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_cons({e}, {s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::SelectInSeq if args.len() == 2 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let items_v = self.fresh_tmp("_sis_items");
+                let pos_v = self.fresh_tmp("_sis_pos");
+                let idx_v = self.fresh_tmp("_sis_i");
+                let el_v = self.fresh_tmp("_sis_el");
+                let ok_v = self.fresh_tmp("_sis_ok");
+                let _ = writeln!(self.out, "{indent}let {items_v} = {s}.as_seq({sp})?;");
+                let pre_sis_callable = match &args[1] {
+                    HirExpr::Lambda { params, .. } if params.len() == 1 => None,
+                    HirExpr::Lambda { .. } => {
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}return Err(fast_type_err({sp}, \"SelectInSeq predicate must take 1 argument\"));"
+                        );
+                        None
+                    }
+                    HirExpr::OpRef { op: pred_op, .. }
+                        if self.has_compiled_fast_op(self.spec.op(*pred_op)) =>
+                    {
+                        let def = self.spec.op(*pred_op);
+                        if !(def.params.len() == 1 && def.params[0].arity == 0) {
+                            let _ = writeln!(
+                                self.out,
+                                "{indent}return Err(fast_type_err({sp}, \"SelectInSeq predicate must take 1 argument\"));"
+                            );
+                        }
+                        None
+                    }
+                    _ => {
+                        let cb =
+                            self.emit_arg_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                        let sis_c = self.fresh_tmp("_sis_c");
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {sis_c} = match {cb} {{ FastVal::Callable(_c) => _c, _ => return Err(fast_type_err({sp}, \"SelectInSeq second argument must be an operator or LAMBDA\")) }};"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}if eval.callable_arity(ctx, {sis_c}) != Some(1) {{ return Err(fast_type_err({sp}, \"SelectInSeq predicate must take 1 argument\")); }}"
+                        );
+                        Some(sis_c)
+                    }
+                };
+                let _ = writeln!(self.out, "{indent}let mut {pos_v}: i64 = 0;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}for ({idx_v}, &{el_v}) in {items_v}.iter().enumerate() {{"
+                );
+                let inner = format!("{indent}    ");
+                match &args[1] {
+                    HirExpr::Lambda { params, body, .. } if params.len() == 1 => {
+                        let saved = env.clone();
+                        env.bind_aval(params[0], el_v);
+                        let pv = self.emit_bool_expr_inner(
+                            body, env, mode, cache_expr, depth_expr, &inner, false,
+                        );
+                        *env = saved;
+                        let _ = writeln!(
+                            self.out,
+                            "{inner}if {pv} {{ {pos_v} = i64::try_from({idx_v} + 1).unwrap_or(i64::MAX); break; }}"
+                        );
+                    }
+                    HirExpr::Lambda { .. } => {}
+                    HirExpr::OpRef { op: pred_op, .. }
+                        if self.has_compiled_fast_op(self.spec.op(*pred_op)) =>
+                    {
+                        let def = self.spec.op(*pred_op);
+                        if def.params.len() == 1 && def.params[0].arity == 0 {
+                            let (sv_expr, ip_expr, ce, d_expr) =
+                                self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                            let fname = Self::fn_path_op(def);
+                            let _ = writeln!(
+                                self.out,
+                                "{inner}let {ok_v} = {fname}(eval, ctx, bump, {ce}, {sv_expr}, {ip_expr}, {el_v}, {sp}, {d_expr} + 1)?.as_bool({sp})?;"
+                            );
+                            let _ = writeln!(
+                                self.out,
+                                "{inner}if {ok_v} {{ {pos_v} = i64::try_from({idx_v} + 1).unwrap_or(i64::MAX); break; }}"
+                            );
+                        }
+                    }
+                    _ => {
+                        let sis_c = pre_sis_callable.as_deref().unwrap();
+                        let (sv_expr, ip_expr, ce, d_expr) =
+                            self.emit_split_sv_cache_for_call(mode, cache_expr, depth_expr, &inner);
+                        let _ = writeln!(
+                            self.out,
+                            "{inner}let {ok_v} = eval.invoke_callable_fast(ctx, bump, {ce}, {sis_c}, &[FastVal::Val({el_v})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?.as_bool({sp})?;"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "{inner}if {ok_v} {{ {pos_v} = i64::try_from({idx_v} + 1).unwrap_or(i64::MAX); break; }}"
+                        );
+                    }
+                }
+                let _ = writeln!(self.out, "{indent}}}");
+                format!("eistla_ir::AVal::int({pos_v})")
+            }
+            BuiltinOp::InsertAt if args.len() == 3 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let i = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let e = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_insa");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_insert_at({s}, {i}, {e}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::Infinity => "eistla_ir::AVal::infinity(false)".to_owned(),
+            BuiltinOp::ToolboxTETrace => {
+                let t = self.fresh_tmp("_te_tr");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t}: eistla_ir::AVal<'a> = return Err(EvalError::new(EvalErrorKind::EvalFailure {{ message: \"_TETrace is only available in trace exploration or when overridden via .cfg\".to_owned() }}, {sp}));"
+                );
+                t
+            }
+            BuiltinOp::ToolboxTEPosition => {
+                let t = self.fresh_tmp("_te_pos");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_toolbox_te_position({sp})?);"
+                );
+                t
+            }
+            BuiltinOp::RTBound => "eistla_ir::AVal::bool_val(true)".to_owned(),
+            BuiltinOp::RTnow => {
+                let t = self.fresh_tmp("_rtnow");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t}: eistla_ir::AVal<'a> = return Err(EvalError::new(EvalErrorKind::InfiniteSet {{ message: \"Cannot evaluate temporal/RealTime operator RTnow as a state or init predicate (quantifies over Real)\".to_owned() }}, {sp}));"
+                );
+                t
+            }
+            BuiltinOp::MapThenFoldSet if args.len() == 5 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "MapThenFoldSet",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let base = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let f_c = self.emit_callable_var(
+                    &args[2],
+                    "MapThenFoldSet",
+                    "argument 3",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let ch_c = self.emit_callable_var(
+                    &args[3],
+                    "MapThenFoldSet",
+                    "argument 4",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let set = self.emit_aval_expr(&args[4], env, mode, cache_expr, depth_expr, indent);
+                let w = self.fresh_tmp("_mtf_w");
+                let a = self.fresh_tmp("_mtf_a");
+                let b = self.fresh_tmp("_mtf_b");
+                let t = self.fresh_tmp("_mtf");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_map_then_fold_set({base}, {set}, bump, {sp}, |{w}, {a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}match {w} {{ 0 => eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b}.expect(\"rhs\"))], {sv_expr}, {ip_expr}, {sp}, {d_expr}), 1 => eval.invoke_callable_fast(ctx, bump, {ce}, {f_c}, &[FastVal::Val({a})], {sv_expr}, {ip_expr}, {sp}, {d_expr}), _ => eval.invoke_callable_fast(ctx, bump, {ce}, {ch_c}, &[FastVal::Val({a})], {sv_expr}, {ip_expr}, {sp}, {d_expr}) }}"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::MapThenFoldBag if args.len() == 5 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "MapThenFoldBag",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let base = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let f_c = self.emit_callable_var(
+                    &args[2],
+                    "MapThenFoldBag",
+                    "argument 3",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let ch_c = self.emit_callable_var(
+                    &args[3],
+                    "MapThenFoldBag",
+                    "argument 4",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let bag = self.emit_aval_expr(&args[4], env, mode, cache_expr, depth_expr, indent);
+                let w = self.fresh_tmp("_mtfb_w");
+                let a = self.fresh_tmp("_mtfb_a");
+                let b = self.fresh_tmp("_mtfb_b");
+                let t = self.fresh_tmp("_mtfb");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_map_then_fold_bag({base}, {bag}, bump, {sp}, |{w}, {a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}match {w} {{ 0 => eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b}.expect(\"rhs\"))], {sv_expr}, {ip_expr}, {sp}, {d_expr}), 1 => eval.invoke_callable_fast(ctx, bump, {ce}, {f_c}, &[FastVal::Val({a})], {sv_expr}, {ip_expr}, {sp}, {d_expr}), _ => eval.invoke_callable_fast(ctx, bump, {ce}, {ch_c}, &[FastVal::Val({a})], {sv_expr}, {ip_expr}, {sp}, {d_expr}) }}"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::FoldSet if args.len() == 3 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "FoldSet",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let base = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let set = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let a = self.fresh_tmp("_fs_a");
+                let b = self.fresh_tmp("_fs_b");
+                let t = self.fresh_tmp("_fs");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_fold_set({base}, {set}, bump, {sp}, |{a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::Quantify if args.len() == 2 => {
+                let set = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let pred_c = self.emit_callable_var(
+                    &args[1],
+                    "Quantify",
+                    "argument 2",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let el = self.fresh_tmp("_q_el");
+                let t = self.fresh_tmp("_quant");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_quantify({set}, bump, {sp}, |{el}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {pred_c}, &[FastVal::Val({el})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?.as_bool({sp})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?);");
+                t
+            }
+            BuiltinOp::KSubset if args.len() == 2 => {
+                let k = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let s = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ksub");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_k_subset({k}, {s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::ChooseUnique if args.len() == 2 => {
+                let set = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let pred_c = self.emit_callable_var(
+                    &args[1],
+                    "ChooseUnique",
+                    "argument 2",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let el = self.fresh_tmp("_cu_el");
+                let t = self.fresh_tmp("_cu");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_choose_unique({set}, bump, {sp}, |{el}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {pred_c}, &[FastVal::Val({el})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?.as_bool({sp})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::FoldBag if args.len() == 3 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "FoldBag",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let base = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let bag = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let a = self.fresh_tmp("_fb_a");
+                let b = self.fresh_tmp("_fb_b");
+                let t = self.fresh_tmp("_fb");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_fold_bag({base}, {bag}, bump, {sp}, |{a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::IsInjective if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_inj");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_is_injective({v}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::AntiFunction if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_anti");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_anti_function({v}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::FoldFunction if args.len() == 3 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "FoldFunction",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let base = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let fun = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let a = self.fresh_tmp("_ff_a");
+                let b = self.fresh_tmp("_ff_b");
+                let t = self.fresh_tmp("_ff");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_fold_function({base}, {fun}, bump, {sp}, |{a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::FoldFunctionOnSet if args.len() == 4 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "FoldFunctionOnSet",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let base = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let fun = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let set = self.emit_aval_expr(&args[3], env, mode, cache_expr, depth_expr, indent);
+                let a = self.fresh_tmp("_ffs_a");
+                let b = self.fresh_tmp("_ffs_b");
+                let t = self.fresh_tmp("_ffs");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_fold_function_on_set({base}, {fun}, {set}, bump, {sp}, |{a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::SetToSeq if args.len() == 1 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_s2seq");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_set_to_seq({s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::SetToSeqs if args.len() == 1 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_s2seqs");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_set_to_seqs({s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::Contains if args.len() == 2 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let e = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_cont");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_contains({s}, {e}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::SelectInSubSeq if args.len() == 4 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let from = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let to = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let pred_c = self.emit_callable_var(
+                    &args[3],
+                    "SelectInSubSeq",
+                    "argument 4",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let el = self.fresh_tmp("_sis_el");
+                let t = self.fresh_tmp("_siss");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_select_in_subseq({s}, {from}, {to}, {sp}, |{el}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {pred_c}, &[FastVal::Val({el})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?.as_bool({sp})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?);");
+                t
+            }
+            BuiltinOp::SelectLastInSeq if args.len() == 2 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let pred_c = self.emit_callable_var(
+                    &args[1],
+                    "SelectLastInSeq",
+                    "argument 2",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let el = self.fresh_tmp("_slis_el");
+                let t = self.fresh_tmp("_slis");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_select_last_in_seq({s}, {sp}, |{el}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {pred_c}, &[FastVal::Val({el})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?.as_bool({sp})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?);");
+                t
+            }
+            BuiltinOp::SelectLastInSubSeq if args.len() == 4 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let from = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let to = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let pred_c = self.emit_callable_var(
+                    &args[3],
+                    "SelectLastInSubSeq",
+                    "argument 4",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let el = self.fresh_tmp("_sliss_el");
+                let t = self.fresh_tmp("_sliss");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_select_last_in_subseq({s}, {from}, {to}, {sp}, |{el}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {pred_c}, &[FastVal::Val({el})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?.as_bool({sp})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?);");
+                t
+            }
+            BuiltinOp::RemoveFirst if args.len() == 2 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let e = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_rmf");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_remove_first({s}, {e}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::RemoveFirstMatch if args.len() == 2 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let pred_c = self.emit_callable_var(
+                    &args[1],
+                    "RemoveFirstMatch",
+                    "argument 2",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let el = self.fresh_tmp("_rfm_el");
+                let t = self.fresh_tmp("_rfm");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_remove_first_match({s}, bump, {sp}, |{el}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {pred_c}, &[FastVal::Val({el})], {sv_expr}, {ip_expr}, {sp}, {d_expr})?.as_bool({sp})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::IsPrefix if args.len() == 2 => {
+                let a = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ipfx");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_seq_affix({a}, {b}, false, false, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::IsStrictPrefix if args.len() == 2 => {
+                let a = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ispfx");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_seq_affix({a}, {b}, false, true, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::IsSuffix if args.len() == 2 => {
+                let a = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_isfx");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_seq_affix({a}, {b}, true, false, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::IsStrictSuffix if args.len() == 2 => {
+                let a = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_issfx");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_seq_affix({a}, {b}, true, true, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::LongestCommonPrefix if args.len() == 1 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_lcp");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_longest_common_prefix({s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::Suffixes if args.len() == 1 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_sfxs");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_suffixes({s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::AllSubSeqs if args.len() == 1 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_asqs");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_all_subseqs({s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::FoldSeq if args.len() == 3 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "FoldSeq",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let base = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let seq = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let a = self.fresh_tmp("_fseq_a");
+                let b = self.fresh_tmp("_fseq_b");
+                let t = self.fresh_tmp("_fseq");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_fold_seq({base}, {seq}, bump, {sp}, |{a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::FoldLeft if args.len() == 3 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "FoldLeft",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let base = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let seq = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let a = self.fresh_tmp("_fl_a");
+                let b = self.fresh_tmp("_fl_b");
+                let t = self.fresh_tmp("_fl");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_fold_left({base}, {seq}, {sp}, |{a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::FoldRight if args.len() == 3 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "FoldRight",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let seq = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let base = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let a = self.fresh_tmp("_fr_a");
+                let b = self.fresh_tmp("_fr_b");
+                let t = self.fresh_tmp("_fr");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_fold_right({seq}, {base}, {sp}, |{a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::FoldLeftDomain if args.len() == 3 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "FoldLeftDomain",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let base = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let seq = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let a = self.fresh_tmp("_fld_a");
+                let b = self.fresh_tmp("_fld_b");
+                let t = self.fresh_tmp("_fld");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_fold_left_domain({base}, {seq}, {sp}, |{a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::FoldRightDomain if args.len() == 3 => {
+                let op_c = self.emit_callable_var(
+                    &args[0],
+                    "FoldRightDomain",
+                    "argument 1",
+                    2,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let seq = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let base = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let a = self.fresh_tmp("_frd_a");
+                let b = self.fresh_tmp("_frd_b");
+                let t = self.fresh_tmp("_frd");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_fold_right_domain({seq}, {base}, {sp}, |{a}, {b}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, {op_c}, &[FastVal::Val({a}), FastVal::Val({b})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::ReplaceFirstSubSeq if args.len() == 3 => {
+                let r = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let s = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let u = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_rfs");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_replace_first_subseq({r}, {s}, {u}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::ReplaceAllSubSeqs if args.len() == 3 => {
+                let r = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let s = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let u = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ras");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_replace_all_subseqs({r}, {s}, {u}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::RelationTransitiveClosure if args.len() == 2 => {
+                let r = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let s = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_rtc");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_relation_transitive_closure({r}, {s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::BitwiseAnd if args.len() == 2 => {
+                let a = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_band");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_bitwise_and({a}, {b}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::BitwiseOr if args.len() == 2 => {
+                let a = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_bor");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_bitwise_or({a}, {b}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::BitwiseXor if args.len() == 2 => {
+                let a = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_bxor");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_bitwise_xor({a}, {b}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::BitwiseNot if args.len() == 1 => {
+                let a = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_bnot");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_bitwise_not({a}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::BitwiseShiftR if args.len() == 2 => {
+                let n = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let p = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_bsr");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_bitwise_shiftr({n}, {p}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::CombinatoricsChoose if args.len() == 2 => {
+                let n = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let k = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_choose");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_combinatorics_choose({n}, {k}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::DyadicReduce if args.len() == 1 => {
+                let p = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_dred");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_dyadic_reduce({p}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::CausalOrder if args.len() == 4 => {
+                let log = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let clk_c = self.emit_callable_var(
+                    &args[1],
+                    "CausalOrder",
+                    "argument 2",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let nd_c = self.emit_callable_var(
+                    &args[2],
+                    "CausalOrder",
+                    "argument 3",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let dom_c = self.emit_callable_var(
+                    &args[3],
+                    "CausalOrder",
+                    "argument 4",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let w = self.fresh_tmp("_co_w");
+                let a = self.fresh_tmp("_co_a");
+                let t = self.fresh_tmp("_co");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_causal_order({log}, bump, {sp}, |{w}, {a}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}let _cb = match {w} {{ 0 => {clk_c}, 1 => {nd_c}, _ => {dom_c} }};"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, _cb, &[FastVal::Val({a})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::GraphsSimplePath if args.len() == 1 => {
+                let g = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_gsp");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_graphs_simple_path({g}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::GraphsAreConnectedIn if args.len() == 3 => {
+                let m = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let n = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let g = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_gconn");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_graphs_are_connected_in({m}, {n}, {g}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::GraphsIsStronglyConnected if args.len() == 1 => {
+                let g = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_gsc");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_graphs_is_strongly_connected({g}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::UndirectedSimplePath if args.len() == 1 => {
+                let g = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_usp");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_undirected_simple_path({g}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::UndirectedAreConnectedIn if args.len() == 3 => {
+                let m = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let n = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let g = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_uconn");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_undirected_are_connected_in({m}, {n}, {g}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::UndirectedConnectedComponents if args.len() == 1 => {
+                let g = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ucc");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_undirected_connected_components({g}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::AssertEq if args.len() == 2 => {
+                let a = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let b = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_asserteq");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_assert_eq({a}, {b}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::AssertError if args.len() == 2 => {
+                let exp = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let inner = format!("{indent}    ");
+                let t = self.fresh_tmp("_asserterr");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_assert_error({exp}, {sp}, || -> EvalResult<eistla_ir::AVal<'a>> {{"
+                );
+                let val_res = self.emit_aval_expr(&args[1], env, mode, "None", depth_expr, &inner);
+                let _ = writeln!(self.out, "{inner}Ok({val_res})");
+                let _ = writeln!(self.out, "{indent}}})?);");
+                t
+            }
+            BuiltinOp::TLCNoOp if args.len() == 1 => {
+                self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent)
+            }
+            BuiltinOp::TLCModelValue if args.len() == 1 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_tmv");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_tlc_model_value({s}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::TLCGetOrDefault if args.len() == 2 => {
+                let k = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let d = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let ip_expr = match mode {
+                    EvalMode::Pure { in_prime, .. } => in_prime,
+                    EvalMode::Action { in_prime } => {
+                        if in_prime {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    }
+                };
+                let t = self.fresh_tmp("_tgd");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_tlc_get_or_default({k}, {d}, {ip_expr}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::Trace if args.is_empty() => {
+                let t = self.fresh_tmp("_trace");
+                if matches!(mode, EvalMode::Action { .. }) {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let {t} = {{ let _iv = solver.init_state_view(); let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v)); ctx.eval_trace(bump, {sp})? }};"
+                    );
+                } else {
+                    let _ = writeln!(self.out, "{indent}let {t} = ctx.eval_trace(bump, {sp})?;");
+                }
+                t
+            }
+            BuiltinOp::ToTrace if args.len() == 1 => {
+                let ce = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_totrace");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_to_trace({ce}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::CounterExample if args.is_empty() => {
+                let t = self.fresh_tmp("_ce");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_counter_example(bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::PickSuccessor if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_psucc");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_pick_successor({v}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::TLCCache if args.len() == 2 => {
+                let cl = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let inner = format!("{indent}    ");
+                let t = self.fresh_tmp("_tcache");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_tlc_cache({cl}, bump, {sp}, || -> EvalResult<eistla_ir::AVal<'a>> {{"
+                );
+                let val_res = self.emit_aval_expr(&args[0], env, mode, "None", depth_expr, &inner);
+                let _ = writeln!(self.out, "{inner}Ok({val_res})");
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::ToJson if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_json");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_to_json({v}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::ToJsonArray if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_jsona");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_to_json_array({v}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::ToJsonObject if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_jsono");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_to_json_object({v}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::JsonSerialize if args.len() == 2 => {
+                let p = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let v = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_jser");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_json_serialize({p}, {v}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::JsonDeserialize if args.len() == 1 => {
+                let p = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_jdes");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_json_deserialize({p}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::NdJsonSerialize if args.len() == 2 => {
+                let p = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let v = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ndjser");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_ndjson_serialize({p}, {v}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::NdJsonDeserialize if args.len() == 1 => {
+                let p = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ndjdes");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_ndjson_deserialize({p}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::ToCBOR if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_tcbor");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_to_cbor({v}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::FromCBOR if args.len() == 1 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_fcbor");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_from_cbor({v}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::CBORSerialize if args.len() == 2 => {
+                let p = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let v = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_cborser");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_cbor_serialize({p}, {v}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::CBORDeserialize if args.len() == 1 => {
+                let p = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_cbordes");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_cbor_deserialize({p}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::IOSerialize if args.len() == 3 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let p = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let c = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ioser");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_io_serialize({v}, {p}, {c}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::IODeserialize if args.len() == 2 => {
+                let p = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let c = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_iodes");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_io_deserialize({p}, {c}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::Serialize if args.len() == 3 => {
+                let v = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let d = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let o = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ser");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_serialize({v}, {d}, {o}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::Deserialize if args.len() == 2 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let o = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_des");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_deserialize({s}, {o}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::IOExec if args.len() == 1 => {
+                let cmd = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ioex");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_io_exec({cmd}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::IOEnvExec if args.len() == 2 => {
+                let e = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let cmd = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ioeex");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_io_env_exec({e}, {cmd}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::IOExecTemplate if args.len() == 2 => {
+                let tmpl = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let parms =
+                    self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ioext");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_io_exec_template({tmpl}, {parms}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::IOEnvExecTemplate if args.len() == 3 => {
+                let e = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let tmpl = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let parms =
+                    self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_ioeext");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_io_env_exec_template({e}, {tmpl}, {parms}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::IOEnv if args.is_empty() => {
+                let t = self.fresh_tmp("_ioenv");
+                let _ = writeln!(self.out, "{indent}let {t} = ctx.eval_io_env(bump, {sp})?;");
+                t
+            }
+            BuiltinOp::Atoi if args.len() == 1 => {
+                let s = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_atoi");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_atoi({s}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::CSVWrite if args.len() == 3 => {
+                let tmpl = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let v = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let f = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_csvw");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_csv_write({tmpl}, {v}, {f}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::CSVWriteRecord if args.len() == 4 => {
+                let rec_av =
+                    self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let delim_av =
+                    self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let hdr_av =
+                    self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let file_av =
+                    self.emit_aval_expr(&args[3], env, mode, cache_expr, depth_expr, indent);
+                let tmp = self.fresh_tmp("_csvwr");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {tmp} = eistla_ir::AVal::bool_val(ctx.eval_csv_write_record({rec_av}, {delim_av}, {hdr_av}, {file_av}, {sp})?);"
+                );
+                tmp
+            }
+            BuiltinOp::CSVRead if args.len() == 3 => {
+                let c = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let d = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let f = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_csvr");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_csv_read({c}, {d}, {f}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::CSVRecords if args.len() == 1 => {
+                let f = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_csvrec");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::int(ctx.eval_csv_records({f}, {sp})?);"
+                );
+                t
+            }
+            BuiltinOp::SVGElemToString if args.len() == 1 => {
+                let el = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_svg");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_svg_elem_to_string({el}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::NodeOfRingNetwork if args.len() == 5 => {
+                let cx = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let cy = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let r = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let n = self.emit_aval_expr(&args[3], env, mode, cache_expr, depth_expr, indent);
+                let m = self.emit_aval_expr(&args[4], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_svgr");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_node_of_ring_network({cx}, {cy}, {r}, {n}, {m}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::NodesOfDirectedMultiGraph if args.len() == 3 => {
+                let nodes =
+                    self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let edges =
+                    self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let opts = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_svgg");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_nodes_of_directed_multi_graph({nodes}, {edges}, {opts}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::PointOnLine if args.len() == 3 => {
+                let from = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let to = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let seg = self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_svgp");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_point_on_line({from}, {to}, {seg}, bump, {sp})?;"
+                );
+                t
+            }
+            BuiltinOp::DotDiGraph if args.len() == 3 => {
+                let g = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let vl_c = self.emit_callable_var(
+                    &args[1],
+                    "DotDiGraph",
+                    "argument 2",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let el_c = self.emit_callable_var(
+                    &args[2],
+                    "DotDiGraph",
+                    "argument 3",
+                    1,
+                    &sp,
+                    env,
+                    mode,
+                    cache_expr,
+                    depth_expr,
+                    indent,
+                );
+                let w = self.fresh_tmp("_dg_w");
+                let a = self.fresh_tmp("_dg_a");
+                let t = self.fresh_tmp("_dg");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = ctx.eval_dot_di_graph({g}, bump, {sp}, |{w}, {a}| {{"
+                );
+                let (sv_expr, ip_expr, ce, d_expr) =
+                    self.emit_split_sv_cache(mode, cache_expr, depth_expr, &inner);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}let _cb = if {w} == 0 {{ {vl_c} }} else {{ {el_c} }};"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner}eval.invoke_callable_fast(ctx, bump, {ce}, _cb, &[FastVal::Val({a})], {sv_expr}, {ip_expr}, {sp}, {d_expr})"
+                );
+                let _ = writeln!(self.out, "{indent}}})?;");
+                t
+            }
+            BuiltinOp::ChiSquare if args.len() == 3 => {
+                let exp = self.emit_aval_expr(&args[0], env, mode, cache_expr, depth_expr, indent);
+                let act = self.emit_aval_expr(&args[1], env, mode, cache_expr, depth_expr, indent);
+                let alpha =
+                    self.emit_aval_expr(&args[2], env, mode, cache_expr, depth_expr, indent);
+                let t = self.fresh_tmp("_chi");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {t} = eistla_ir::AVal::bool_val(ctx.eval_chi_square({exp}, {act}, {alpha}, {sp})?);"
                 );
                 t
             }
@@ -12065,6 +21224,33 @@ impl {sname} {{
                 t
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_callable_var(
+        &mut self,
+        arg: &'a HirExpr,
+        op_label: &str,
+        arg_pos: &str,
+        req_arity: usize,
+        sp: &str,
+        env: &mut LocalEnv,
+        mode: EvalMode,
+        cache_expr: &str,
+        depth_expr: &str,
+        indent: &str,
+    ) -> String {
+        let cb = self.emit_arg_expr(arg, env, mode, cache_expr, depth_expr, indent);
+        let cv = self.fresh_tmp("_cb");
+        let _ = writeln!(
+            self.out,
+            "{indent}let {cv} = match {cb} {{ FastVal::Callable(_c) => _c, _ => return Err(fast_type_err({sp}, \"{op_label} {arg_pos} must be an operator or LAMBDA\")) }};"
+        );
+        let _ = writeln!(
+            self.out,
+            "{indent}if eval.callable_arity(ctx, {cv}) != Some({req_arity}) {{ return Err(fast_type_err({sp}, \"{op_label} operator must take {req_arity} argument(s)\")); }}"
+        );
+        cv
     }
 
     // -----------------------------------------------------------------------
@@ -12143,16 +21329,12 @@ impl {sname} {{
                     OpBody::Expr(expr) => {
                         let op_name = escape_rust_str(&op.name);
                         let _ = writeln!(this.out, "    let _saved_action = solver.cur_action;");
-                        if op.level == OpLevel::Action
-                            && !matches!(
-                                expr,
-                                HirExpr::Or(_, _) | HirExpr::And(_, _) | HirExpr::Exists { .. }
-                            )
-                        {
+                        let _ = writeln!(this.out, "    let _saved_frozen = solver.action_frozen;");
+                        if op.level == OpLevel::Action {
+                            let sp_str = span_expr(op.span);
                             let _ = writeln!(
                                 this.out,
-                                "    if !solver.is_init && solver.cur_action.is_none() {{ solver.cur_action = Some((\"{op_name}\", {})); }}",
-                                span_expr(op.span)
+                                "    let _updated_act = if !solver.is_init && !solver.action_frozen {{ solver.cur_action = Some((\"{op_name}\", {sp_str})); eistla_ir::set_tlc_solver_action(Some(eistla_ir::TlcActionInfo {{ name: \"{op_name}\".to_owned(), span: Some({sp_str}), context: None }})); true }} else {{ false }};"
                             );
                         }
                         let _ = writeln!(this.out, "    solver.depth += 1;");
@@ -12167,13 +21349,23 @@ impl {sname} {{
                         }
                         let _ = writeln!(this.out, "    let _res = fast_frame(");
                         let _ = writeln!(this.out, "        (|| -> EvalResult<bool> {{");
+                        let prev_action_only = this.in_action_only;
+                        this.in_action_only = op.level >= OpLevel::Action;
                         this.emit_act_expr(expr, "solver", &mut env, "cont(solver)", "            ");
+                        this.in_action_only = prev_action_only;
                         let _ = writeln!(this.out, "        }})(),");
                         let _ = writeln!(this.out, "        \"{op_name}\",");
                         let _ = writeln!(this.out, "        span,");
                         let _ = writeln!(this.out, "    );");
                         let _ = writeln!(this.out, "    solver.depth -= 1;");
+                        if op.level == OpLevel::Action {
+                            let _ = writeln!(
+                                this.out,
+                                "    if _updated_act {{ eistla_ir::set_tlc_solver_action(_saved_action.map(|(n, sp)| eistla_ir::TlcActionInfo {{ name: n.to_owned(), span: Some(sp), context: None }})); }}"
+                            );
+                        }
                         let _ = writeln!(this.out, "    solver.cur_action = _saved_action;");
+                        let _ = writeln!(this.out, "    solver.action_frozen = _saved_frozen;");
                         let _ = writeln!(this.out, "    _res");
                     }
                     _ => {
@@ -12225,36 +21417,173 @@ impl {sname} {{
                 let _ = writeln!(self.out, "{indent}Ok(true)");
             }
             HirExpr::And(items, _) => {
-                self.emit_act_conj(items, 0, env, cont_body, indent);
+                let action_only = self.in_action_only || self.in_enabled_act;
+                let needs_deferral = items.len() > 1
+                    && items[..items.len() - 1]
+                        .iter()
+                        .any(|it| self.conj_item_may_unbound(it, env, action_only));
+                if items.is_empty() {
+                    let _ = writeln!(self.out, "{indent}{cont_body}");
+                } else if items.len() == 1 {
+                    self.emit_act_expr_inner(&items[0], env, cont_body, indent);
+                } else if !needs_deferral {
+                    let sf = self.fresh_tmp("_sf");
+                    let r = self.fresh_tmp("_ar");
+                    let _ = writeln!(self.out, "{indent}let {sf} = solver.action_frozen;");
+                    let _ = writeln!(self.out, "{indent}solver.action_frozen = true;");
+                    let _ = writeln!(self.out, "{indent}let {r} = (|| -> EvalResult<bool> {{");
+                    self.emit_act_conj(items, 0, env, cont_body, &format!("{indent}    "));
+                    let _ = writeln!(self.out, "{indent}}})();");
+                    let _ = writeln!(self.out, "{indent}solver.action_frozen = {sf};");
+                    let _ = writeln!(self.out, "{indent}{r}");
+                } else {
+                    self.emit_act_conj_compiled_fallback(items, env, cont_body, indent);
+                }
             }
             HirExpr::Or(items, _) => {
+                let atb_cond = if self.spec.vars.is_empty() {
+                    "(solver.action_frozen || solver.is_init) && solver.all_targets_bound()"
+                } else {
+                    "solver.all_targets_bound()"
+                };
+                let wrapped_cont;
+                let call_cont = if cont_body.len() > 80 {
+                    let kn = self.fresh_tmp("_ork");
+                    let solver_lt = if self.in_enabled_act {
+                        "'_, '_, '_, 'a"
+                    } else {
+                        "'r, 'c, 's, 'a"
+                    };
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let mut {kn} = |solver: &mut FastActSolver<{solver_lt}>| -> EvalResult<bool> {{"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}    let eval = solver.eval; let ctx = solver.ctx; let bump = solver.bump; let _ = (eval, ctx, bump);"
+                    );
+                    let _ = writeln!(self.out, "{indent}    {cont_body}");
+                    let _ = writeln!(self.out, "{indent}}};");
+                    wrapped_cont = format!("{kn}(solver)");
+                    wrapped_cont.as_str()
+                } else {
+                    cont_body
+                };
+                let _ = writeln!(self.out, "{indent}if {atb_cond} {{");
+                let inner_b = format!("{indent}    ");
+                let bv = self.emit_bool_expr(
+                    expr,
+                    &mut env.clone(),
+                    EvalMode::Action { in_prime: false },
+                    "",
+                    "solver.depth",
+                    &inner_b,
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner_b}if {bv} {{ {call_cont} }} else {{ Ok(true) }}"
+                );
+                let _ = writeln!(self.out, "{indent}}} else {{");
                 let lbl = self.fresh_lbl("or_act");
-                let _ = writeln!(self.out, "{indent}{lbl}: {{");
-                let inner = format!("{indent}    ");
+                let _ = writeln!(self.out, "{inner_b}{lbl}: {{");
+                let inner = format!("{inner_b}    ");
                 let mark = self.fresh_tmp("_omk");
                 let sa = self.fresh_tmp("_osa");
-                for it in items {
-                    let _ = writeln!(self.out, "{inner}let {mark} = solver.mark();");
-                    let _ = writeln!(self.out, "{inner}let {sa} = solver.cur_action;");
-                    self.emit_act_or_label(it, &inner);
-                    let r = self.fresh_tmp("_or_r");
-                    let _ = writeln!(self.out, "{inner}let {r} = (|| -> EvalResult<bool> {{");
-                    self.emit_act_expr_inner(
-                        it,
-                        &mut env.clone(),
-                        cont_body,
-                        &format!("{inner}    "),
-                    );
-                    let _ = writeln!(self.out, "{inner}}})();");
-                    let _ = writeln!(self.out, "{inner}solver.cur_action = {sa};");
-                    let _ = writeln!(self.out, "{inner}solver.rollback({mark});");
-                    let _ = writeln!(self.out, "{inner}if !{r}? {{ break {lbl} Ok(false); }}");
+                if self.spec.vars.is_empty() {
+                    let matched_v = self.fresh_tmp("_orm");
+                    let br_cont = format!("{{ {matched_v} = true; {call_cont} }}");
+                    for it in items {
+                        let _ = writeln!(self.out, "{inner}let {mark} = solver.mark();");
+                        let _ = writeln!(self.out, "{inner}let {sa} = solver.cur_action;");
+                        let _ = writeln!(self.out, "{inner}let mut {matched_v} = false;");
+                        let r = self.fresh_tmp("_or_r");
+                        let _ = writeln!(self.out, "{inner}let {r} = (|| -> EvalResult<bool> {{");
+                        self.emit_act_expr_inner(
+                            it,
+                            &mut env.clone(),
+                            &br_cont,
+                            &format!("{inner}    "),
+                        );
+                        let _ = writeln!(self.out, "{inner}}})();");
+                        let _ = writeln!(self.out, "{inner}solver.cur_action = {sa};");
+                        let _ = writeln!(self.out, "{inner}solver.rollback({mark});");
+                        let _ = writeln!(self.out, "{inner}if !{r}? {{ break {lbl} Ok(false); }}");
+                        let _ = writeln!(
+                            self.out,
+                            "{inner}if solver.all_targets_bound() && {matched_v} {{ break {lbl} Ok(true); }}"
+                        );
+                    }
+                } else {
+                    for it in items {
+                        let _ = writeln!(self.out, "{inner}let {mark} = solver.mark();");
+                        let _ = writeln!(self.out, "{inner}let {sa} = solver.cur_action;");
+                        let r = self.fresh_tmp("_or_r");
+                        let _ = writeln!(self.out, "{inner}let {r} = (|| -> EvalResult<bool> {{");
+                        self.emit_act_expr_inner(
+                            it,
+                            &mut env.clone(),
+                            call_cont,
+                            &format!("{inner}    "),
+                        );
+                        let _ = writeln!(self.out, "{inner}}})();");
+                        let _ = writeln!(self.out, "{inner}solver.cur_action = {sa};");
+                        let _ = writeln!(self.out, "{inner}solver.rollback({mark});");
+                        let _ = writeln!(self.out, "{inner}if !{r}? {{ break {lbl} Ok(false); }}");
+                    }
                 }
                 let _ = writeln!(self.out, "{inner}Ok(true)");
+                let _ = writeln!(self.out, "{inner_b}}}");
                 let _ = writeln!(self.out, "{indent}}}");
             }
             HirExpr::Exists { binders, body, .. } => {
-                self.emit_act_exists(binders, 0, body, env, cont_body, indent);
+                let atb_cond = if self.spec.vars.is_empty() {
+                    "(solver.action_frozen || solver.is_init) && solver.all_targets_bound()"
+                } else {
+                    "solver.all_targets_bound()"
+                };
+                let wrapped_cont;
+                let call_cont = if cont_body.len() > 80 {
+                    let kn = self.fresh_tmp("_exk");
+                    let solver_lt = if self.in_enabled_act {
+                        "'_, '_, '_, 'a"
+                    } else {
+                        "'r, 'c, 's, 'a"
+                    };
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let mut {kn} = |solver: &mut FastActSolver<{solver_lt}>| -> EvalResult<bool> {{"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}    let eval = solver.eval; let ctx = solver.ctx; let bump = solver.bump; let _ = (eval, ctx, bump);"
+                    );
+                    let _ = writeln!(self.out, "{indent}    {cont_body}");
+                    let _ = writeln!(self.out, "{indent}}};");
+                    wrapped_cont = format!("{kn}(solver)");
+                    wrapped_cont.as_str()
+                } else {
+                    cont_body
+                };
+                let _ = writeln!(self.out, "{indent}if {atb_cond} {{");
+                let inner_b = format!("{indent}    ");
+                let bv = self.emit_bool_expr(
+                    expr,
+                    &mut env.clone(),
+                    EvalMode::Action { in_prime: false },
+                    "",
+                    "solver.depth",
+                    &inner_b,
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner_b}if {bv} {{ {call_cont} }} else {{ Ok(true) }}"
+                );
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                self.emit_act_exists(binders, 0, body, env, call_cont, &inner_b);
+                let _ = writeln!(self.out, "{indent}}}");
+            }
+            HirExpr::Forall { binders, body, .. } if self.expr_may_bind_vars(expr, env) => {
+                self.emit_act_forall(binders, 0, body, env, cont_body, indent);
             }
             HirExpr::If {
                 cond,
@@ -12270,7 +21599,11 @@ impl {sname} {{
                     "solver.depth",
                     indent,
                 );
-                let _ = writeln!(self.out, "{indent}if {c} {{");
+                let sf = self.fresh_tmp("_if_sf");
+                let r = self.fresh_tmp("_if_r");
+                let _ = writeln!(self.out, "{indent}let {sf} = solver.action_frozen;");
+                let _ = writeln!(self.out, "{indent}solver.action_frozen = true;");
+                let _ = writeln!(self.out, "{indent}let {r} = if {c} {{");
                 self.emit_act_expr_inner(
                     then_br,
                     &mut env.clone(),
@@ -12284,7 +21617,9 @@ impl {sname} {{
                     cont_body,
                     &format!("{indent}    "),
                 );
-                let _ = writeln!(self.out, "{indent}}}");
+                let _ = writeln!(self.out, "{indent}}};");
+                let _ = writeln!(self.out, "{indent}solver.action_frozen = {sf};");
+                let _ = writeln!(self.out, "{indent}{r}");
             }
             HirExpr::Implies(lhs, rhs, _) => {
                 let c = self.emit_bool_expr(
@@ -12296,12 +21631,20 @@ impl {sname} {{
                     indent,
                 );
                 let _ = writeln!(self.out, "{indent}if {c} {{");
+                let sf = self.fresh_tmp("_imp_sf");
+                let r = self.fresh_tmp("_imp_r");
+                let _ = writeln!(self.out, "{indent}    let {sf} = solver.action_frozen;");
+                let _ = writeln!(self.out, "{indent}    solver.action_frozen = true;");
+                let _ = writeln!(self.out, "{indent}    let {r} = (|| -> EvalResult<bool> {{");
                 self.emit_act_expr_inner(
                     rhs,
                     &mut env.clone(),
                     cont_body,
-                    &format!("{indent}    "),
+                    &format!("{indent}        "),
                 );
+                let _ = writeln!(self.out, "{indent}    }})();");
+                let _ = writeln!(self.out, "{indent}    solver.action_frozen = {sf};");
+                let _ = writeln!(self.out, "{indent}    {r}");
                 let _ = writeln!(self.out, "{indent}}} else {{");
                 let _ = writeln!(self.out, "{indent}    {cont_body}");
                 let _ = writeln!(self.out, "{indent}}}");
@@ -12310,6 +21653,7 @@ impl {sname} {{
                 let lbl = self.fresh_lbl("case_act");
                 let _ = writeln!(self.out, "{indent}{lbl}: {{");
                 let inner = format!("{indent}    ");
+                let sf = self.fresh_tmp("_csf");
                 for (c, b) in arms {
                     let cv = self.emit_bool_expr(
                         c,
@@ -12321,6 +21665,8 @@ impl {sname} {{
                     );
                     let _ = writeln!(self.out, "{inner}if {cv} {{");
                     let br = self.fresh_tmp("_cr");
+                    let _ = writeln!(self.out, "{inner}    let {sf} = solver.action_frozen;");
+                    let _ = writeln!(self.out, "{inner}    solver.action_frozen = true;");
                     let _ = writeln!(self.out, "{inner}    let {br} = (|| -> EvalResult<bool> {{");
                     self.emit_act_expr_inner(
                         b,
@@ -12328,12 +21674,25 @@ impl {sname} {{
                         cont_body,
                         &format!("{inner}        "),
                     );
-                    let _ = writeln!(self.out, "{inner}    }})()?;");
-                    let _ = writeln!(self.out, "{inner}    break {lbl} Ok({br});");
+                    let _ = writeln!(self.out, "{inner}    }})();");
+                    let _ = writeln!(self.out, "{inner}    solver.action_frozen = {sf};");
+                    let _ = writeln!(self.out, "{inner}    break {lbl} {br};");
                     let _ = writeln!(self.out, "{inner}}}");
                 }
                 if let Some(o) = other {
-                    self.emit_act_expr_inner(o, &mut env.clone(), cont_body, &inner);
+                    let _ = writeln!(self.out, "{inner}let {sf} = solver.action_frozen;");
+                    let _ = writeln!(self.out, "{inner}solver.action_frozen = true;");
+                    let br = self.fresh_tmp("_cor");
+                    let _ = writeln!(self.out, "{inner}let {br} = (|| -> EvalResult<bool> {{");
+                    self.emit_act_expr_inner(
+                        o,
+                        &mut env.clone(),
+                        cont_body,
+                        &format!("{inner}    "),
+                    );
+                    let _ = writeln!(self.out, "{inner}}})();");
+                    let _ = writeln!(self.out, "{inner}solver.action_frozen = {sf};");
+                    let _ = writeln!(self.out, "{inner}{br}");
                 } else {
                     let _ = writeln!(
                         self.out,
@@ -12395,7 +21754,7 @@ impl {sname} {{
                                 );
                                 let _ = writeln!(
                                     this.out,
-                                    "{inner}let {ok_v} = {{ let _d = solver.depth; let (_sv, _ca) = solver.split_sv_cache(); eval.dispatch_op_fast(ctx, bump, _ca, OpId({}), &_sv, false, &{args_vec_v}, {sp}, _d + 1)?.as_bool({sp})? }};",
+                                    "{inner}let {ok_v} = {{ let _d = solver.depth; let (_sv, _ca, _iv) = solver.split_sv_cache_and_init(); let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v)); eval.dispatch_op_fast(ctx, bump, _ca, OpId({}), &_sv, false, &{args_vec_v}, {sp}, _d + 1)?.as_bool({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? }};",
                                     op.0
                                 );
                                 let _ = writeln!(
@@ -12418,15 +21777,30 @@ impl {sname} {{
                                     op.0
                                 );
                             } else {
+                                if def.level == OpLevel::Action {
+                                    let op_name = escape_rust_str(&def.name);
+                                    let dsp = span_expr(def.span);
+                                    let _ = writeln!(
+                                        this.out,
+                                        "{call_indent}let _sa = solver.cur_action; let _ua = if !solver.is_init && !solver.action_frozen {{ solver.cur_action = Some((\"{op_name}\", {dsp})); eistla_ir::set_tlc_solver_action(Some(eistla_ir::TlcActionInfo {{ name: \"{op_name}\".to_owned(), span: Some({dsp}), context: None }})); true }} else {{ false }};"
+                                    );
+                                }
                                 let _ = writeln!(
                                     this.out,
-                                    "{call_indent}let {ok_v} = {{ let _d = solver.depth; let (_sv, _ca) = solver.split_sv_cache(); eval.dispatch_op_fast(ctx, bump, _ca, OpId({}), &_sv, false, &{args_vec_v}, {sp}, _d + 1)?.as_bool({sp})? }};",
+                                    "{call_indent}let {ok_v} = {{ let _d = solver.depth; let (_sv, _ca, _iv) = solver.split_sv_cache_and_init(); let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v)); eval.dispatch_op_fast(ctx, bump, _ca, OpId({}), &_sv, false, &{args_vec_v}, {sp}, _d + 1)?.as_bool({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? }};",
                                     op.0
                                 );
                                 let _ = writeln!(
                                     this.out,
-                                    "{call_indent}if {ok_v} {{ {cont_body} }} else {{ Ok(true) }}"
+                                    "{call_indent}let _r = if {ok_v} {{ {cont_body} }} else {{ Ok(true) }};"
                                 );
+                                if def.level == OpLevel::Action {
+                                    let _ = writeln!(
+                                        this.out,
+                                        "{call_indent}if _ua {{ eistla_ir::set_tlc_solver_action(_sa.map(|(n, sp)| eistla_ir::TlcActionInfo {{ name: n.to_owned(), span: Some(sp), context: None }})); }} solver.cur_action = _sa;"
+                                    );
+                                }
+                                let _ = writeln!(this.out, "{call_indent}_r");
                             }
                         } else {
                             let op_eval_fn = Self::fn_path_op(def);
@@ -12446,7 +21820,7 @@ impl {sname} {{
                                 );
                                 let _ = writeln!(
                                     this.out,
-                                    "{inner}let {ok_v} = {{ let _d = solver.depth; let (_sv, _ca) = solver.split_sv_cache(); fast_frame({op_eval_fn}(eval, ctx, bump, _ca, &_sv, false, {arg_str}{sp}, _d + 1), \"{op_name}\", {sp})?.as_bool({sp})? }};"
+                                    "{inner}let {ok_v} = {{ let _d = solver.depth; let (_sv, _ca, _iv) = solver.split_sv_cache_and_init(); let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v)); fast_frame({op_eval_fn}(eval, ctx, bump, _ca, &_sv, false, {arg_str}{sp}, _d + 1), \"{op_name}\", {sp})?.as_bool({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? }};"
                                 );
                                 let _ = writeln!(
                                     this.out,
@@ -12488,14 +21862,28 @@ impl {sname} {{
                                     op.0
                                 );
                             } else {
+                                if def.level == OpLevel::Action {
+                                    let dsp = span_expr(def.span);
+                                    let _ = writeln!(
+                                        this.out,
+                                        "{call_indent}let _sa = solver.cur_action; let _ua = if !solver.is_init && !solver.action_frozen {{ solver.cur_action = Some((\"{op_name}\", {dsp})); eistla_ir::set_tlc_solver_action(Some(eistla_ir::TlcActionInfo {{ name: \"{op_name}\".to_owned(), span: Some({dsp}), context: None }})); true }} else {{ false }};"
+                                    );
+                                }
                                 let _ = writeln!(
                                     this.out,
-                                    "{call_indent}let {ok_v} = {{ let _d = solver.depth; let (_sv, _ca) = solver.split_sv_cache(); fast_frame({op_eval_fn}(eval, ctx, bump, _ca, &_sv, false, {arg_str}{sp}, _d + 1), \"{op_name}\", {sp})?.as_bool({sp})? }};"
+                                    "{call_indent}let {ok_v} = {{ let _d = solver.depth; let (_sv, _ca, _iv) = solver.split_sv_cache_and_init(); let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v)); fast_frame({op_eval_fn}(eval, ctx, bump, _ca, &_sv, false, {arg_str}{sp}, _d + 1), \"{op_name}\", {sp})?.as_bool({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? }};"
                                 );
                                 let _ = writeln!(
                                     this.out,
-                                    "{call_indent}if {ok_v} {{ {cont_body} }} else {{ Ok(true) }}"
+                                    "{call_indent}let _r = if {ok_v} {{ {cont_body} }} else {{ Ok(true) }};"
                                 );
+                                if def.level == OpLevel::Action {
+                                    let _ = writeln!(
+                                        this.out,
+                                        "{call_indent}if _ua {{ eistla_ir::set_tlc_solver_action(_sa.map(|(n, sp)| eistla_ir::TlcActionInfo {{ name: n.to_owned(), span: Some(sp), context: None }})); }} solver.cur_action = _sa;"
+                                    );
+                                }
+                                let _ = writeln!(this.out, "{call_indent}_r");
                             }
                         }
                     };
@@ -12522,12 +21910,13 @@ impl {sname} {{
                                     call_indent,
                                 )
                             } else {
-                                this.emit_arg_expr(
+                                this.emit_arg_expr_with_lazy(
                                     &args[i],
                                     call_env,
                                     EvalMode::Action { in_prime: false },
                                     "",
                                     "solver.depth",
+                                    this.op_may_prime_param[usize::from(op.0)],
                                     call_indent,
                                 )
                             };
@@ -12542,6 +21931,7 @@ impl {sname} {{
                             EvalMode::Action { in_prime: false },
                             "",
                             "solver.depth",
+                            this.op_may_prime_param[usize::from(op.0)],
                             call_indent,
                         );
                         let eval_ref = this.fresh_tmp("_er");
@@ -12653,12 +22043,13 @@ impl {sname} {{
                 );
                 let mut arg_vars = Vec::with_capacity(args.len());
                 for a in args {
-                    arg_vars.push(self.emit_arg_expr(
+                    arg_vars.push(self.emit_arg_expr_with_lazy(
                         a,
                         env,
                         EvalMode::Action { in_prime: false },
                         "",
                         "solver.depth",
+                        true,
                         indent,
                     ));
                 }
@@ -12681,6 +22072,9 @@ impl {sname} {{
                     arg_vars.join(", ")
                 );
             }
+            HirExpr::FuncApp { func, args, span } if self.expr_may_bind_vars(expr, env) => {
+                self.emit_act_func_app(expr, func, args, *span, env, cont_body, indent);
+            }
             HirExpr::BinOp {
                 op: BinOp::Eq,
                 lhs,
@@ -12690,9 +22084,9 @@ impl {sname} {{
                 let lvar = self.extract_compile_var_in_env(lhs, env);
                 let rvar = self.extract_compile_var_in_env(rhs, env);
                 let mut cands = Vec::with_capacity(2);
-                if let Some((var, is_prime)) = lvar {
+                if let Some((target, is_prime)) = lvar {
                     cands.push(EqBindSide::Static {
-                        var,
+                        target,
                         is_prime,
                         val_expr: rhs,
                     });
@@ -12702,9 +22096,9 @@ impl {sname} {{
                         val_expr: rhs,
                     });
                 }
-                if let Some((var, is_prime)) = rvar {
+                if let Some((target, is_prime)) = rvar {
                     cands.push(EqBindSide::Static {
-                        var,
+                        target,
                         is_prime,
                         val_expr: lhs,
                     });
@@ -12722,18 +22116,11 @@ impl {sname} {{
                 rhs,
                 span,
             } => {
-                let in_bind = if let Some((var, is_prime)) =
+                let in_bind = if let Some((target, is_prime)) =
                     self.extract_compile_var_in_env(lhs, env)
                 {
-                    let init_match = if is_prime {
-                        "!solver.is_init"
-                    } else {
-                        "solver.is_init"
-                    };
-                    Some((
-                        format!("{indent}if {init_match} && !solver.is_bound({}) {{", var.0),
-                        format!("VarId({})", var.0),
-                    ))
+                    let (cond, bind_tmpl) = Self::compile_target_cond_bind(&target, is_prime);
+                    Some((format!("{indent}if {cond} {{"), bind_tmpl))
                 } else if let Some(ldyn) = self.emit_dyn_assign_var_opt(lhs, env) {
                     let dv = self.fresh_tmp("_idv");
                     let dip = self.fresh_tmp("_idip");
@@ -12741,12 +22128,12 @@ impl {sname} {{
                         format!(
                             "{indent}if let Some(({dv}, {dip})) = {ldyn} && ({dip} != solver.is_init) && !solver.is_bound(usize::from({dv}.0)) {{"
                         ),
-                        dv,
+                        format!("solver.bind_var({dv}, {{VAL}});"),
                     ))
                 } else {
                     None
                 };
-                if let Some((cond_line, bind_code)) = in_bind {
+                if let Some((cond_line, bind_tmpl)) = in_bind {
                     let _ = writeln!(self.out, "{cond_line}");
                     let inner = format!("{indent}    ");
                     let sv = self.emit_aval_expr(
@@ -12769,8 +22156,13 @@ impl {sname} {{
                     );
                     let _ = writeln!(self.out, "{inner}let mut {all_ok} = true;");
                     let _ = writeln!(self.out, "{inner}for &{el_v} in {elems} {{");
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}    let {el_v} = if {el_v}.has_lazy_set() {{ {el_v}.canonicalize_finite_lazy_sets(bump, ctx.shapes(), {sp})? }} else {{ {el_v} }};"
+                    );
                     let _ = writeln!(self.out, "{inner}    let {mk} = solver.mark();");
-                    let _ = writeln!(self.out, "{inner}    solver.bind_var({bind_code}, {el_v});");
+                    let bind_stmt = bind_tmpl.replace("{VAL}", &el_v);
+                    let _ = writeln!(self.out, "{inner}    {bind_stmt}");
                     let _ = writeln!(self.out, "{inner}    let {kr} = {{ {cont_body} }};");
                     let _ = writeln!(self.out, "{inner}    solver.rollback({mk});");
                     let _ = writeln!(
@@ -12839,18 +22231,14 @@ impl {sname} {{
                         let _ = writeln!(self.out, "{indent}match {fv_expr} {{");
                         let _ = writeln!(
                             self.out,
-                            "{indent}    FastVal::Thunk {{ id: _tid, captured: _tcap, memo: None, in_prime: false }} => eval.dispatch_thunk_act(solver, _tid, _tcap, {sp}, &mut |solver| {{ let eval = solver.eval; let ctx = solver.ctx; let bump = solver.bump; let _ = (eval, ctx, bump); {cont_body} }}),"
+                            "{indent}    FastVal::Thunk {{ id: _tid, captured: _tcap, memo: None, primed_memo: _, in_prime: false, enabled_scope_id: _tes }} => eval.dispatch_thunk_act(solver, _tid, _tcap, _tes, {sp}, &mut |solver| {{ let eval = solver.eval; let ctx = solver.ctx; let bump = solver.bump; let _ = (eval, ctx, bump); {cont_body} }}),"
                         );
                         let inner = format!("{indent}        ");
                         let _ = writeln!(self.out, "{indent}    _other => {{");
                         let ok = self.fresh_tmp("_lvok");
                         let _ = writeln!(
                             self.out,
-                            "{inner}let _d = solver.depth; let (_sv, _ca) = solver.split_sv_cache();"
-                        );
-                        let _ = writeln!(
-                            self.out,
-                            "{inner}let {ok} = eval.resolve_fast_val(ctx, bump, _ca, _other, &_sv, false, {sp}, _d)?.as_bool({sp})?;"
+                            "{inner}let {ok} = {{ let _d = solver.depth; let (_sv, _ca, _iv) = solver.split_sv_cache_and_init(); let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v)); eval.resolve_fast_val(ctx, bump, _ca, _other, &_sv, false, {sp}, _d)?.as_bool({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? }};"
                         );
                         let _ = writeln!(
                             self.out,
@@ -12882,7 +22270,7 @@ impl {sname} {{
                             );
                             let _ = writeln!(
                                 self.out,
-                                "{indent}eval.dispatch_thunk_act(solver, {thunk_cid}, {cslice}, {sp}, &mut |solver| {{ let eval = solver.eval; let ctx = solver.ctx; let bump = solver.bump; let _ = (eval, ctx, bump); {cont_body} }})"
+                                "{indent}eval.dispatch_thunk_act(solver, {thunk_cid}, {cslice}, solver.enabled_scope_id, {sp}, &mut |solver| {{ let eval = solver.eval; let ctx = solver.ctx; let bump = solver.bump; let _ = (eval, ctx, bump); {cont_body} }})"
                             );
                         } else {
                             let cond = if mc == "true" {
@@ -12900,7 +22288,7 @@ impl {sname} {{
                             );
                             let _ = writeln!(
                                 self.out,
-                                "{inner}eval.dispatch_thunk_act(solver, {thunk_cid}, {cslice}, {sp}, &mut |solver| {{ let eval = solver.eval; let ctx = solver.ctx; let bump = solver.bump; let _ = (eval, ctx, bump); {cont_body} }})"
+                                "{inner}eval.dispatch_thunk_act(solver, {thunk_cid}, {cslice}, solver.enabled_scope_id, {sp}, &mut |solver| {{ let eval = solver.eval; let ctx = solver.ctx; let bump = solver.bump; let _ = (eval, ctx, bump); {cont_body} }})"
                             );
                             let _ = writeln!(self.out, "{indent}}} else {{");
                             let b = self.emit_bool_expr(
@@ -12934,10 +22322,596 @@ impl {sname} {{
                     }
                 }
             }
+            HirExpr::EnabledVar {
+                scope_id,
+                slot,
+                unprimed,
+                span,
+            } => {
+                let sp = span_expr(*span);
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if (&solver.sv()).has_enabled_cur({scope_id}u32) {{"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}    if (&solver.sv()).get_enabled_cur({scope_id}u32, {slot}u16, {sp})?.as_bool({sp}).map_err(eistla_ir::EvalError::with_next_spec_eval)? {{ {cont_body} }} else {{ Ok(true) }}"
+                );
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                self.emit_act_expr_inner(unprimed, env, cont_body, &format!("{indent}    "));
+                let _ = writeln!(self.out, "{indent}}}");
+            }
+            HirExpr::EnabledScope {
+                scope_id,
+                body,
+                num_vars,
+                ..
+            } => {
+                let s_scope = self.fresh_tmp("_ess");
+                let saved_ep = self.fresh_tmp("_esep");
+                let saved_trail = self.fresh_tmp("_eset");
+                let es_res = self.fresh_tmp("_esr");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {s_scope} = solver.enabled_scope_id.take();"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {saved_ep} = std::mem::replace(&mut solver.enabled_partial, vec![None; {}]);",
+                    usize::from(*num_vars)
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {saved_trail} = std::mem::take(&mut solver.enabled_trail);"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}solver.enabled_scope_id = Some({scope_id}u32);"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if !solver.is_init {{ solver.next_epoch = bump_fast_epoch(); }}"
+                );
+                let _ = writeln!(self.out, "{indent}let {es_res} = {{");
+                self.emit_act_expr_inner(body, env, cont_body, &format!("{indent}    "));
+                let _ = writeln!(self.out, "{indent}}};");
+                let _ = writeln!(self.out, "{indent}solver.enabled_scope_id = {s_scope};");
+                let _ = writeln!(self.out, "{indent}solver.enabled_partial = {saved_ep};");
+                let _ = writeln!(self.out, "{indent}solver.enabled_trail = {saved_trail};");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if !solver.is_init {{ solver.next_epoch = bump_fast_epoch(); }}"
+                );
+                let _ = writeln!(self.out, "{indent}{es_res}");
+            }
+            HirExpr::ActionCompose(lhs, rhs, span) => {
+                let sp = span_expr(*span);
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if solver.is_init {{ return Err(fast_overflow_err({sp}, \"Action composition (\\\\cdot) is invalid inside Init\")); }}"
+                );
+                let outer_solver = self.fresh_tmp("_acos");
+                let unp_var = self.fresh_tmp("_acunp");
+                let saved_ec = self.fresh_tmp("_acec");
+                let d_var = self.fresh_tmp("_acd");
+                let mid_var = self.fresh_tmp("_acmid");
+                let outer_err = self.fresh_tmp("_acerr");
+                let keep_going = self.fresh_tmp("_ackg");
+                let lhs_solver = self.fresh_tmp("_acsa");
+                let res_a = self.fresh_tmp("_acra");
+                let _ = writeln!(self.out, "{indent}let {outer_solver} = &mut *solver;");
+                let _ = writeln!(self.out, "{indent}let {unp_var} = {outer_solver}.unprimed;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {saved_ec} = {outer_solver}.enabled_cur.clone();"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {d_var} = ({outer_solver}.depth) + 1;"
+                );
+                let mut rhs_env = env.clone();
+                rhs_env.hoists.clear();
+                rhs_env.memo0_hoists.clear();
+                rhs_env.func_entry_vals.clear();
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let mut {outer_err}: Option<EvalError> = None;"
+                );
+                let _ = writeln!(self.out, "{indent}let mut {keep_going} = true;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let mut {mid_var} = Vec::with_capacity(if {outer_solver}.enabled_scope_id.is_some() {{ {outer_solver}.enabled_partial.len() }} else {{ eval.spec.vars.len() }});"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let mut {lhs_solver} = FastActSolver::new(eval, ctx, bump, None, false, {unp_var});"
+                );
+                if self.spec.vars.len() <= 128 {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}{lhs_solver}.unprimed_mask = {outer_solver}.unprimed_mask;"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}{lhs_solver}.unprimed_complete = {outer_solver}.unprimed_complete;"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}{lhs_solver}.unprimed_opt = {outer_solver}.unprimed_opt;"
+                    );
+                }
+                let _ = writeln!(self.out, "{indent}{lhs_solver}.action_frozen = true;");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}{lhs_solver}.cur_action = {outer_solver}.cur_action;"
+                );
+                let _ = writeln!(self.out, "{indent}{lhs_solver}.depth = {d_var};");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}{lhs_solver}.enabled_scope_id = {outer_solver}.enabled_scope_id;"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}{lhs_solver}.enabled_partial = vec![None; {outer_solver}.enabled_partial.len()];"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}{lhs_solver}.enabled_cur.clone_from(&{saved_ec});"
+                );
+                let rhs_solver = self.fresh_tmp("_acsb");
+                let res_b = self.fresh_tmp("_acrb");
+                let prev_in_enabled_act = self.in_enabled_act;
+                self.in_enabled_act = true;
+
+                let rhs_cont_buf = std::mem::take(&mut self.out);
+                let _ = writeln!(self.out, "let _ac_mk = {outer_solver}.mark();");
+                let _ = writeln!(self.out, "{outer_solver}.copy_bound_from(solver);");
+                let _ = writeln!(self.out, "let _ac_r = {{");
+                let _ = writeln!(self.out, "    let solver = &mut *{outer_solver};");
+                let _ = writeln!(
+                    self.out,
+                    "    let eval = solver.eval; let ctx = solver.ctx; let bump = solver.bump; let _ = (eval, ctx, bump);"
+                );
+                let _ = writeln!(self.out, "    {cont_body}");
+                let _ = writeln!(self.out, "}};");
+                let _ = writeln!(self.out, "{outer_solver}.rollback(_ac_mk);");
+                let _ = writeln!(
+                    self.out,
+                    "match _ac_r {{ Ok(_ac_k) => {{ if !_ac_k {{ {keep_going} = false; }} Ok(_ac_k) }} Err(_ac_e) => {{ {outer_err} = Some(_ac_e); Ok(false) }} }}"
+                );
+                let rhs_cont = std::mem::replace(&mut self.out, rhs_cont_buf);
+
+                let lhs_cont_buf = std::mem::take(&mut self.out);
+                let _ = writeln!(self.out, "solver.copy_bound_to_vec(&mut {mid_var}, {sp})?;");
+                let _ = writeln!(
+                    self.out,
+                    "let mut {rhs_solver} = if let Some(_ac_sid) = {outer_solver}.enabled_scope_id {{ let mut _sb = FastActSolver::new(eval, ctx, bump, None, false, {unp_var}); {} _sb.copy_partial_from({outer_solver}); _sb.enabled_cur.clone_from(&{saved_ec}); _sb.enabled_cur.push((_ac_sid, &{mid_var})); _sb }} else {{ let mut _sb = FastActSolver::new(eval, ctx, bump, None, false, &{mid_var}); _sb.copy_partial_from({outer_solver}); _sb }};",
+                    if self.spec.vars.len() <= 128 {
+                        format!(
+                            "_sb.unprimed_mask = {outer_solver}.unprimed_mask; _sb.unprimed_complete = {outer_solver}.unprimed_complete;"
+                        )
+                    } else {
+                        format!("_sb.unprimed_opt = {outer_solver}.unprimed_opt;")
+                    }
+                );
+                let _ = writeln!(self.out, "{rhs_solver}.action_frozen = true;");
+                let _ = writeln!(self.out, "{rhs_solver}.cur_action = solver.cur_action;");
+                let _ = writeln!(self.out, "{rhs_solver}.depth = solver.depth;");
+                let _ = writeln!(self.out, "let {res_b} = {{");
+                self.emit_act_expr(rhs, &rhs_solver, &mut rhs_env, &rhs_cont, "    ");
+                let _ = writeln!(self.out, "}};");
+                let _ = writeln!(
+                    self.out,
+                    "if let Some(_ac_e) = {outer_err}.take() {{ return Err(_ac_e); }}"
+                );
+                let _ = writeln!(self.out, "{res_b}?;");
+                let _ = writeln!(self.out, "Ok({keep_going})");
+                let lhs_cont = std::mem::replace(&mut self.out, lhs_cont_buf);
+
+                let mut lhs_env = env.clone();
+                lhs_env.hoists.clear();
+                lhs_env.memo0_hoists.clear();
+                lhs_env.func_entry_vals.clear();
+                let _ = writeln!(self.out, "{indent}let {res_a} = {{");
+                self.emit_act_expr(
+                    lhs,
+                    &lhs_solver,
+                    &mut lhs_env,
+                    &lhs_cont,
+                    &format!("{indent}    "),
+                );
+                let _ = writeln!(self.out, "{indent}}};");
+                self.in_enabled_act = prev_in_enabled_act;
+                let _ = writeln!(self.out, "{indent}{res_a}?;");
+                let _ = writeln!(self.out, "{indent}Ok({keep_going})");
+            }
             _ => {
                 let b = self.emit_bool_expr(
                     expr,
                     env,
+                    EvalMode::Action { in_prime: false },
+                    "",
+                    "solver.depth",
+                    indent,
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if {b} {{ {cont_body} }} else {{ Ok(true) }}"
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn emit_act_func_app(
+        &mut self,
+        orig_expr: &'a HirExpr,
+        func: &'a HirExpr,
+        args: &'a [HirExpr],
+        span: Span,
+        env: &mut LocalEnv,
+        cont_body: &str,
+        indent: &str,
+    ) {
+        let args_env = env.clone();
+        self.emit_act_func_app_inner(
+            orig_expr, func, args, &args_env, span, env, cont_body, indent,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn emit_act_func_app_inner(
+        &mut self,
+        orig_expr: &'a HirExpr,
+        func: &'a HirExpr,
+        args: &'a [HirExpr],
+        args_env: &LocalEnv,
+        span: Span,
+        env: &mut LocalEnv,
+        cont_body: &str,
+        indent: &str,
+    ) {
+        let sp = span_expr(span);
+        match func {
+            HirExpr::FuncCtor { binders, body, .. } | HirExpr::RecFunc { binders, body, .. } => {
+                let mut tmp_args_env = args_env.clone();
+                let mut arg_vars = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vars.push(self.emit_aval_expr(
+                        a,
+                        &mut tmp_args_env,
+                        EvalMode::Action { in_prime: false },
+                        "",
+                        "solver.depth",
+                        indent,
+                    ));
+                }
+                let mut inner_env = env.clone();
+                if let HirExpr::RecFunc { self_local, .. } = func
+                    && body.uses_local(*self_local)
+                {
+                    let rf_val = self.emit_aval_expr(
+                        func,
+                        env,
+                        EvalMode::Action { in_prime: false },
+                        "",
+                        "solver.depth",
+                        indent,
+                    );
+                    inner_env.bind_aval(*self_local, rf_val);
+                }
+                let key_vars: Vec<String> = if binders.len() == 1 {
+                    let kv = if arg_vars.len() == 1 {
+                        arg_vars[0].clone()
+                    } else {
+                        let seq_t = self.fresh_tmp("_fapk");
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}let {seq_t} = eistla_ir::AVal::make_seq(&[{}], bump);",
+                            arg_vars.join(", ")
+                        );
+                        seq_t
+                    };
+                    vec![kv]
+                } else if arg_vars.len() == binders.len() {
+                    arg_vars
+                } else if arg_vars.len() == 1 {
+                    let sl = self.fresh_tmp("_fapsl");
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}let Ok({sl}) = {}.str_or_seq_elements(bump, ctx.intern(), {sp}) else {{ return Err(fast_overflow_err({sp}, \"Key not in function domain\").with_next_spec_eval()); }};",
+                        arg_vars[0]
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}if {sl}.len() != {} {{ return Err(fast_overflow_err({sp}, \"Key not in function domain\").with_next_spec_eval()); }}",
+                        binders.len()
+                    );
+                    (0..binders.len()).map(|i| format!("{sl}[{i}]")).collect()
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}return Err(fast_overflow_err({sp}, \"Key not in function domain\").with_next_spec_eval());"
+                    );
+                    return;
+                };
+                for (b, kv) in binders.iter().zip(key_vars.iter()) {
+                    let sv = self.emit_aval_expr(
+                        &b.set,
+                        &mut inner_env,
+                        EvalMode::Action { in_prime: false },
+                        "",
+                        "solver.depth",
+                        indent,
+                    );
+                    let bsp = span_expr(b.span);
+                    let _ = writeln!(self.out, "{indent}{sv}.ensure_is_set({bsp})?;");
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}if !{sv}.contains_expr({kv}, ctx.shapes(), bump, {sp})? {{ return Err(fast_overflow_err({sp}, \"Key not in function domain\").with_next_spec_eval()); }}"
+                    );
+                    self.emit_pattern_bind_local(&b.pattern, kv, b.span, &mut inner_env, indent);
+                }
+                self.emit_act_expr_inner(body, &mut inner_env, cont_body, indent);
+            }
+            HirExpr::OpCall {
+                op, args: op_args, ..
+            } => {
+                let def = self.spec.op(*op);
+                let first_order = def.params.iter().all(|p| p.arity == 0);
+                if first_order
+                    && let OpBody::Expr(op_body) = &def.body
+                    && self.expr_may_bind_vars_inner(op_body, &LocalEnv::new(), 0)
+                {
+                    let emit_body = |this: &mut Self,
+                                     call_env: &mut LocalEnv,
+                                     call_indent: &str| {
+                        let mut op_env = LocalEnv::new();
+                        for (p, oa) in def.params.iter().zip(op_args.iter()) {
+                            let av = this.emit_aval_expr(
+                                oa,
+                                call_env,
+                                EvalMode::Action { in_prime: false },
+                                "",
+                                "solver.depth",
+                                call_indent,
+                            );
+                            op_env.bind_aval(p.local, av);
+                        }
+                        let op_name = escape_rust_str(&def.name);
+                        let dsp = span_expr(def.span);
+                        let sa = this.fresh_tmp("_fasa");
+                        let ua = this.fresh_tmp("_faua");
+                        if def.level == OpLevel::Action {
+                            let _ = writeln!(
+                                this.out,
+                                "{call_indent}let {sa} = solver.cur_action; let {ua} = if !solver.is_init && !solver.action_frozen {{ solver.cur_action = Some((\"{op_name}\", {dsp})); eistla_ir::set_tlc_solver_action(Some(eistla_ir::TlcActionInfo {{ name: \"{op_name}\".to_owned(), span: Some({dsp}), context: None }})); true }} else {{ false }};"
+                            );
+                        }
+                        let r = this.fresh_tmp("_far");
+                        let _ = writeln!(
+                            this.out,
+                            "{call_indent}let {r} = (|| -> EvalResult<bool> {{"
+                        );
+                        this.emit_act_func_app_inner(
+                            orig_expr,
+                            op_body,
+                            args,
+                            args_env,
+                            span,
+                            &mut op_env,
+                            cont_body,
+                            &format!("{call_indent}    "),
+                        );
+                        let _ = writeln!(this.out, "{call_indent}}})();");
+                        if def.level == OpLevel::Action {
+                            let _ = writeln!(
+                                this.out,
+                                "{call_indent}if {ua} {{ eistla_ir::set_tlc_solver_action({sa}.map(|(n, sp)| eistla_ir::TlcActionInfo {{ name: n.to_owned(), span: Some(sp), context: None }})); }} solver.cur_action = {sa};"
+                            );
+                        }
+                        let _ = writeln!(this.out, "{call_indent}{r}");
+                    };
+                    if self.op_side_effect_or_overridable[usize::from(op.0)] {
+                        let inner = format!("{indent}    ");
+                        let _ = writeln!(
+                            self.out,
+                            "{indent}if ctx.resolve_op(OpId({0})) == OpId({0}) && !ctx.op_is_state_or_const(OpId({0})) {{",
+                            op.0
+                        );
+                        emit_body(self, &mut env.clone(), &inner);
+                        let _ = writeln!(self.out, "{indent}}} else {{");
+                        let b = self.emit_bool_expr(
+                            orig_expr,
+                            &mut args_env.clone(),
+                            EvalMode::Action { in_prime: false },
+                            "",
+                            "solver.depth",
+                            &inner,
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "{inner}if {b} {{ {cont_body} }} else {{ Ok(true) }}"
+                        );
+                        let _ = writeln!(self.out, "{indent}}}");
+                    } else {
+                        emit_body(self, env, indent);
+                    }
+                    return;
+                }
+                let b = self.emit_bool_expr(
+                    orig_expr,
+                    &mut args_env.clone(),
+                    EvalMode::Action { in_prime: false },
+                    "",
+                    "solver.depth",
+                    indent,
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if {b} {{ {cont_body} }} else {{ Ok(true) }}"
+                );
+            }
+            HirExpr::Let { defs, body, .. } => {
+                let _ = writeln!(self.out, "{indent}{{");
+                let inner = format!("{indent}    ");
+                let mut child_env = env.clone();
+                self.setup_let_defs(
+                    defs,
+                    &mut child_env,
+                    EvalMode::Action { in_prime: false },
+                    &inner,
+                );
+                self.emit_act_func_app_inner(
+                    orig_expr,
+                    body,
+                    args,
+                    args_env,
+                    span,
+                    &mut child_env,
+                    cont_body,
+                    &inner,
+                );
+                let _ = writeln!(self.out, "{indent}}}");
+            }
+            HirExpr::LocalVar { local, .. } => {
+                if let Some(LocalVarRepr::LazyHelper { body_ptr, .. }) =
+                    env.bindings.get(local).cloned()
+                {
+                    // SAFETY: `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
+                    let inner_expr = unsafe { &*body_ptr };
+                    self.emit_act_func_app_inner(
+                        orig_expr, inner_expr, args, args_env, span, env, cont_body, indent,
+                    );
+                    return;
+                }
+                let b = self.emit_bool_expr(
+                    orig_expr,
+                    &mut args_env.clone(),
+                    EvalMode::Action { in_prime: false },
+                    "",
+                    "solver.depth",
+                    indent,
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{indent}if {b} {{ {cont_body} }} else {{ Ok(true) }}"
+                );
+            }
+            HirExpr::If {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => {
+                let c = self.emit_bool_expr(
+                    cond,
+                    env,
+                    EvalMode::Action { in_prime: false },
+                    "",
+                    "solver.depth",
+                    indent,
+                );
+                let sf = self.fresh_tmp("_faif_sf");
+                let r = self.fresh_tmp("_faif_r");
+                let _ = writeln!(self.out, "{indent}let {sf} = solver.action_frozen;");
+                let _ = writeln!(self.out, "{indent}solver.action_frozen = true;");
+                let _ = writeln!(self.out, "{indent}let {r} = if {c} {{");
+                self.emit_act_func_app_inner(
+                    orig_expr,
+                    then_br,
+                    args,
+                    args_env,
+                    span,
+                    &mut env.clone(),
+                    cont_body,
+                    &format!("{indent}    "),
+                );
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                self.emit_act_func_app_inner(
+                    orig_expr,
+                    else_br,
+                    args,
+                    args_env,
+                    span,
+                    &mut env.clone(),
+                    cont_body,
+                    &format!("{indent}    "),
+                );
+                let _ = writeln!(self.out, "{indent}}};");
+                let _ = writeln!(self.out, "{indent}solver.action_frozen = {sf};");
+                let _ = writeln!(self.out, "{indent}{r}");
+            }
+            HirExpr::Case {
+                arms,
+                other,
+                span: case_span,
+            } => {
+                let lbl = self.fresh_lbl("case_fa");
+                let _ = writeln!(self.out, "{indent}{lbl}: {{");
+                let inner = format!("{indent}    ");
+                let sf = self.fresh_tmp("_facsf");
+                for (c, b) in arms {
+                    let cv = self.emit_bool_expr(
+                        c,
+                        env,
+                        EvalMode::Action { in_prime: false },
+                        "",
+                        "solver.depth",
+                        &inner,
+                    );
+                    let _ = writeln!(self.out, "{inner}if {cv} {{");
+                    let br = self.fresh_tmp("_facr");
+                    let _ = writeln!(self.out, "{inner}    let {sf} = solver.action_frozen;");
+                    let _ = writeln!(self.out, "{inner}    solver.action_frozen = true;");
+                    let _ = writeln!(self.out, "{inner}    let {br} = (|| -> EvalResult<bool> {{");
+                    self.emit_act_func_app_inner(
+                        orig_expr,
+                        b,
+                        args,
+                        args_env,
+                        span,
+                        &mut env.clone(),
+                        cont_body,
+                        &format!("{inner}        "),
+                    );
+                    let _ = writeln!(self.out, "{inner}    }})();");
+                    let _ = writeln!(self.out, "{inner}    solver.action_frozen = {sf};");
+                    let _ = writeln!(self.out, "{inner}    break {lbl} {br};");
+                    let _ = writeln!(self.out, "{inner}}}");
+                }
+                if let Some(o) = other {
+                    let _ = writeln!(self.out, "{inner}let {sf} = solver.action_frozen;");
+                    let _ = writeln!(self.out, "{inner}solver.action_frozen = true;");
+                    let br = self.fresh_tmp("_facor");
+                    let _ = writeln!(self.out, "{inner}let {br} = (|| -> EvalResult<bool> {{");
+                    self.emit_act_func_app_inner(
+                        orig_expr,
+                        o,
+                        args,
+                        args_env,
+                        span,
+                        &mut env.clone(),
+                        cont_body,
+                        &format!("{inner}    "),
+                    );
+                    let _ = writeln!(self.out, "{inner}}})();");
+                    let _ = writeln!(self.out, "{inner}solver.action_frozen = {sf};");
+                    let _ = writeln!(self.out, "{inner}{br}");
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}Err(fast_overflow_err({}, \"CASE expression had no matching arm and no OTHER\"))",
+                        span_expr(*case_span)
+                    );
+                }
+                let _ = writeln!(self.out, "{indent}}}");
+            }
+            _ => {
+                let b = self.emit_bool_expr(
+                    orig_expr,
+                    &mut args_env.clone(),
                     EvalMode::Action { in_prime: false },
                     "",
                     "solver.depth",
@@ -13000,24 +22974,16 @@ impl {sname} {{
                 } if self.extract_compile_var_in_env(lhs, env).is_some()
                     || self.extract_compile_var_in_env(rhs, env).is_some() =>
                 {
-                    let (var, is_prime, val_expr) = match (
+                    let (target, is_prime, val_expr) = match (
                         self.extract_compile_var_in_env(lhs, env),
                         self.extract_compile_var_in_env(rhs, env),
                     ) {
-                        (Some((v, p)), _) => (v, p, rhs),
-                        (None, Some((v, p))) => (v, p, lhs),
+                        (Some((t, p)), _) => (t, p, rhs),
+                        (None, Some((t, p))) => (t, p, lhs),
                         _ => unreachable!(),
                     };
-                    let init_match = if is_prime {
-                        "!solver.is_init"
-                    } else {
-                        "solver.is_init"
-                    };
-                    let _ = writeln!(
-                        self.out,
-                        "{inner}if {init_match} && !solver.is_bound({}) {{",
-                        var.0
-                    );
+                    let (cond, bind_tmpl) = Self::compile_target_cond_bind(&target, is_prime);
+                    let _ = writeln!(self.out, "{inner}if {cond} {{");
                     let vv = self.emit_aval_expr(
                         val_expr,
                         env,
@@ -13026,11 +22992,8 @@ impl {sname} {{
                         "solver.depth",
                         &format!("{inner}    "),
                     );
-                    let _ = writeln!(
-                        self.out,
-                        "{inner}    solver.bind_var(VarId({}), {vv});",
-                        var.0
-                    );
+                    let bind_stmt = bind_tmpl.replace("{VAL}", &vv);
+                    let _ = writeln!(self.out, "{inner}    {bind_stmt}");
                     let _ = writeln!(self.out, "{inner}}} else {{");
                     let ok = self.emit_bool_binop(
                         BinOp::Eq,
@@ -13093,7 +23056,7 @@ impl {sname} {{
                         let fsp = span_expr(f_span);
                         let _ = writeln!(
                             self.out,
-                            "{inner}let Some({fv}) = {f_v}.get_opt({k_v}, ctx.shapes(), {fsp})? else {{ break {fail_lbl} Ok(true); }};"
+                            "{inner}let Some({fv}) = {f_v}.get_opt_expr({k_v}, ctx.shapes(), bump, {fsp})? else {{ break {fail_lbl} Ok(true); }};"
                         );
                         env.bind_func_entry_val(fkey, PrimeScope::ActionFalse, k_lid, fv);
                     } else {
@@ -13181,6 +23144,365 @@ impl {sname} {{
         }
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn expr_may_read_unbound_var(&self, expr: &HirExpr, env: &LocalEnv, action_only: bool) -> bool {
+        #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+        fn rec(
+            this: &FastEmitter<'_>,
+            expr: &HirExpr,
+            env: &LocalEnv,
+            action_only: bool,
+            visiting_locals: &mut HashSet<LocalId>,
+            depth: usize,
+            env_id: usize,
+            next_env_id: &mut usize,
+            memo: &mut HashMap<(*const HirExpr, usize), bool>,
+        ) -> bool {
+            if depth > 4096 {
+                return true;
+            }
+            let key = (std::ptr::from_ref::<HirExpr>(expr), env_id);
+            if let Some(&cached) = memo.get(&key) {
+                return cached;
+            }
+            let res = match expr {
+                HirExpr::Bool(_)
+                | HirExpr::Int(_)
+                | HirExpr::Str(_)
+                | HirExpr::BuiltinSet(_)
+                | HirExpr::Real(..)
+                | HirExpr::Unbounded(_)
+                | HirExpr::OpRef { .. }
+                | HirExpr::Lambda { .. } => false,
+                HirExpr::StateVar { .. } => !action_only,
+                HirExpr::Prime(_, _)
+                | HirExpr::Unchanged(_, _)
+                | HirExpr::EnabledVar { .. }
+                | HirExpr::ActionCompose(..)
+                | HirExpr::LocalCall { .. } => true,
+                HirExpr::Enabled(inner, _) | HirExpr::EnabledScope { body: inner, .. } => {
+                    if action_only {
+                        false
+                    } else {
+                        rec(
+                            this,
+                            inner,
+                            env,
+                            false,
+                            visiting_locals,
+                            depth + 1,
+                            env_id,
+                            next_env_id,
+                            memo,
+                        )
+                    }
+                }
+                HirExpr::Const { op, .. } => this.op_side_effect_or_overridable[usize::from(op.0)],
+                HirExpr::OpCall { op, args, .. } => {
+                    if args.iter().any(|a| {
+                        rec(
+                            this,
+                            a,
+                            env,
+                            action_only,
+                            visiting_locals,
+                            depth + 1,
+                            env_id,
+                            next_env_id,
+                            memo,
+                        )
+                    }) {
+                        true
+                    } else {
+                        let def = this.spec.op(*op);
+                        if this.op_side_effect_or_overridable[usize::from(op.0)] {
+                            true
+                        } else {
+                            !(def.level == OpLevel::Constant
+                                || (action_only && def.level <= OpLevel::State))
+                        }
+                    }
+                }
+                HirExpr::LocalVar { local, .. } => match env.bindings.get(local) {
+                    Some(LocalVarRepr::AValExpr(_)) => false,
+                    Some(LocalVarRepr::LazyHelper { body_ptr, .. }) => {
+                        if !visiting_locals.insert(*local) {
+                            return true;
+                        }
+                        // SAFETY: `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
+                        let body = unsafe { &**body_ptr };
+                        let r = rec(
+                            this,
+                            body,
+                            env,
+                            action_only,
+                            visiting_locals,
+                            depth + 1,
+                            env_id,
+                            next_env_id,
+                            memo,
+                        );
+                        visiting_locals.remove(local);
+                        r
+                    }
+                    _ => true,
+                },
+                HirExpr::Forall { binders, body, .. }
+                | HirExpr::Exists { binders, body, .. }
+                | HirExpr::SetMap {
+                    binders,
+                    expr: body,
+                    ..
+                }
+                | HirExpr::FuncCtor { binders, body, .. } => {
+                    let mut child_env = env.clone();
+                    let mut child_env_id = env_id;
+                    let mut hit = false;
+                    for b in binders {
+                        if rec(
+                            this,
+                            &b.set,
+                            &child_env,
+                            action_only,
+                            visiting_locals,
+                            depth + 1,
+                            child_env_id,
+                            next_env_id,
+                            memo,
+                        ) {
+                            hit = true;
+                            break;
+                        }
+                        let mut locs = HashSet::new();
+                        push_pattern_local_set(&b.pattern, &mut locs);
+                        for lid in locs {
+                            child_env.bind_aval(lid, "_".to_owned());
+                        }
+                        child_env_id = *next_env_id;
+                        *next_env_id += 1;
+                    }
+                    hit || rec(
+                        this,
+                        body,
+                        &child_env,
+                        action_only,
+                        visiting_locals,
+                        depth + 1,
+                        child_env_id,
+                        next_env_id,
+                        memo,
+                    )
+                }
+                HirExpr::SetFilter { binder, pred, .. }
+                | HirExpr::Choose {
+                    binder, body: pred, ..
+                } => {
+                    if rec(
+                        this,
+                        &binder.set,
+                        env,
+                        action_only,
+                        visiting_locals,
+                        depth + 1,
+                        env_id,
+                        next_env_id,
+                        memo,
+                    ) {
+                        true
+                    } else {
+                        let mut child_env = env.clone();
+                        let mut locs = HashSet::new();
+                        push_pattern_local_set(&binder.pattern, &mut locs);
+                        for lid in locs {
+                            child_env.bind_aval(lid, "_".to_owned());
+                        }
+                        let child_env_id = *next_env_id;
+                        *next_env_id += 1;
+                        rec(
+                            this,
+                            pred,
+                            &child_env,
+                            action_only,
+                            visiting_locals,
+                            depth + 1,
+                            child_env_id,
+                            next_env_id,
+                            memo,
+                        )
+                    }
+                }
+                _ => {
+                    let mut hit = false;
+                    visit_expr_children(expr, &mut |c| {
+                        if !hit
+                            && rec(
+                                this,
+                                c,
+                                env,
+                                action_only,
+                                visiting_locals,
+                                depth + 1,
+                                env_id,
+                                next_env_id,
+                                memo,
+                            )
+                        {
+                            hit = true;
+                        }
+                    });
+                    hit
+                }
+            };
+            memo.insert(key, res);
+            res
+        }
+        let mut next_env_id = 1usize;
+        let mut memo = HashMap::new();
+        rec(
+            self,
+            expr,
+            env,
+            action_only,
+            &mut HashSet::new(),
+            0,
+            0,
+            &mut next_env_id,
+            &mut memo,
+        )
+    }
+
+    fn conj_item_may_unbound(&self, expr: &HirExpr, env: &LocalEnv, action_only: bool) -> bool {
+        match expr {
+            HirExpr::Bool(_) => false,
+            HirExpr::BinOp {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if self.extract_compile_var_in_env(lhs, env).is_some()
+                    && !self.expr_may_read_unbound_var(rhs, env, action_only)
+                {
+                    return false;
+                }
+                if self.extract_compile_var_in_env(rhs, env).is_some()
+                    && !self.expr_may_read_unbound_var(lhs, env, action_only)
+                {
+                    return false;
+                }
+                self.expr_may_read_unbound_var(lhs, env, action_only)
+                    || self.expr_may_read_unbound_var(rhs, env, action_only)
+            }
+            HirExpr::BinOp {
+                op: BinOp::In,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if self.extract_compile_var_in_env(lhs, env).is_some()
+                    && !self.expr_may_read_unbound_var(rhs, env, action_only)
+                {
+                    return false;
+                }
+                self.expr_may_read_unbound_var(lhs, env, action_only)
+                    || self.expr_may_read_unbound_var(rhs, env, action_only)
+            }
+            HirExpr::Unchanged(inner, _) => !self.collect_static_unchanged_vars(
+                inner,
+                env,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut HashSet::new(),
+                0,
+            ),
+            HirExpr::Or(branches, _) => branches
+                .iter()
+                .any(|b| self.conj_item_may_unbound(b, env, action_only)),
+            HirExpr::And(items, _) => items
+                .iter()
+                .any(|it| self.conj_item_may_unbound(it, env, action_only)),
+            HirExpr::If {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => {
+                self.expr_may_read_unbound_var(cond, env, action_only)
+                    || self.conj_item_may_unbound(then_br, env, action_only)
+                    || self.conj_item_may_unbound(else_br, env, action_only)
+            }
+            HirExpr::Implies(lhs, rhs, _) => {
+                self.expr_may_read_unbound_var(lhs, env, action_only)
+                    || self.conj_item_may_unbound(rhs, env, action_only)
+            }
+            HirExpr::Exists { binders, body, .. } | HirExpr::Forall { binders, body, .. } => {
+                let mut child_env = env.clone();
+                for b in binders {
+                    if self.expr_may_read_unbound_var(&b.set, &child_env, action_only) {
+                        return true;
+                    }
+                    let mut locs = HashSet::new();
+                    push_pattern_local_set(&b.pattern, &mut locs);
+                    for lid in locs {
+                        child_env.bind_aval(lid, "_".to_owned());
+                    }
+                }
+                self.conj_item_may_unbound(body, &child_env, action_only)
+            }
+            _ => self.expr_may_read_unbound_var(expr, env, action_only),
+        }
+    }
+
+    fn emit_act_conj_compiled_fallback(
+        &mut self,
+        items: &'a [HirExpr],
+        env: &LocalEnv,
+        cont_body: &str,
+        indent: &str,
+    ) {
+        let sf = self.fresh_tmp("_csf");
+        let r = self.fresh_tmp("_cr");
+        let _ = writeln!(self.out, "{indent}let {sf} = solver.action_frozen;");
+        let _ = writeln!(self.out, "{indent}solver.action_frozen = true;");
+        let _ = writeln!(self.out, "{indent}let {r} = solve_conj_compiled(");
+        let _ = writeln!(self.out, "{indent}    solver,");
+        let _ = writeln!(self.out, "{indent}    {},", items.len());
+        let _ = writeln!(self.out, "{indent}    &|_cidx, solver, _ccont| {{");
+        let _ = writeln!(self.out, "{indent}        let eval = solver.eval;");
+        let _ = writeln!(self.out, "{indent}        let ctx = solver.ctx;");
+        let _ = writeln!(self.out, "{indent}        let bump = solver.bump;");
+        let _ = writeln!(self.out, "{indent}        let _ = (eval, ctx, bump);");
+        let _ = writeln!(self.out, "{indent}        match _cidx {{");
+        let mut base_fb_env = env.clone();
+        base_fb_env.hoists.clear();
+        base_fb_env.memo0_hoists.clear();
+        base_fb_env.func_entry_vals.clear();
+        for (i, item) in items.iter().enumerate() {
+            let _ = writeln!(self.out, "{indent}            {i} => {{");
+            let mut item_env = base_fb_env.clone();
+            self.emit_act_expr_inner(
+                item,
+                &mut item_env,
+                "_ccont(solver)",
+                &format!("{indent}                "),
+            );
+            let _ = writeln!(self.out, "{indent}            }}");
+        }
+        let _ = writeln!(self.out, "{indent}            _ => unreachable!(),");
+        let _ = writeln!(self.out, "{indent}        }}");
+        let _ = writeln!(self.out, "{indent}    }},");
+        let _ = writeln!(self.out, "{indent}    &mut |solver| {{");
+        let _ = writeln!(self.out, "{indent}        let eval = solver.eval;");
+        let _ = writeln!(self.out, "{indent}        let ctx = solver.ctx;");
+        let _ = writeln!(self.out, "{indent}        let bump = solver.bump;");
+        let _ = writeln!(self.out, "{indent}        let _ = (eval, ctx, bump);");
+        let _ = writeln!(self.out, "{indent}        {cont_body}");
+        let _ = writeln!(self.out, "{indent}    }},");
+        let _ = writeln!(self.out, "{indent});");
+        let _ = writeln!(self.out, "{indent}solver.action_frozen = {sf};");
+        let _ = writeln!(self.out, "{indent}{r}");
+    }
+
     fn op_can_resolve_to_var_alias(&self, op: OpId) -> bool {
         self.has_op_var_alias
             && self
@@ -13246,6 +23568,8 @@ impl {sname} {{
             | HirExpr::Implies(..)
             | HirExpr::Case { .. }
             | HirExpr::Let { .. }
+            | HirExpr::EnabledScope { .. }
+            | HirExpr::ActionCompose(..)
             | HirExpr::LocalCall { .. } => false,
             HirExpr::BinOp {
                 op: BinOp::In, lhs, ..
@@ -13265,21 +23589,49 @@ impl {sname} {{
     }
 
     fn expr_may_bind_vars(&self, expr: &HirExpr, env: &LocalEnv) -> bool {
-        self.expr_may_bind_vars_inner(expr, env, 0)
+        let mut memo = HashMap::new();
+        let mut next_scope = 1usize;
+        self.expr_may_bind_vars_memo(expr, env, 0, 0, &mut next_scope, &mut memo)
     }
 
     fn expr_may_bind_vars_inner(&self, expr: &HirExpr, env: &LocalEnv, depth: usize) -> bool {
+        let mut memo = HashMap::new();
+        let mut next_scope = 1usize;
+        self.expr_may_bind_vars_memo(expr, env, depth, 0, &mut next_scope, &mut memo)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn expr_may_bind_vars_memo(
+        &self,
+        expr: &HirExpr,
+        env: &LocalEnv,
+        depth: usize,
+        scope_id: usize,
+        next_scope: &mut usize,
+        memo: &mut HashMap<(*const HirExpr, usize), bool>,
+    ) -> bool {
         if depth > 64 {
             return true;
         }
-        match expr {
-            HirExpr::Prime(_, _) | HirExpr::Unchanged(_, _) | HirExpr::LocalCall { .. } => true,
+        let key = (std::ptr::from_ref::<HirExpr>(expr), scope_id);
+        if let Some(&cached) = memo.get(&key) {
+            return cached;
+        }
+        let res = match expr {
+            HirExpr::Prime(_, _)
+            | HirExpr::Unchanged(_, _)
+            | HirExpr::EnabledScope { .. }
+            | HirExpr::ActionCompose(..)
+            | HirExpr::LocalCall { .. } => true,
+            HirExpr::EnabledVar { unprimed, .. } => {
+                self.expr_may_bind_vars_memo(unprimed, env, depth + 1, scope_id, next_scope, memo)
+            }
             HirExpr::LocalVar { local, .. } => match env.bindings.get(local) {
                 Some(LocalVarRepr::FastValExpr(_)) => true,
                 Some(LocalVarRepr::LazyHelper { body_ptr, .. }) => {
                     // SAFETY: `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
                     let inner = unsafe { &**body_ptr };
-                    self.expr_may_bind_vars_inner(inner, env, depth + 1)
+                    self.expr_may_bind_vars_memo(inner, env, depth + 1, scope_id, next_scope, memo)
                 }
                 _ => false,
             },
@@ -13299,14 +23651,26 @@ impl {sname} {{
                 self.analysis.can_bind_fast_act[idx]
                     || self.op_side_effect_or_overridable[idx]
                     || self.analysis.op_has_cyclic_zero_ary_let[idx]
-                    || args
-                        .iter()
-                        .any(|a| self.expr_may_bind_vars_inner(a, env, depth + 1))
+                    || matches!(&self.spec.op(*op).body, OpBody::Expr(b) if self.expr_may_bind_vars_inner(b, &LocalEnv::new(), depth + 1))
+                    || args.iter().any(|a| {
+                        self.expr_may_bind_vars_memo(a, env, depth + 1, scope_id, next_scope, memo)
+                    })
             }
-            HirExpr::And(items, _) | HirExpr::Or(items, _) => items
-                .iter()
-                .any(|x| self.expr_may_bind_vars_inner(x, env, depth + 1)),
-            HirExpr::Exists { body, .. } => self.expr_may_bind_vars_inner(body, env, depth + 1),
+            HirExpr::FuncCtor { body, .. }
+            | HirExpr::RecFunc { body, .. }
+            | HirExpr::Exists { body, .. }
+            | HirExpr::Forall { body, .. } => {
+                self.expr_may_bind_vars_memo(body, env, depth + 1, scope_id, next_scope, memo)
+            }
+            HirExpr::FuncApp { func, args, .. } => {
+                self.expr_may_bind_vars_memo(func, env, depth + 1, scope_id, next_scope, memo)
+                    || args.iter().any(|a| {
+                        self.expr_may_bind_vars_memo(a, env, depth + 1, scope_id, next_scope, memo)
+                    })
+            }
+            HirExpr::And(items, _) | HirExpr::Or(items, _) => items.iter().any(|x| {
+                self.expr_may_bind_vars_memo(x, env, depth + 1, scope_id, next_scope, memo)
+            }),
             HirExpr::Let { defs, body, .. } => {
                 let mut inner_env = env.clone();
                 for d in defs {
@@ -13315,11 +23679,16 @@ impl {sname} {{
                             d.local,
                             LocalVarRepr::LazyHelper {
                                 cell: String::new(),
+                                primed_cell: String::new(),
                                 helper_fn: String::new(),
                                 captured_args: Vec::new(),
                                 memo_guard_in_pure: String::new(),
                                 memo_guard_in_act: String::new(),
                                 memo_flag: None,
+                                primed_memo_guard_in_pure: String::new(),
+                                primed_memo_guard_in_act: String::new(),
+                                primed_memo_flag: None,
+                                has_prime: false,
                                 thunk_cid: 0,
                                 body_ptr: std::ptr::from_ref::<HirExpr>(&d.body),
                                 is_pure_total: false,
@@ -13329,24 +23698,44 @@ impl {sname} {{
                         inner_env.bind_fastval(d.local, String::new());
                     }
                 }
-                self.expr_may_bind_vars_inner(body, &inner_env, depth + 1)
+                let child_scope = *next_scope;
+                *next_scope += 1;
+                self.expr_may_bind_vars_memo(
+                    body,
+                    &inner_env,
+                    depth + 1,
+                    child_scope,
+                    next_scope,
+                    memo,
+                )
             }
             HirExpr::If {
                 then_br, else_br, ..
             } => {
-                self.expr_may_bind_vars_inner(then_br, env, depth + 1)
-                    || self.expr_may_bind_vars_inner(else_br, env, depth + 1)
+                self.expr_may_bind_vars_memo(then_br, env, depth + 1, scope_id, next_scope, memo)
+                    || self.expr_may_bind_vars_memo(
+                        else_br,
+                        env,
+                        depth + 1,
+                        scope_id,
+                        next_scope,
+                        memo,
+                    )
             }
-            HirExpr::Implies(_, rhs, _) => self.expr_may_bind_vars_inner(rhs, env, depth + 1),
+            HirExpr::Implies(_, rhs, _) => {
+                self.expr_may_bind_vars_memo(rhs, env, depth + 1, scope_id, next_scope, memo)
+            }
             HirExpr::Case { arms, other, .. } => {
-                arms.iter()
-                    .any(|(_, b)| self.expr_may_bind_vars_inner(b, env, depth + 1))
-                    || other
-                        .as_ref()
-                        .is_some_and(|o| self.expr_may_bind_vars_inner(o, env, depth + 1))
+                arms.iter().any(|(_, b)| {
+                    self.expr_may_bind_vars_memo(b, env, depth + 1, scope_id, next_scope, memo)
+                }) || other.as_ref().is_some_and(|o| {
+                    self.expr_may_bind_vars_memo(o, env, depth + 1, scope_id, next_scope, memo)
+                })
             }
             _ => false,
-        }
+        };
+        memo.insert(key, res);
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13359,14 +23748,28 @@ impl {sname} {{
         cont_body: &str,
         elem_var: &str,
         extra_func_entry: Option<(PureFuncKey, PrimeScope, LocalId, String)>,
+        scoped_iter: bool,
         inner: &str,
     ) {
         let b = &binders[idx];
+        let can_restore_bump = env.can_restore_bump();
+        let bcp = can_restore_bump.then(|| self.fresh_tmp("_bcp"));
+        let ce = can_restore_bump.then(|| self.fresh_tmp("_ce"));
+        let ee = can_restore_bump.then(|| self.fresh_tmp("_ee"));
+        if let (Some(bcp), Some(ce), Some(ee)) = (&bcp, &ce, &ee) {
+            let _ = writeln!(self.out, "{inner}let {bcp} = bump.checkpoint();");
+            let _ = writeln!(self.out, "{inner}let {ce} = solver.cache_write_epoch();");
+            let _ = writeln!(self.out, "{inner}let {ee} = solver.emit_epoch();");
+        }
         let mk = self.fresh_tmp("_emk");
         let kr = self.fresh_tmp("_ekr");
         let _ = writeln!(self.out, "{inner}let {mk} = solver.mark();");
         let saved = env.clone();
-        self.emit_pattern_bind_local(&b.pattern, elem_var, b.span, env, inner);
+        if scoped_iter {
+            self.emit_pattern_bind_local_strict_cloned(&b.pattern, elem_var, b.span, env, inner);
+        } else {
+            self.emit_pattern_bind_local_strict(&b.pattern, elem_var, b.span, env, inner);
+        }
         if let Some((fkey, scope, lid, vv)) = extra_func_entry {
             env.bind_func_entry_val(fkey, scope, lid, vv);
         }
@@ -13382,7 +23785,122 @@ impl {sname} {{
         *env = saved;
         let _ = writeln!(self.out, "{inner}}})();");
         let _ = writeln!(self.out, "{inner}solver.rollback({mk});");
+        if let (Some(bcp), Some(ce), Some(ee)) = (&bcp, &ce, &ee) {
+            let _ = writeln!(
+                self.out,
+                "{inner}if {kr}.is_ok() && !bump.is_immortal() && solver.cache_write_epoch() == {ce} && solver.emit_epoch() == {ee} {{ unsafe {{ bump.restore({bcp}); }} }}"
+            );
+        }
         let _ = writeln!(self.out, "{inner}{kr}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_act_exists_cross_factors(
+        &mut self,
+        srcs: &[FlatCrossSrc<'a>],
+        f_idx: usize,
+        binders: &'a [Binder],
+        b_idx: usize,
+        body: &'a HirExpr,
+        env: &mut LocalEnv,
+        cont_body: &str,
+        indent: &str,
+    ) {
+        if f_idx == srcs.len() {
+            self.emit_act_exists(binders, b_idx + 1, body, env, cont_body, indent);
+            return;
+        }
+        match &srcs[f_idx] {
+            FlatCrossSrc::Range {
+                lid,
+                lo_var,
+                hi_var,
+            } => {
+                let keep_v = self.fresh_tmp("_cxk");
+                let nv = self.fresh_tmp("_cxn");
+                let ev = self.fresh_tmp("_cxe");
+                let mk = self.fresh_tmp("_cxmk");
+                let kr = self.fresh_tmp("_cxkr");
+                let _ = writeln!(self.out, "{indent}let mut {keep_v} = true;");
+                let _ = writeln!(self.out, "{indent}for {nv} in {lo_var}..={hi_var} {{");
+                let inner = format!("{indent}    ");
+                let _ = writeln!(self.out, "{inner}let {ev} = eistla_ir::AVal::int({nv});");
+                let _ = writeln!(self.out, "{inner}let {mk} = solver.mark();");
+                let saved = env.clone();
+                env.bind_aval(*lid, ev);
+                let _ = writeln!(self.out, "{inner}let {kr} = (|| -> EvalResult<bool> {{");
+                self.emit_act_exists_cross_factors(
+                    srcs,
+                    f_idx + 1,
+                    binders,
+                    b_idx,
+                    body,
+                    env,
+                    cont_body,
+                    &format!("{inner}    "),
+                );
+                *env = saved;
+                let _ = writeln!(self.out, "{inner}}})();");
+                let _ = writeln!(self.out, "{inner}solver.rollback({mk});");
+                let _ = writeln!(self.out, "{inner}if !{kr}? {{ {keep_v} = false; break; }}");
+                let _ = writeln!(self.out, "{indent}}}");
+                let _ = writeln!(self.out, "{indent}Ok({keep_v})");
+            }
+            FlatCrossSrc::Set { pat, set_var, span } => {
+                let sp = span_expr(*span);
+                let ee_v = self.fresh_tmp("_cxe");
+                let can_restore_bump = env.can_restore_bump();
+                let bcp = can_restore_bump.then(|| self.fresh_tmp("_bcp"));
+                let ce = can_restore_bump.then(|| self.fresh_tmp("_ce"));
+                let ee = can_restore_bump.then(|| self.fresh_tmp("_ee"));
+                let mk = self.fresh_tmp("_cxmk");
+                let kr = self.fresh_tmp("_cxkr");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}{set_var}.for_each_elem_scoped(ctx.shapes(), bump, {sp}, |_, {ee_v}| {{"
+                );
+                let inner = format!("{indent}    ");
+                if let (Some(bcp), Some(ce), Some(ee)) = (&bcp, &ce, &ee) {
+                    let _ = writeln!(self.out, "{inner}let {bcp} = bump.checkpoint();");
+                    let _ = writeln!(self.out, "{inner}let {ce} = solver.cache_write_epoch();");
+                    let _ = writeln!(self.out, "{inner}let {ee} = solver.emit_epoch();");
+                }
+                let _ = writeln!(self.out, "{inner}let {mk} = solver.mark();");
+                let saved = env.clone();
+                match pat {
+                    FlatActPat::Single(lid) => {
+                        let cv = self.fresh_tmp("_cl");
+                        let _ = writeln!(self.out, "{inner}let {cv} = {ee_v}.clone_in(bump);");
+                        env.bind_aval(*lid, cv);
+                    }
+                    FlatActPat::Borrowed(bpat) => {
+                        self.emit_pattern_bind_local_strict_cloned(bpat, &ee_v, *span, env, &inner);
+                    }
+                }
+                let _ = writeln!(self.out, "{inner}let {kr} = (|| -> EvalResult<bool> {{");
+                self.emit_act_exists_cross_factors(
+                    srcs,
+                    f_idx + 1,
+                    binders,
+                    b_idx,
+                    body,
+                    env,
+                    cont_body,
+                    &format!("{inner}    "),
+                );
+                *env = saved;
+                let _ = writeln!(self.out, "{inner}}})();");
+                let _ = writeln!(self.out, "{inner}solver.rollback({mk});");
+                if let (Some(bcp), Some(ce), Some(ee)) = (&bcp, &ce, &ee) {
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}if {kr}.is_ok() && !bump.is_immortal() && solver.cache_write_epoch() == {ce} && solver.emit_epoch() == {ee} {{ unsafe {{ bump.restore({bcp}); }} }}"
+                    );
+                }
+                let _ = writeln!(self.out, "{inner}{kr}");
+                let _ = writeln!(self.out, "{indent}}})");
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -13408,21 +23926,23 @@ impl {sname} {{
                 ..
             } = &*b.set
         {
-            let lo = self.emit_int_expr(
+            let lo = self.emit_int_expr_inner(
                 lhs,
                 env,
                 EvalMode::Action { in_prime: false },
                 "",
                 "solver.depth",
                 indent,
+                true,
             );
-            let hi = self.emit_int_expr(
+            let hi = self.emit_int_expr_inner(
                 rhs,
                 env,
                 EvalMode::Action { in_prime: false },
                 "",
                 "solver.depth",
                 indent,
+                true,
             );
             let keep_v = self.fresh_tmp("_exk");
             let nv = self.fresh_tmp("_en");
@@ -13452,6 +23972,91 @@ impl {sname} {{
             let _ = writeln!(self.out, "{indent}}}");
             let _ = writeln!(self.out, "{indent}Ok({keep_v})");
             return;
+        } else if matches!(
+            b.pattern,
+            BinderPattern::Tuple(_) | BinderPattern::NestedTuple(_)
+        ) && matches!(&*b.set, HirExpr::Cross(_, _))
+            && {
+                let mut flat = Vec::new();
+                flatten_act_cross_factors(&b.pattern, &b.set, &mut flat) && !flat.is_empty()
+            }
+        {
+            let mut flat = Vec::new();
+            flatten_act_cross_factors(&b.pattern, &b.set, &mut flat);
+            let mut srcs = Vec::with_capacity(flat.len());
+            let mut empty_conds = Vec::with_capacity(flat.len());
+            for (fpat, fexpr) in flat {
+                if let Some(lid) = fpat.as_single()
+                    && let HirExpr::BinOp {
+                        op: BinOp::Range,
+                        lhs,
+                        rhs,
+                        ..
+                    } = fexpr
+                {
+                    let lo_var = self.emit_int_expr_inner(
+                        lhs,
+                        env,
+                        EvalMode::Action { in_prime: false },
+                        "",
+                        "solver.depth",
+                        indent,
+                        true,
+                    );
+                    let hi_var = self.emit_int_expr_inner(
+                        rhs,
+                        env,
+                        EvalMode::Action { in_prime: false },
+                        "",
+                        "solver.depth",
+                        indent,
+                        true,
+                    );
+                    empty_conds.push(format!("({lo_var} > {hi_var})"));
+                    srcs.push(FlatCrossSrc::Range {
+                        lid,
+                        lo_var,
+                        hi_var,
+                    });
+                } else {
+                    let fsp = fexpr.span().unwrap_or(b.span);
+                    let set_var = self.emit_aval_expr(
+                        fexpr,
+                        env,
+                        EvalMode::Action { in_prime: false },
+                        "",
+                        "solver.depth",
+                        indent,
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{indent}{set_var}.ensure_is_set({})?;",
+                        span_expr(fsp)
+                    );
+                    empty_conds.push(format!("{set_var}.is_empty_set(ctx.shapes())"));
+                    srcs.push(FlatCrossSrc::Set {
+                        pat: fpat,
+                        set_var,
+                        span: fsp,
+                    });
+                }
+            }
+            let empty_expr = empty_conds.join(" || ");
+            let _ = writeln!(self.out, "{indent}if {empty_expr} {{");
+            let _ = writeln!(self.out, "{indent}    Ok(true)");
+            let _ = writeln!(self.out, "{indent}}} else {{");
+            self.emit_act_exists_cross_factors(
+                &srcs,
+                0,
+                binders,
+                idx,
+                body,
+                env,
+                cont_body,
+                &format!("{indent}    "),
+            );
+            let _ = writeln!(self.out, "{indent}}}");
+            return;
         } else if let BinderPattern::Single(lid) = b.pattern
             && let HirExpr::Domain(f_expr, _) = &*b.set
         {
@@ -13468,7 +24073,7 @@ impl {sname} {{
             let vv = self.fresh_tmp("_edv");
             let _ = writeln!(
                 self.out,
-                "{indent}{f_v}.for_each_entry(ctx.shapes(), {sp}, |{kv}, {vv}| {{"
+                "{indent}{f_v}.for_each_entry(ctx.shapes(), bump, {sp}, |{kv}, {vv}| {{"
             );
             let inner = format!("{indent}    ");
             let extra = self
@@ -13478,7 +24083,9 @@ impl {sname} {{
                     eval_mode_prime_scope(EvalMode::Action { in_prime: false })
                         .map(|scope| (fkey, scope, lid, vv))
                 });
-            self.emit_act_exists_loop_body(binders, idx, body, env, cont_body, &kv, extra, &inner);
+            self.emit_act_exists_loop_body(
+                binders, idx, body, env, cont_body, &kv, extra, false, &inner,
+            );
             let _ = writeln!(self.out, "{indent}}})");
             return;
         } else if let BinderPattern::Single(_) = b.pattern
@@ -13509,12 +24116,14 @@ impl {sname} {{
             let ee_v = self.fresh_tmp("_edu");
             let _ = writeln!(
                 self.out,
-                "{indent}{f_v}.for_each_domain_union_key({g_v}, ctx.shapes(), {}, {}, |{ee_v}| {{",
+                "{indent}{f_v}.for_each_domain_union_key({g_v}, ctx.shapes(), bump, {}, {}, |{ee_v}| {{",
                 span_expr(*f_sp),
                 span_expr(*g_sp)
             );
             let inner = format!("{indent}    ");
-            self.emit_act_exists_loop_body(binders, idx, body, env, cont_body, &ee_v, None, &inner);
+            self.emit_act_exists_loop_body(
+                binders, idx, body, env, cont_body, &ee_v, None, false, &inner,
+            );
             let _ = writeln!(self.out, "{indent}}})");
             return;
         } else if let HirExpr::Subset(base_expr, _) = &*b.set {
@@ -13533,7 +24142,9 @@ impl {sname} {{
                 "{indent}{base_v}.for_each_subset_fast(ctx.shapes(), bump, {sp}, |{ee_v}| {{"
             );
             let inner = format!("{indent}    ");
-            self.emit_act_exists_loop_body(binders, idx, body, env, cont_body, &ee_v, None, &inner);
+            self.emit_act_exists_loop_body(
+                binders, idx, body, env, cont_body, &ee_v, None, false, &inner,
+            );
             let _ = writeln!(self.out, "{indent}}})");
             return;
         }
@@ -13549,11 +24160,154 @@ impl {sname} {{
         let ee_v = self.fresh_tmp("_ee");
         let _ = writeln!(
             self.out,
-            "{indent}{set_v}.for_each_elem(ctx.shapes(), bump, {sp}, |{ee_v}| {{"
+            "{indent}{set_v}.for_each_elem_scoped(ctx.shapes(), bump, {sp}, |_, {ee_v}| {{"
         );
         let inner = format!("{indent}    ");
-        self.emit_act_exists_loop_body(binders, idx, body, env, cont_body, &ee_v, None, &inner);
+        self.emit_act_exists_loop_body(
+            binders, idx, body, env, cont_body, &ee_v, None, true, &inner,
+        );
         let _ = writeln!(self.out, "{indent}}})");
+    }
+
+    fn emit_act_forall(
+        &mut self,
+        binders: &'a [Binder],
+        idx: usize,
+        body: &'a HirExpr,
+        env: &mut LocalEnv,
+        cont_body: &str,
+        indent: &str,
+    ) {
+        if idx >= binders.len() {
+            self.emit_act_expr_inner(body, env, cont_body, indent);
+            return;
+        }
+        let fr_v = self.fresh_tmp("_fa_fr");
+        let sc_v = self.fresh_tmp("_fa_sc");
+        let be_v = self.fresh_tmp("_fa_be");
+        let _ = writeln!(self.out, "{indent}solve_forall_compiled(");
+        let _ = writeln!(self.out, "{indent}    solver,");
+        let _ = writeln!(
+            self.out,
+            "{indent}    &mut |solver, {fr_v}, {sc_v}, {be_v}| {{"
+        );
+        let mut child_env = env.clone();
+        child_env.hoists.clear();
+        child_env.memo0_hoists.clear();
+        child_env.func_entry_vals.clear();
+        self.emit_act_forall_frontier(
+            binders,
+            idx,
+            body,
+            &mut child_env,
+            &fr_v,
+            &sc_v,
+            &be_v,
+            &format!("{indent}        "),
+        );
+        let _ = writeln!(self.out, "{indent}    }},");
+        let _ = writeln!(self.out, "{indent}    &mut |solver| {{");
+        let inner_i = format!("{indent}        ");
+        let _ = writeln!(self.out, "{inner_i}let eval = solver.eval;");
+        let _ = writeln!(self.out, "{inner_i}let ctx = solver.ctx;");
+        let _ = writeln!(self.out, "{inner_i}let bump = solver.bump;");
+        let _ = writeln!(self.out, "{inner_i}let _ = (eval, ctx, bump);");
+        let _ = writeln!(self.out, "{inner_i}{cont_body}");
+        let _ = writeln!(self.out, "{indent}    }},");
+        let _ = writeln!(self.out, "{indent})");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_act_forall_frontier(
+        &mut self,
+        binders: &'a [Binder],
+        idx: usize,
+        body: &'a HirExpr,
+        env: &mut LocalEnv,
+        fr_v: &str,
+        sc_v: &str,
+        be_v: &str,
+        indent: &str,
+    ) {
+        if idx == binders.len() {
+            let cont_v = self.fresh_tmp("_fa_leaf_cont");
+            let _ = writeln!(
+                self.out,
+                "{indent}solve_forall_frontier_leaf(solver, {fr_v}, {sc_v}, {be_v}, &mut |solver, {cont_v}| {{"
+            );
+            let inner_i = format!("{indent}    ");
+            let _ = writeln!(self.out, "{inner_i}let eval = solver.eval;");
+            let _ = writeln!(self.out, "{inner_i}let ctx = solver.ctx;");
+            let _ = writeln!(self.out, "{inner_i}let bump = solver.bump;");
+            let _ = writeln!(self.out, "{inner_i}let _ = (eval, ctx, bump);");
+            let next_cont = format!("{cont_v}(solver)");
+            self.emit_act_expr_inner(body, &mut env.clone(), &next_cont, &inner_i);
+            let _ = writeln!(self.out, "{indent}}})");
+            return;
+        }
+        let b = &binders[idx];
+        let sp = span_expr(b.span);
+        let can_restore = env.can_restore_bump();
+        let elem_v = self.fresh_tmp("_fa_elem");
+        let nfr_v = self.fresh_tmp("_fa_fr");
+        let nsc_v = self.fresh_tmp("_fa_sc");
+        let nbe_v = self.fresh_tmp("_fa_be");
+        let _ = writeln!(self.out, "{indent}solve_forall_frontier_step(");
+        let _ = writeln!(self.out, "{indent}    solver,");
+        let _ = writeln!(self.out, "{indent}    {idx},");
+        let _ = writeln!(self.out, "{indent}    {can_restore},");
+        let _ = writeln!(self.out, "{indent}    {sp},");
+        let _ = writeln!(self.out, "{indent}    {fr_v},");
+        let _ = writeln!(self.out, "{indent}    {sc_v},");
+        let _ = writeln!(self.out, "{indent}    {be_v},");
+        let _ = writeln!(self.out, "{indent}    &mut |solver| {{");
+        let eval_i = format!("{indent}        ");
+        let _ = writeln!(self.out, "{eval_i}let eval = solver.eval;");
+        let _ = writeln!(self.out, "{eval_i}let ctx = solver.ctx;");
+        let _ = writeln!(self.out, "{eval_i}let bump = solver.bump;");
+        let _ = writeln!(self.out, "{eval_i}let _ = (eval, ctx, bump);");
+        let set_v = self.emit_aval_expr(
+            &b.set,
+            &mut env.clone(),
+            EvalMode::Action { in_prime: false },
+            "",
+            "solver.depth",
+            &eval_i,
+        );
+        let _ = writeln!(self.out, "{eval_i}Ok({set_v})");
+        let _ = writeln!(self.out, "{indent}    }},");
+        let _ = writeln!(
+            self.out,
+            "{indent}    &mut |solver, {elem_v}, {nfr_v}, {nsc_v}, {nbe_v}| {{"
+        );
+        let inner_i = format!("{indent}        ");
+        let _ = writeln!(self.out, "{inner_i}let eval = solver.eval;");
+        let _ = writeln!(self.out, "{inner_i}let ctx = solver.ctx;");
+        let _ = writeln!(self.out, "{inner_i}let bump = solver.bump;");
+        let _ = writeln!(self.out, "{inner_i}let _ = (eval, ctx, bump);");
+        let mut child_env = env.clone();
+        child_env.hoists.clear();
+        child_env.memo0_hoists.clear();
+        child_env.func_entry_vals.clear();
+        self.emit_pattern_bind_local_strict_cloned(
+            &b.pattern,
+            &elem_v,
+            b.span,
+            &mut child_env,
+            &inner_i,
+        );
+        self.emit_act_forall_frontier(
+            binders,
+            idx + 1,
+            body,
+            &mut child_env,
+            &nfr_v,
+            &nsc_v,
+            &nbe_v,
+            &inner_i,
+        );
+        let _ = writeln!(self.out, "{indent}    }},");
+        let _ = writeln!(self.out, "{indent})");
     }
 
     fn emit_unchanged_ops_precheck(&mut self, expr: &HirExpr, env: &LocalEnv, indent: &str) {
@@ -13603,11 +24357,12 @@ impl {sname} {{
                 .map(|vid| format!("VarId({})", vid.0))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let sp = span_expr(span);
             if checked_ops.is_empty() {
                 if !flat.is_empty() {
                     let _ = writeln!(
                         self.out,
-                        "{indent}if !solver.unchanged_vars(&[{vars_slice}]) {{ {out_ok} = false; }}"
+                        "{indent}if !solver.unchanged_vars(&[{vars_slice}], {sp})? {{ {out_ok} = false; }}"
                     );
                 }
             } else {
@@ -13620,7 +24375,7 @@ impl {sname} {{
                 if !flat.is_empty() {
                     let _ = writeln!(
                         self.out,
-                        "{indent}    if !solver.unchanged_vars(&[{vars_slice}]) {{ {out_ok} = false; }}"
+                        "{indent}    if !solver.unchanged_vars(&[{vars_slice}], {sp})? {{ {out_ok} = false; }}"
                     );
                 }
                 let _ = writeln!(self.out, "{indent}}} else {{");
@@ -13657,10 +24412,9 @@ impl {sname} {{
                             "solver.depth",
                             &inner,
                         );
-                        let sp = span_expr(span);
                         let _ = writeln!(
                             self.out,
-                            "{inner}{out_ok} = {cur}.tla_eq({nxt}, ctx.shapes(), {sp})?;"
+                            "{inner}{out_ok} = {cur}.tla_expr_eq({nxt}, ctx.shapes(), {sp})?;"
                         );
                     }
                 }
@@ -13669,10 +24423,114 @@ impl {sname} {{
             return;
         }
         match expr {
+            HirExpr::EnabledVar {
+                scope_id,
+                slot,
+                unprimed,
+                span,
+            } => {
+                self.emit_unchanged_ops_precheck(expr, env, indent);
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {out_ok} = if solver.enabled_scope_id == Some({scope_id}u32) {{"
+                );
+                let inner_i = format!("{indent}    ");
+                let cur = self.emit_aval_expr(
+                    expr,
+                    env,
+                    EvalMode::Action { in_prime: false },
+                    "",
+                    "solver.depth",
+                    &inner_i,
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}solver.unchanged_enabled_slot({slot}u16, {cur}, {})?",
+                    span_expr(*span)
+                );
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                let fb_ok = self.fresh_tmp("_uok_fb");
+                self.emit_act_unchanged(unprimed, *span, &fb_ok, env, &inner_i);
+                let _ = writeln!(self.out, "{inner_i}{fb_ok}");
+                let _ = writeln!(self.out, "{indent}}};");
+            }
             HirExpr::Tuple(items, tsp) => {
                 self.emit_unchanged_ops_precheck(expr, env, indent);
                 let _ = writeln!(self.out, "{indent}let mut {out_ok} = true;");
                 self.emit_act_unchanged_tuple(items, *tsp, out_ok, env, indent);
+            }
+            HirExpr::LocalVar { local, .. }
+                if matches!(env.bindings.get(local), Some(LocalVarRepr::FastValExpr(_))) =>
+            {
+                let Some(LocalVarRepr::FastValExpr(fv_expr)) = env.bindings.get(local).cloned()
+                else {
+                    unreachable!();
+                };
+                self.emit_unchanged_ops_precheck(expr, env, indent);
+                let inner_i = format!("{indent}    ");
+                let _ = writeln!(
+                    self.out,
+                    "{indent}let {out_ok} = if let FastVal::Thunk {{ id: _tid, captured: _tcap, in_prime: false, enabled_scope_id: _tes, .. }} = {fv_expr} {{"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}let _saved_es = solver.enabled_scope_id; solver.enabled_scope_id = _tes;"
+                );
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}let _ft = eval.fast_thunk_unchanged(solver, _tid, _tcap, solver.depth)?;"
+                );
+                let _ = writeln!(self.out, "{inner_i}solver.enabled_scope_id = _saved_es;");
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}if let Some(_ok) = _ft {{ _ok }} else {{"
+                );
+                let inner2 = format!("{inner_i}    ");
+                let cur = self.emit_aval_expr(
+                    expr,
+                    env,
+                    EvalMode::Action { in_prime: false },
+                    "",
+                    "solver.depth",
+                    &inner2,
+                );
+                let nxt = self.emit_aval_expr(
+                    expr,
+                    env,
+                    EvalMode::Action { in_prime: true },
+                    "",
+                    "solver.depth",
+                    &inner2,
+                );
+                let sp = span_expr(span);
+                let _ = writeln!(
+                    self.out,
+                    "{inner2}{cur}.tla_expr_eq({nxt}, ctx.shapes(), {sp})?"
+                );
+                let _ = writeln!(self.out, "{inner_i}}}");
+                let _ = writeln!(self.out, "{indent}}} else {{");
+                let cur = self.emit_aval_expr(
+                    expr,
+                    env,
+                    EvalMode::Action { in_prime: false },
+                    "",
+                    "solver.depth",
+                    &inner_i,
+                );
+                let nxt = self.emit_aval_expr(
+                    expr,
+                    env,
+                    EvalMode::Action { in_prime: true },
+                    "",
+                    "solver.depth",
+                    &inner_i,
+                );
+                let sp = span_expr(span);
+                let _ = writeln!(
+                    self.out,
+                    "{inner_i}{cur}.tla_expr_eq({nxt}, ctx.shapes(), {sp})?"
+                );
+                let _ = writeln!(self.out, "{indent}}};");
             }
             HirExpr::OpCall { op, args, span } if args.is_empty() => {
                 let _ = writeln!(
@@ -13703,7 +24561,7 @@ impl {sname} {{
                 let sp = span_expr(span);
                 let _ = writeln!(
                     self.out,
-                    "{indent}let {out_ok} = {cur}.tla_eq({nxt}, ctx.shapes(), {sp})?;"
+                    "{indent}let {out_ok} = {cur}.tla_expr_eq({nxt}, ctx.shapes(), {sp})?;"
                 );
             }
         }
@@ -13717,18 +24575,215 @@ impl {sname} {{
         env: &mut LocalEnv,
         indent: &str,
     ) {
-        for it in items {
+        if items.len() <= 1 {
+            for it in items {
+                let sub_ok = self.fresh_tmp("_uok");
+                let _ = writeln!(self.out, "{indent}if {out_ok} {{");
+                let inner = format!("{indent}    ");
+                self.emit_act_unchanged(
+                    it,
+                    it.span().unwrap_or(fallback_span),
+                    &sub_ok,
+                    env,
+                    &inner,
+                );
+                let _ = writeln!(self.out, "{inner}if !{sub_ok} {{ {out_ok} = false; }}");
+                let _ = writeln!(self.out, "{indent}}}");
+            }
+            return;
+        }
+        let pend = self.fresh_tmp("_upend");
+        let next_pend = self.fresh_tmp("_unext");
+        let prog = self.fresh_tmp("_uprog");
+        let last_err = self.fresh_tmp("_ulerr");
+        let uidx = self.fresh_tmp("_uidx");
+        let umk = self.fresh_tmp("_umk");
+        let ures = self.fresh_tmp("_ures");
+        let _ = writeln!(
+            self.out,
+            "{indent}let mut {pend}: Vec<usize> = (0..{}).collect();",
+            items.len()
+        );
+        let _ = writeln!(self.out, "{indent}if {out_ok} {{");
+        let loop_i = format!("{indent}    ");
+        let _ = writeln!(self.out, "{loop_i}loop {{");
+        let body_i = format!("{loop_i}    ");
+        let _ = writeln!(
+            self.out,
+            "{body_i}let mut {next_pend}: Vec<usize> = Vec::new();"
+        );
+        let _ = writeln!(self.out, "{body_i}let mut {prog} = false;");
+        let _ = writeln!(
+            self.out,
+            "{body_i}let mut {last_err}: Option<EvalError> = None;"
+        );
+        let _ = writeln!(self.out, "{body_i}for &{uidx} in &{pend} {{");
+        let for_i = format!("{body_i}    ");
+        let _ = writeln!(self.out, "{for_i}let {umk} = solver.mark();");
+        let _ = writeln!(self.out, "{for_i}let {ures}: EvalResult<bool> = (|| {{");
+        let fn_i = format!("{for_i}    ");
+        let _ = writeln!(self.out, "{fn_i}match {uidx} {{");
+        let arm_i = format!("{fn_i}    ");
+        let mut base_env = env.clone();
+        base_env.hoists.clear();
+        base_env.memo0_hoists.clear();
+        base_env.func_entry_vals.clear();
+        for (i, it) in items.iter().enumerate() {
             let sub_ok = self.fresh_tmp("_uok");
-            let _ = writeln!(self.out, "{indent}if {out_ok} {{");
-            let inner = format!("{indent}    ");
-            self.emit_act_unchanged(it, it.span().unwrap_or(fallback_span), &sub_ok, env, &inner);
-            let _ = writeln!(self.out, "{inner}if !{sub_ok} {{ {out_ok} = false; }}");
-            let _ = writeln!(self.out, "{indent}}}");
+            let _ = writeln!(self.out, "{arm_i}{i} => {{");
+            let sub_i = format!("{arm_i}    ");
+            let mut item_env = base_env.clone();
+            self.emit_act_unchanged(
+                it,
+                it.span().unwrap_or(fallback_span),
+                &sub_ok,
+                &mut item_env,
+                &sub_i,
+            );
+            let _ = writeln!(self.out, "{sub_i}Ok({sub_ok})");
+            let _ = writeln!(self.out, "{arm_i}}}");
+        }
+        let _ = writeln!(self.out, "{arm_i}_ => unreachable!(),");
+        let _ = writeln!(self.out, "{fn_i}}}");
+        let _ = writeln!(self.out, "{for_i}}})();");
+        let _ = writeln!(self.out, "{for_i}match {ures} {{");
+        let _ = writeln!(self.out, "{for_i}    Ok(true) => {prog} = true,");
+        let _ = writeln!(
+            self.out,
+            "{for_i}    Ok(false) => {{ {out_ok} = false; break; }}"
+        );
+        let _ = writeln!(
+            self.out,
+            "{for_i}    Err(err) if matches!(err.kind, eistla_ir::EvalErrorKind::UnboundVar {{ .. }}) => {{"
+        );
+        let _ = writeln!(self.out, "{for_i}        solver.rollback({umk});");
+        let _ = writeln!(self.out, "{for_i}        {last_err} = Some(err);");
+        let _ = writeln!(self.out, "{for_i}        {next_pend}.push({uidx});");
+        let _ = writeln!(self.out, "{for_i}    }}");
+        let _ = writeln!(self.out, "{for_i}    Err(err) => return Err(err),");
+        let _ = writeln!(self.out, "{for_i}}}");
+        let _ = writeln!(self.out, "{body_i}}}");
+        let _ = writeln!(
+            self.out,
+            "{body_i}if !{out_ok} || {next_pend}.is_empty() {{ break; }}"
+        );
+        let _ = writeln!(
+            self.out,
+            "{body_i}if !{prog} {{ return Err({last_err}.expect(\"non-empty pending must record UnboundVar\")); }}"
+        );
+        let _ = writeln!(self.out, "{body_i}{pend} = {next_pend};");
+        let _ = writeln!(self.out, "{loop_i}}}");
+        let _ = writeln!(self.out, "{indent}}}");
+    }
+
+    fn compile_target_cond_bind(target: &CompileAssignTarget, is_prime: bool) -> (String, String) {
+        match target {
+            CompileAssignTarget::SpecVar(var) => {
+                let init_match = if is_prime {
+                    "!solver.is_init && solver.enabled_scope_id.is_none()"
+                } else {
+                    "solver.is_init && solver.enabled_scope_id.is_none()"
+                };
+                (
+                    format!("{init_match} && !solver.is_bound({})", var.0),
+                    format!("solver.bind_var(VarId({}), {{VAL}});", var.0),
+                )
+            }
+            CompileAssignTarget::EnabledSlot {
+                scope_id,
+                slot,
+                fallback,
+            } => {
+                if !is_prime {
+                    if let Some(fb) = fallback {
+                        let (fb_cond, fb_bind) = Self::compile_target_cond_bind(fb, false);
+                        return (
+                            format!(
+                                "solver.enabled_scope_id != Some({scope_id}u32) && ({fb_cond})"
+                            ),
+                            fb_bind,
+                        );
+                    }
+                    return (
+                        "false".to_owned(),
+                        format!("solver.bind_enabled_slot({slot}u16, {{VAL}});"),
+                    );
+                }
+                if let Some(fb) = fallback {
+                    let (fb_cond, fb_bind) = Self::compile_target_cond_bind(fb, true);
+                    (
+                        format!(
+                            "(!solver.is_init && if solver.enabled_scope_id == Some({scope_id}u32) {{ !solver.is_enabled_bound({slot}u16) }} else {{ {fb_cond} }})"
+                        ),
+                        format!(
+                            "if solver.enabled_scope_id == Some({scope_id}u32) {{ solver.bind_enabled_slot({slot}u16, {{VAL}}); }} else {{ {fb_bind} }}"
+                        ),
+                    )
+                } else {
+                    (
+                        format!(
+                            "!solver.is_init && solver.enabled_scope_id == Some({scope_id}u32) && !solver.is_enabled_bound({slot}u16)"
+                        ),
+                        format!("solver.bind_enabled_slot({slot}u16, {{VAL}});"),
+                    )
+                }
+            }
         }
     }
 
-    fn extract_compile_var_in_env(&self, expr: &HirExpr, env: &LocalEnv) -> Option<(VarId, bool)> {
+    fn extract_compile_var_in_env(
+        &self,
+        expr: &HirExpr,
+        env: &LocalEnv,
+    ) -> Option<(CompileAssignTarget, bool)> {
         self.extract_compile_var_in_env_inner(expr, env, 0)
+    }
+
+    fn extract_compile_prime_target_in_env_inner(
+        &self,
+        expr: &HirExpr,
+        env: &LocalEnv,
+        depth: usize,
+    ) -> Option<CompileAssignTarget> {
+        if depth > 64 {
+            return None;
+        }
+        match expr {
+            HirExpr::StateVar { var, .. } => Some(CompileAssignTarget::SpecVar(*var)),
+            HirExpr::EnabledVar {
+                scope_id,
+                slot,
+                unprimed,
+                ..
+            } => {
+                let fallback = self
+                    .extract_compile_prime_target_in_env_inner(unprimed, env, depth + 1)
+                    .map(Box::new);
+                Some(CompileAssignTarget::EnabledSlot {
+                    scope_id: *scope_id,
+                    slot: *slot,
+                    fallback,
+                })
+            }
+            HirExpr::OpCall { op, args, .. }
+                if args.is_empty() && !self.op_side_effect_or_overridable[usize::from(op.0)] =>
+            {
+                let OpBody::Expr(inner) = &self.spec.op(*op).body else {
+                    return None;
+                };
+                self.extract_compile_prime_target_in_env_inner(inner, &LocalEnv::new(), depth + 1)
+            }
+            HirExpr::LocalVar { local, .. } => {
+                let Some(LocalVarRepr::LazyHelper { body_ptr, .. }) = env.bindings.get(local)
+                else {
+                    return None;
+                };
+                // SAFETY: every `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
+                let inner = unsafe { &**body_ptr };
+                self.extract_compile_prime_target_in_env_inner(inner, env, depth + 1)
+            }
+            _ => None,
+        }
     }
 
     fn extract_compile_var_in_env_inner(
@@ -13736,12 +24791,15 @@ impl {sname} {{
         expr: &HirExpr,
         env: &LocalEnv,
         depth: usize,
-    ) -> Option<(VarId, bool)> {
+    ) -> Option<(CompileAssignTarget, bool)> {
         if depth > 64 {
             return None;
         }
         match expr {
-            HirExpr::StateVar { var, .. } => Some((*var, false)),
+            HirExpr::StateVar { var, .. } => Some((CompileAssignTarget::SpecVar(*var), false)),
+            HirExpr::EnabledVar { unprimed, .. } => {
+                self.extract_compile_var_in_env_inner(unprimed, env, depth + 1)
+            }
             HirExpr::OpCall { op, args, .. }
                 if args.is_empty() && !self.op_side_effect_or_overridable[usize::from(op.0)] =>
             {
@@ -13759,12 +24817,9 @@ impl {sname} {{
                 let inner = unsafe { &**body_ptr };
                 self.extract_compile_var_in_env_inner(inner, env, depth + 1)
             }
-            HirExpr::Prime(inner, _) => {
-                match self.extract_compile_var_in_env_inner(inner, env, depth + 1) {
-                    Some((v, false)) => Some((v, true)),
-                    _ => None,
-                }
-            }
+            HirExpr::Prime(inner, _) => self
+                .extract_compile_prime_target_in_env_inner(inner, env, depth + 1)
+                .map(|t| (t, true)),
             _ => None,
         }
     }
@@ -13791,6 +24846,9 @@ impl {sname} {{
                     self.emit_dyn_assign_var_opt_inner(inner, env, true, depth + 1)
                 }
             }
+            HirExpr::EnabledVar { unprimed, .. } => {
+                self.emit_dyn_assign_var_opt_inner(unprimed, env, outer_prime, depth + 1)
+            }
             HirExpr::OpCall { op, args, .. }
                 if args.is_empty() && self.op_can_resolve_to_var_alias(*op) =>
             {
@@ -13808,11 +24866,11 @@ impl {sname} {{
                 Some(LocalVarRepr::FastValExpr(fv_expr)) => {
                     let body = if outer_prime {
                         format!(
-                            "match {fv_expr} {{ FastVal::Thunk {{ id: _tid, captured: _tcap, in_prime: false, .. }} => solver.eval.fast_thunk_var(_tid, _tcap, 0).and_then(|(_v, _ip)| if !_ip {{ Some((_v, true)) }} else {{ None }}), _ => None }}"
+                            "match {fv_expr} {{ FastVal::Thunk {{ id: _tid, captured: _tcap, in_prime: false, enabled_scope_id: None, .. }} => solver.eval.fast_thunk_var(_tid, _tcap, 0).and_then(|(_v, _ip)| if !_ip {{ Some((_v, true)) }} else {{ None }}), _ => None }}"
                         )
                     } else {
                         format!(
-                            "match {fv_expr} {{ FastVal::Thunk {{ id: _tid, captured: _tcap, in_prime: _tip, .. }} => solver.eval.fast_thunk_var(_tid, _tcap, 0).and_then(|(_v, _ip)| if _tip && _ip {{ None }} else {{ Some((_v, _tip || _ip)) }}), _ => None }}"
+                            "match {fv_expr} {{ FastVal::Thunk {{ id: _tid, captured: _tcap, in_prime: _tip, enabled_scope_id: None, .. }} => solver.eval.fast_thunk_var(_tid, _tcap, 0).and_then(|(_v, _ip)| if _tip && _ip {{ None }} else {{ Some((_v, _tip || _ip)) }}), _ => None }}"
                         )
                     };
                     Some(body)
@@ -13858,23 +24916,15 @@ impl {sname} {{
             return;
         };
         let inner = format!("{indent}    ");
-        let (val_expr, bind_code) = match head {
+        let (val_expr, bind_tmpl) = match head {
             EqBindSide::Static {
-                var,
+                target,
                 is_prime,
                 val_expr,
             } => {
-                let init_match = if *is_prime {
-                    "!solver.is_init"
-                } else {
-                    "solver.is_init"
-                };
-                let _ = writeln!(
-                    self.out,
-                    "{indent}if {init_match} && !solver.is_bound({}) {{",
-                    var.0
-                );
-                (*val_expr, format!("VarId({})", var.0))
+                let (cond, bind_tmpl) = Self::compile_target_cond_bind(target, *is_prime);
+                let _ = writeln!(self.out, "{indent}if {cond} {{");
+                (*val_expr, bind_tmpl)
             }
             EqBindSide::Dyn {
                 var_opt_expr,
@@ -13886,10 +24936,10 @@ impl {sname} {{
                     self.out,
                     "{indent}if let Some(({dv}, {dip})) = {var_opt_expr} && ({dip} != solver.is_init) && !solver.is_bound(usize::from({dv}.0)) {{"
                 );
-                (*val_expr, dv)
+                (*val_expr, format!("solver.bind_var({dv}, {{VAL}});"))
             }
         };
-        let vv = self.emit_aval_expr(
+        let vv_raw = self.emit_aval_expr(
             val_expr,
             env,
             EvalMode::Action { in_prime: false },
@@ -13897,10 +24947,17 @@ impl {sname} {{
             "solver.depth",
             &inner,
         );
+        let vv = self.fresh_tmp("_eqvc");
+        let sp = span_expr(span);
+        let _ = writeln!(
+            self.out,
+            "{inner}let {vv} = if {vv_raw}.has_lazy_set() {{ {vv_raw}.canonicalize_finite_lazy_sets(solver.bump, ctx.shapes(), {sp})? }} else {{ {vv_raw} }};"
+        );
         let mk = self.fresh_tmp("_eqmk");
         let res = self.fresh_tmp("_eqr");
         let _ = writeln!(self.out, "{inner}let {mk} = solver.mark();");
-        let _ = writeln!(self.out, "{inner}solver.bind_var({bind_code}, {vv});");
+        let bind_stmt = bind_tmpl.replace("{VAL}", &vv);
+        let _ = writeln!(self.out, "{inner}{bind_stmt}");
         let _ = writeln!(self.out, "{inner}let {res} = {{ {cont_body} }};");
         let _ = writeln!(self.out, "{inner}solver.rollback({mk});");
         let _ = writeln!(self.out, "{inner}{res}");
@@ -13973,16 +25030,6 @@ impl {sname} {{
         }
     }
 
-    fn emit_act_or_label(&mut self, item: &'a HirExpr, indent: &str) {
-        if let Some(op_id) = static_action_op_id(item) {
-            let _ = writeln!(
-                self.out,
-                "{indent}if !solver.is_init && solver.cur_action.is_none() {{ solver.cur_action = fast_op_name_span(ctx.resolve_op(OpId({}))); }}",
-                op_id.0
-            );
-        }
-    }
-
     fn analyze_let_memo_safety(&self, expr: &HirExpr, env: Option<&LocalEnv>) -> (bool, Vec<OpId>) {
         let mut has_prime = false;
         let mut overridable = Vec::new();
@@ -14035,7 +25082,11 @@ impl {sname} {{
             return;
         }
         match expr {
-            HirExpr::Prime(_, _) | HirExpr::Unchanged(_, _) | HirExpr::Enabled(_, _) => {
+            HirExpr::Prime(_, _)
+            | HirExpr::Unchanged(_, _)
+            | HirExpr::Enabled(_, _)
+            | HirExpr::EnabledScope { .. }
+            | HirExpr::ActionCompose(..) => {
                 *has_prime = true;
                 return;
             }
@@ -14168,23 +25219,28 @@ impl {sname} {{
         false
     }
 
-    fn fastval_memo_safe_expr(&self, expr_str: &str, mode: EvalMode) -> String {
+    fn fastval_memo_safe_expr(&self, expr_str: &str, mode: EvalMode, for_primed: bool) -> String {
         let ctx_expr = match mode {
             EvalMode::Pure { .. } => "ctx",
             EvalMode::Action { .. } => "solver.ctx",
+        };
+        let thunk_pat = if for_primed {
+            "FastVal::Thunk { memo: None, primed_memo: None, .. }"
+        } else {
+            "FastVal::Thunk { memo: None, .. }"
         };
         let unsafe_cids: Vec<String> = (0..self.closures.len())
             .filter(|&cid| self.closure_is_prime_unsafe(cid))
             .map(|cid| cid.to_string())
             .collect();
-        if unsafe_cids.is_empty() {
+        if for_primed || unsafe_cids.is_empty() {
             format!(
-                "match {expr_str} {{ FastVal::Thunk {{ memo: None, .. }} => false, FastVal::Callable(FastCallable::Op(_moid)) => {ctx_expr}.can_memo_arg(_moid, false), _ => true }}"
+                "match {expr_str} {{ {thunk_pat} => false, FastVal::Callable(FastCallable::Op(_moid)) => {ctx_expr}.can_memo_arg(_moid, {for_primed}), _ => true }}"
             )
         } else {
             let pat = unsafe_cids.join(" | ");
             format!(
-                "match {expr_str} {{ FastVal::Thunk {{ memo: None, .. }} => false, FastVal::Callable(FastCallable::Op(_moid)) => {ctx_expr}.can_memo_arg(_moid, false), FastVal::Callable(FastCallable::Closure {{ id: {pat}, .. }}) => false, _ => true }}"
+                "match {expr_str} {{ {thunk_pat} => false, FastVal::Callable(FastCallable::Op(_moid)) => {ctx_expr}.can_memo_arg(_moid, false), FastVal::Callable(FastCallable::Closure {{ id: {pat}, .. }}) => false, _ => true }}"
             )
         }
     }
@@ -14296,6 +25352,47 @@ impl {sname} {{
                     self.box_inv_targets
                         .push((op.id.0, sub_u16, format!("cgu_{bucket}::{fname}")));
                 }
+            }
+        }
+        for (idx, assume) in self.spec.assumes.iter().enumerate() {
+            if !expr_contains_temporal(&assume.expr)
+                && !crate::opt::expr_has_cyclic_zero_ary_let(&assume.expr)
+            {
+                let fname = format!("fast_assume_{idx}");
+                let bucket = Self::cgu_bucket(idx);
+                self.with_cgu_bucket(bucket, |this| {
+                    let _ = writeln!(
+                        this.out,
+                        "\n#[allow(clippy::too_many_arguments, clippy::too_many_lines, unused_variables, unused_mut)]"
+                    );
+                    let _ = writeln!(this.out, "pub(super) fn {fname}<'a>(");
+                    let _ = writeln!(this.out, "    eval: &{sname},");
+                    let _ = writeln!(this.out, "    ctx: &'a eistla_runtime::FastEvalCtx<'_>,");
+                    let _ = writeln!(this.out, "    bump: &'a eistla_ir::Bump,");
+                    let _ = writeln!(
+                        this.out,
+                        "    mut cache: Option<&mut eistla_runtime::StateCache<'_, 'a>>,"
+                    );
+                    let _ = writeln!(this.out, "    sv: &FastStateView<'_, 'a>,");
+                    let _ = writeln!(this.out, ") -> EvalResult<eistla_ir::AVal<'a>> {{");
+                    let _ = writeln!(this.out, "    let _ = (eval, ctx, bump, &mut cache, sv);");
+                    let mut env = LocalEnv::new();
+                    let res_v = this.emit_aval_expr(
+                        &assume.expr,
+                        &mut env,
+                        EvalMode::Pure {
+                            sv: "sv",
+                            in_prime: "false",
+                        },
+                        "cache.as_deref_mut()",
+                        "0usize",
+                        "    ",
+                    );
+                    let _ = writeln!(this.out, "    Ok({res_v})");
+                    let _ = writeln!(this.out, "}}");
+                });
+                self.assume_targets
+                    .push((idx, format!("cgu_{bucket}::{fname}")));
             }
         }
     }
@@ -14551,11 +25648,13 @@ impl {sname} {{
                     for (p, &a) in def.params.iter().zip(args.iter()) {{
                         let dl = match a {{
                             FastVal::Val(v) => FastDynLocal::Val(v),
-                            FastVal::Thunk {{ id, captured, memo, in_prime }} => FastDynLocal::FastThunk {{
+                            FastVal::Thunk {{ id, captured, memo, primed_memo, in_prime, enabled_scope_id }} => FastDynLocal::FastThunk {{
                                 id,
                                 captured,
                                 memo,
+                                primed_memo,
                                 in_prime,
+                                enabled_scope_id,
                             }},
                             FastVal::Callable(FastCallable::Op(op2)) => FastDynLocal::Call(FastDynCall::Op(op2)),
                             FastVal::Callable(FastCallable::Closure {{ id, captured }}) => {{
@@ -14563,6 +25662,14 @@ impl {sname} {{
                             }}
                         }};
                         locals.push((p.local, dl));
+                    }}
+                    if args.is_empty() && !def.is_recursive && def.level == OpLevel::Constant {{
+                        if let Some(cached) = ctx.cached_const_op_aval_runtime(resolved, bump)? {{
+                            return Ok(cached);
+                        }}
+                        let val = self.eval_hir_dyn(ctx, bump, cache, expr, sv, in_prime, &mut locals, depth + 1)
+                            .map_err(|err| err.with_frame(def.name.clone(), span))?;
+                        return ctx.cache_const_op_aval(resolved, val, bump);
                     }}
                     self.eval_hir_dyn(ctx, bump, cache, expr, sv, in_prime, &mut locals, depth + 1)
                         .map_err(|err| err.with_frame(def.name.clone(), span))
@@ -14643,7 +25750,7 @@ impl {sname} {{
                 for i in 0..n {
                     let _ = writeln!(
                         self.out,
-                        "                let _fa_{i} = match args[{i}] {{ FastVal::Val(v) => v, _ => {{ let (_ctx, _bump, _d) = (solver.ctx, solver.bump, solver.depth); let (_sv, _ca) = solver.split_sv_cache(); self.resolve_fast_val(_ctx, _bump, _ca, args[{i}], &_sv, false, span, _d)? }} }};"
+                        "                let _fa_{i} = match args[{i}] {{ FastVal::Val(v) => v, _ => {{ let (_ctx, _bump, _d) = (solver.ctx, solver.bump, solver.depth); let (_sv, _ca, _iv) = solver.split_sv_cache_and_init(); let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v)); self.resolve_fast_val(_ctx, _bump, _ca, args[{i}], &_sv, false, span, _d)? }} }};"
                     );
                 }
                 let _ = write!(self.out, "                {fname}(solver, ");
@@ -14667,7 +25774,8 @@ impl {sname} {{
                 {{
                     let (_ctx, _bump, _d) = (solver.ctx, solver.bump, solver.depth);
                     let _ok = {{
-                        let (_sv, _ca) = solver.split_sv_cache();
+                        let (_sv, _ca, _iv) = solver.split_sv_cache_and_init();
+                    let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                         self.dispatch_op_fast(_ctx, _bump, _ca, resolved, &_sv, false, args, span, _d)?.as_bool(span)?
                     }};
                     if _ok {{ cont(solver) }} else {{ Ok(true) }}
@@ -14708,11 +25816,13 @@ impl {sname} {{
                 for (p, &a) in def.params.iter().zip(args.iter()) {{
                     let dl = match a {{
                         FastVal::Val(v) => FastDynLocal::Val(v),
-                        FastVal::Thunk {{ id, captured, memo, in_prime }} => FastDynLocal::FastThunk {{
+                        FastVal::Thunk {{ id, captured, memo, primed_memo, in_prime, enabled_scope_id }} => FastDynLocal::FastThunk {{
                             id,
                             captured,
                             memo,
+                            primed_memo,
                             in_prime,
+                            enabled_scope_id,
                         }},
                         FastVal::Callable(FastCallable::Op(op2)) => FastDynLocal::Call(FastDynCall::Op(op2)),
                         FastVal::Callable(FastCallable::Closure {{ id, captured }}) => {{
@@ -14723,15 +25833,19 @@ impl {sname} {{
                 }}
                 let eval_ref = solver.eval;
                 let _saved_action = solver.cur_action;
+                let _saved_frozen = solver.action_frozen;
+                let mut _updated_solver_action = false;
                 if !solver.is_init
-                    && solver.cur_action.is_none()
+                    && !solver.action_frozen
                     && def.level == OpLevel::Action
-                    && !matches!(
-                        expr,
-                        HirExpr::Or(_, _) | HirExpr::And(_, _) | HirExpr::Exists {{ .. }}
-                    )
                 {{
                     solver.cur_action = fast_op_name_span(op);
+                    eistla_ir::set_tlc_solver_action(solver.cur_action.map(|(n, sp)| eistla_ir::TlcActionInfo {{
+                        name: n.to_owned(),
+                        span: Some(sp),
+                        context: None,
+                    }}));
+                    _updated_solver_action = true;
                 }}
                 let saved_depth = solver.depth;
                 solver.depth += 1;
@@ -14741,13 +25855,22 @@ impl {sname} {{
                 }};
                 let res = eval_ref.solve_hir_dyn(&mut st, expr, &mut |st2| cont(st2.solver));
                 st.solver.depth = saved_depth;
+                if _updated_solver_action {{
+                    eistla_ir::set_tlc_solver_action(_saved_action.map(|(n, sp)| eistla_ir::TlcActionInfo {{
+                        name: n.to_owned(),
+                        span: Some(sp),
+                        context: None,
+                    }}));
+                }}
                 st.solver.cur_action = _saved_action;
+                st.solver.action_frozen = _saved_frozen;
                 res.map_err(|err| err.with_frame(def.name.clone(), span))
             }}
             _ => {{
                 let (_ctx, _bump, _d) = (solver.ctx, solver.bump, solver.depth);
                 let _ok = {{
-                    let (_sv, _ca) = solver.split_sv_cache();
+                    let (_sv, _ca, _iv) = solver.split_sv_cache_and_init();
+                    let _ig = _iv.as_ref().map(|v| eistla_ir::TlcInitStateGuard::push(v));
                     self.dispatch_op_fast(_ctx, _bump, _ca, op, &_sv, false, args, span, _d)?
                         .as_bool(span)?
                 }};
@@ -14785,11 +25908,8 @@ impl eistla_runtime::FastSpecEvaluator for {sname} {{
         let _ = self.dispatch_act_fast(&mut solver, resolved, &[], span, &mut |s| {{
             if !s.all_bound() {{
                 return Err(EvalError::new(
-                    EvalErrorKind::EvalFailure {{
-                        message: format!(
-                            "Variable `{{}}` is not constrained by Init",
-                            s.first_unbound_name()
-                        ),
+                    EvalErrorKind::UnderspecifiedInit {{
+                        var: s.first_unbound_name().to_owned(),
                     }},
                     span,
                 ));
@@ -14810,15 +25930,13 @@ impl eistla_runtime::FastSpecEvaluator for {sname} {{
     ) -> EvalResult<()> {{
         let resolved = ctx.resolve_op(next_op);
         let span = self.spec.op(resolved).span;
+        let _solver_act_guard = eistla_ir::TlcSolverActionGuard::push(None);
         let mut solver = FastActSolver::new(self, ctx, bump, Some(cache), false, cur);
         let _ = self.dispatch_act_fast(&mut solver, resolved, &[], span, &mut |s| {{
             if !s.all_bound() {{
                 return Err(EvalError::new(
-                    EvalErrorKind::EvalFailure {{
-                        message: format!(
-                            "Variable `{{}}` is not completely specified by Next",
-                            s.first_unbound_name()
-                        ),
+                    EvalErrorKind::UnboundVar {{
+                        var: s.first_unbound_name().to_owned(),
                     }},
                     span,
                 ));
@@ -14861,9 +25979,172 @@ impl eistla_runtime::FastSpecEvaluator for {sname} {{
         next: Option<&[eistla_ir::AVal<'a>]>,
         in_prime: bool,
     ) -> EvalResult<eistla_ir::AVal<'a>> {{
+        match expr {{
+            HirExpr::Bool(b) => return Ok(eistla_ir::AVal::bool_val(*b)),
+            HirExpr::Int(n) => return Ok(eistla_ir::AVal::int(*n)),
+            HirExpr::Str(s) => return Ok(eistla_ir::AVal::str_id(*s)),
+            HirExpr::StateVar {{ var, span }} => {{
+                let sv = FastStateView::complete(cur, next);
+                return sv.get_var(&self.spec, *var, in_prime, *span);
+            }}
+            HirExpr::Prime(inner, _) => {{
+                if let HirExpr::StateVar {{ var, span }} = inner.as_ref() {{
+                    let sv = FastStateView::complete(cur, next);
+                    return sv.get_var(&self.spec, *var, true, *span);
+                }}
+            }}
+            HirExpr::OpCall {{ op, args, .. }} if args.is_empty() => {{
+                return self.eval_op_fast(ctx, bump, cache, *op, cur, next, in_prime, &[]);
+            }}
+            _ => {{}}
+        }}
         let sv = FastStateView::complete(cur, next);
         let mut locals = Vec::new();
         self.eval_hir_dyn(ctx, bump, cache, expr, &sv, in_prime, &mut locals, 0)
+    }}
+
+    fn supports_inline_expr_solvers(&self) -> bool {{
+        true
+    }}
+
+    fn generate_init_expr_fast<'a>(
+        &self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        bump: &'a eistla_ir::Bump,
+        expr: &HirExpr,
+        emit: &mut (dyn FnMut(&[eistla_ir::AVal<'a>]) -> EvalResult<bool> + '_),
+    ) -> EvalResult<()> {{
+        if let HirExpr::OpCall {{ op, args, .. }} = expr
+            && args.is_empty()
+        {{
+            return self.generate_init_fast(ctx, bump, *op, emit);
+        }}
+        let span = expr.span().unwrap_or_default();
+        let mut solver = FastActSolver::new(self, ctx, bump, None, true, &[]);
+        let mut st = FastDynActState {{
+            solver: &mut solver,
+            locals: Vec::new(),
+        }};
+        let _ = self.solve_hir_dyn(&mut st, expr, &mut |s| {{
+            if !s.solver.all_bound() {{
+                return Err(EvalError::new(
+                    EvalErrorKind::UnderspecifiedInit {{
+                        var: s.solver.first_unbound_name().to_owned(),
+                    }},
+                    span,
+                ));
+            }}
+            emit_solver_init_slice(s.solver, span, emit)
+        }})?;
+        Ok(())
+    }}
+
+    fn generate_next_expr_fast<'a>(
+        &self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        bump: &'a eistla_ir::Bump,
+        cache: &mut eistla_runtime::StateCache<'_, 'a>,
+        expr: &HirExpr,
+        cur: &[eistla_ir::AVal<'a>],
+        emit: &mut eistla_runtime::FastTransitionSink<'a, '_>,
+    ) -> EvalResult<()> {{
+        if let HirExpr::OpCall {{ op, args, .. }} = expr
+            && args.is_empty()
+        {{
+            return self.generate_next_fast(ctx, bump, cache, *op, cur, emit);
+        }}
+        let span = expr.span().unwrap_or_default();
+        let _solver_act_guard = eistla_ir::TlcSolverActionGuard::push(None);
+        let mut solver = FastActSolver::new(self, ctx, bump, Some(cache), false, cur);
+        let mut st = FastDynActState {{
+            solver: &mut solver,
+            locals: Vec::new(),
+        }};
+        let _ = self.solve_hir_dyn(&mut st, expr, &mut |s| {{
+            if !s.solver.all_bound() {{
+                return Err(EvalError::new(
+                    EvalErrorKind::UnboundVar {{
+                        var: s.solver.first_unbound_name().to_owned(),
+                    }},
+                    span,
+                ));
+            }}
+            let changed = s.solver.compute_changed_vars();
+            let (name, sp) = match s.solver.cur_action {{
+                Some((n, sp)) => (Some(n), Some(sp)),
+                None => (None, None),
+            }};
+            emit_solver_next_slice(s.solver, changed, name, sp, span, emit)
+        }})?;
+        Ok(())
+    }}
+
+    fn check_enabled_fast<'a>(
+        &self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        bump: &'a eistla_ir::Bump,
+        cache: Option<&mut eistla_runtime::StateCache<'_, 'a>>,
+        expr: &HirExpr,
+        cur: &[eistla_ir::AVal<'a>],
+    ) -> EvalResult<bool> {{
+        let _solver_act_guard = eistla_ir::TlcSolverActionGuard::push(None);
+        let mut solver = FastActSolver::new(self, ctx, bump, cache, false, cur);
+        let mut st = FastDynActState {{
+            solver: &mut solver,
+            locals: Vec::new(),
+        }};
+        let mut found = false;
+        let _ = self.solve_hir_dyn(&mut st, expr, &mut |_| {{
+            found = true;
+            Ok(false)
+        }})?;
+        Ok(found)
+    }}"#
+        );
+
+        let _ = writeln!(
+            self.out,
+            r#"
+    #[allow(unused_variables, unused_mut)]
+    fn eval_assume_fast<'a>(
+        &self,
+        ctx: &'a eistla_runtime::FastEvalCtx<'_>,
+        bump: &'a eistla_ir::Bump,
+        idx: usize,
+    ) -> EvalResult<bool> {{
+        let Some(assume) = self.spec.assumes.get(idx) else {{
+            return Err(EvalError::new(
+                EvalErrorKind::EvalFailure {{
+                    message: format!("ASSUME index {{idx}} out of range"),
+                }},
+                Span::default(),
+            ));
+        }};
+        let sv = FastStateView::complete(&[], None);
+        let val = match idx {{"#
+        );
+        for (idx, fname) in &self.assume_targets {
+            let _ = writeln!(
+                self.out,
+                "            {idx} => {fname}(self, ctx, bump, None, &sv)?,"
+            );
+        }
+        let _ = writeln!(
+            self.out,
+            r#"            _ => self.eval_expr_fast(ctx, bump, None, &assume.expr, &[], None, false)?,
+        }};
+        val.as_bool(assume.span).map_err(|err| {{
+            if matches!(err.kind, EvalErrorKind::TypeError {{ .. }}) {{
+                EvalError::new(
+                    EvalErrorKind::TypeError {{
+                        message: "ASSUME expression must evaluate to BOOLEAN".to_owned(),
+                    }},
+                    assume.span,
+                )
+            }} else {{
+                err
+            }}
+        }})
     }}"#
         );
 
@@ -14973,6 +26254,7 @@ fn emit_solver_init_slice<'r, 'c, 's, 'a>(
     _span: Span,
     emit: &mut (dyn FnMut(&[eistla_ir::AVal<'a>]) -> EvalResult<bool> + '_),
 ) -> EvalResult<bool> {{
+    solver.emit_epoch.set(solver.emit_epoch.get().wrapping_add(1));
     emit(&solver.partial)
 }}
 
@@ -14985,6 +26267,7 @@ fn emit_solver_next_slice<'r, 'c, 's, 'a>(
     _span: Span,
     emit: &mut eistla_runtime::FastTransitionSink<'a, '_>,
 ) -> EvalResult<bool> {{
+    solver.emit_epoch.set(solver.emit_epoch.get().wrapping_add(1));
     emit(&solver.partial, changed, name, sp)
 }}"
             );
@@ -15000,10 +26283,11 @@ fn emit_solver_init_slice<'r, 'c, 's, 'a>(
     let mut buf = Vec::with_capacity(solver.partial.len());
     for (idx, opt) in solver.partial.iter().enumerate() {{
         buf.push((*opt).ok_or_else(|| EvalError::new(
-            EvalErrorKind::UnboundVar {{ var: solver.eval.spec.vars[idx].name.clone() }},
+            EvalErrorKind::UnderspecifiedInit {{ var: solver.eval.spec.vars[idx].name.clone() }},
             span,
         ))?);
     }}
+    solver.emit_epoch.set(solver.emit_epoch.get().wrapping_add(1));
     emit(&buf)
 }}
 
@@ -15023,10 +26307,67 @@ fn emit_solver_next_slice<'r, 'c, 's, 'a>(
             span,
         ))?);
     }}
+    solver.emit_epoch.set(solver.emit_epoch.get().wrapping_add(1));
     emit(&buf, changed, name, sp)
 }}"
             );
         }
+    }
+}
+
+enum FlatActPat<'x> {
+    Single(LocalId),
+    Borrowed(&'x BinderPattern),
+}
+
+impl FlatActPat<'_> {
+    const fn as_single(&self) -> Option<LocalId> {
+        match self {
+            Self::Single(id) | Self::Borrowed(BinderPattern::Single(id)) => Some(*id),
+            Self::Borrowed(_) => None,
+        }
+    }
+}
+
+enum FlatCrossSrc<'x> {
+    Range {
+        lid: LocalId,
+        lo_var: String,
+        hi_var: String,
+    },
+    Set {
+        pat: FlatActPat<'x>,
+        set_var: String,
+        span: Span,
+    },
+}
+
+fn flatten_act_cross_factors<'x>(
+    pat: &'x BinderPattern,
+    expr: &'x HirExpr,
+    out: &mut Vec<(FlatActPat<'x>, &'x HirExpr)>,
+) -> bool {
+    let HirExpr::Cross(parts, _) = expr else {
+        return false;
+    };
+    match pat {
+        BinderPattern::Tuple(ids) if !ids.is_empty() && ids.len() == parts.len() => {
+            for (&id, pexpr) in ids.iter().zip(parts.iter()) {
+                out.push((FlatActPat::Single(id), pexpr));
+            }
+            true
+        }
+        BinderPattern::NestedTuple(sub_pats)
+            if !sub_pats.is_empty() && sub_pats.len() == parts.len() =>
+        {
+            for (sub_pat, pexpr) in sub_pats.iter().zip(parts.iter()) {
+                if !flatten_act_cross_factors(sub_pat, pexpr, out) {
+                    out.push((FlatActPat::Borrowed(sub_pat), pexpr));
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -15069,15 +26410,6 @@ fn collect_free_rec(
     visit_expr_children(expr, &mut |c| collect_free_rec(c, env, seen, work));
 }
 
-fn static_action_op_id(expr: &HirExpr) -> Option<OpId> {
-    match expr {
-        HirExpr::OpCall { op, .. } => Some(*op),
-        HirExpr::Exists { body, .. } | HirExpr::Let { body, .. } => static_action_op_id(body),
-        HirExpr::And(items, _) => items.iter().find_map(static_action_op_id),
-        _ => None,
-    }
-}
-
 #[derive(Clone)]
 enum FastSetLeaf {
     Small(SmallSetConst),
@@ -15093,9 +26425,19 @@ enum ArgEval {
     SkipUnused,
 }
 
+#[derive(Clone)]
+enum CompileAssignTarget {
+    SpecVar(VarId),
+    EnabledSlot {
+        scope_id: u32,
+        slot: u16,
+        fallback: Option<Box<CompileAssignTarget>>,
+    },
+}
+
 enum EqBindSide<'a> {
     Static {
-        var: VarId,
+        target: CompileAssignTarget,
         is_prime: bool,
         val_expr: &'a HirExpr,
     },
@@ -15141,18 +26483,29 @@ enum UncondLocalEval {
 }
 
 fn find_static_nested_prime_in_env(expr: &HirExpr, env: &LocalEnv) -> Option<Span> {
-    fn rec(expr: &HirExpr, env: &LocalEnv, visiting: &mut HashSet<LocalId>) -> Option<Span> {
+    fn rec(
+        expr: &HirExpr,
+        env: &LocalEnv,
+        visiting: &mut HashSet<LocalId>,
+        clean: &mut HashSet<LocalId>,
+    ) -> Option<Span> {
         match expr {
             HirExpr::Prime(_, sp) | HirExpr::Unchanged(_, sp) => Some(*sp),
-            HirExpr::Enabled(_, _) => None,
+            HirExpr::Enabled(_, _) | HirExpr::EnabledScope { .. } => None,
             HirExpr::LocalVar { local, .. } => {
+                if clean.contains(local) {
+                    return None;
+                }
                 if let Some(LocalVarRepr::LazyHelper { body_ptr, .. }) = env.bindings.get(local)
                     && visiting.insert(*local)
                 {
                     // SAFETY: every `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
                     let body = unsafe { &**body_ptr };
-                    let found = rec(body, env, visiting);
+                    let found = rec(body, env, visiting, clean);
                     visiting.remove(local);
+                    if found.is_none() {
+                        clean.insert(*local);
+                    }
                     found
                 } else {
                     None
@@ -15162,14 +26515,14 @@ fn find_static_nested_prime_in_env(expr: &HirExpr, env: &LocalEnv) -> Option<Spa
                 let mut found = None;
                 visit_expr_children(expr, &mut |c| {
                     if found.is_none() {
-                        found = rec(c, env, visiting);
+                        found = rec(c, env, visiting, clean);
                     }
                 });
                 found
             }
         }
     }
-    rec(expr, env, &mut HashSet::new())
+    rec(expr, env, &mut HashSet::new(), &mut HashSet::new())
 }
 
 fn collect_unchanged_0ary_ops_in_env(expr: &HirExpr, env: &LocalEnv, out: &mut Vec<(OpId, Span)>) {
@@ -15177,18 +26530,17 @@ fn collect_unchanged_0ary_ops_in_env(expr: &HirExpr, env: &LocalEnv, out: &mut V
         expr: &HirExpr,
         env: &LocalEnv,
         out: &mut Vec<(OpId, Span)>,
-        visiting: &mut HashSet<LocalId>,
+        visited: &mut HashSet<LocalId>,
     ) {
         match expr {
-            HirExpr::Enabled(_, _) => {}
+            HirExpr::Enabled(_, _) | HirExpr::EnabledScope { .. } => {}
             HirExpr::LocalVar { local, .. } => {
                 if let Some(LocalVarRepr::LazyHelper { body_ptr, .. }) = env.bindings.get(local)
-                    && visiting.insert(*local)
+                    && visited.insert(*local)
                 {
                     // SAFETY: every `LocalVarRepr::LazyHelper::body_ptr` points into `&'a CompiledSpec`.
                     let body = unsafe { &**body_ptr };
-                    rec(body, env, out, visiting);
-                    visiting.remove(local);
+                    rec(body, env, out, visited);
                 }
             }
             HirExpr::OpCall { op, args, span } => {
@@ -15196,13 +26548,19 @@ fn collect_unchanged_0ary_ops_in_env(expr: &HirExpr, env: &LocalEnv, out: &mut V
                     out.push((*op, *span));
                 }
                 for a in args {
-                    rec(a, env, out, visiting);
+                    rec(a, env, out, visited);
                 }
             }
-            _ => visit_expr_children(expr, &mut |c| rec(c, env, out, visiting)),
+            _ => visit_expr_children(expr, &mut |c| rec(c, env, out, visited)),
         }
     }
     rec(expr, env, out, &mut HashSet::new());
+}
+
+enum TreeConcrete {
+    StaticConcrete,
+    StaticLazy,
+    Runtime(String),
 }
 
 enum PreparedSetTree<'a> {
@@ -15306,13 +26664,19 @@ fn expr_contains_local_or_local_call(expr: &HirExpr) -> bool {
 
 fn expr_primes_or_enables_any_local(expr: &HirExpr) -> bool {
     let mut hit = match expr {
-        HirExpr::Prime(inner, _) | HirExpr::Unchanged(inner, _) | HirExpr::Enabled(inner, _) => {
-            expr_contains_local_or_local_call(inner)
-        }
+        HirExpr::Prime(inner, _)
+        | HirExpr::Unchanged(inner, _)
+        | HirExpr::Enabled(inner, _)
+        | HirExpr::EnabledScope { body: inner, .. } => expr_contains_local_or_local_call(inner),
         HirExpr::Always(..)
         | HirExpr::Eventually(..)
         | HirExpr::LeadsTo(..)
+        | HirExpr::WhilePlus(..)
+        | HirExpr::TempForall { .. }
+        | HirExpr::TempExists { .. }
+        | HirExpr::ActionCompose(..)
         | HirExpr::BoxAction { .. }
+        | HirExpr::AngleAction { .. }
         | HirExpr::WeakFairness { .. }
         | HirExpr::StrongFairness { .. } => expr_contains_local_or_local_call(expr),
         _ => false,
@@ -15414,6 +26778,47 @@ fn compute_huge_set_ctor_flags(spec: &CompiledSpec) -> Vec<bool> {
     flags
 }
 
+fn spec_uses_reals(spec: &CompiledSpec) -> bool {
+    fn has_reals(e: &HirExpr) -> bool {
+        let mut hit = matches!(
+            e,
+            HirExpr::Real(_, _)
+                | HirExpr::BuiltinSet(BuiltinSet::Real)
+                | HirExpr::BinOp {
+                    op: BinOp::RealDiv,
+                    ..
+                }
+                | HirExpr::Builtin {
+                    op: BuiltinOp::Infinity,
+                    ..
+                }
+        );
+        if !hit {
+            visit_expr_children(e, &mut |c| {
+                if !hit && has_reals(c) {
+                    hit = true;
+                }
+            });
+        }
+        hit
+    }
+    if !spec.extern_modules.is_empty() {
+        return true;
+    }
+    if spec
+        .module_std_mods
+        .iter()
+        .any(|mods| mods.iter().any(|m| m == "Reals" || m == "RealTime"))
+    {
+        return true;
+    }
+    spec.ops.iter().any(|op| match &op.body {
+        OpBody::Expr(e) => has_reals(e),
+        OpBody::Constant(_) => false,
+        OpBody::Extern(_) => true,
+    }) || spec.assumes.iter().any(|a| has_reals(&a.expr))
+}
+
 fn eval_const_int_hint(expr: &HirExpr, spec: &CompiledSpec, depth: u8) -> Option<i64> {
     if depth >= 4 {
         return None;
@@ -15493,7 +26898,11 @@ fn expr_contains_temporal(expr: &HirExpr) -> bool {
         HirExpr::Always(..)
             | HirExpr::Eventually(..)
             | HirExpr::LeadsTo(..)
+            | HirExpr::WhilePlus(..)
+            | HirExpr::TempForall { .. }
+            | HirExpr::TempExists { .. }
             | HirExpr::BoxAction { .. }
+            | HirExpr::AngleAction { .. }
             | HirExpr::WeakFairness { .. }
             | HirExpr::StrongFairness { .. }
     );
@@ -15511,7 +26920,49 @@ fn expr_has_direct_side_effect(expr: &HirExpr) -> bool {
     let mut bad = matches!(
         expr,
         HirExpr::Builtin {
-            op: BuiltinOp::Print | BuiltinOp::PrintT | BuiltinOp::Assert | BuiltinOp::RandomElement,
+            op: BuiltinOp::Print
+                | BuiltinOp::PrintT
+                | BuiltinOp::Assert
+                | BuiltinOp::AssertEq
+                | BuiltinOp::AssertError
+                | BuiltinOp::TLCModelValue
+                | BuiltinOp::RandomElement
+                | BuiltinOp::RandomSubset
+                | BuiltinOp::RandomSetOfSubsets
+                | BuiltinOp::TestRandomSetOfSubsets
+                | BuiltinOp::JavaTime
+                | BuiltinOp::TLCEval
+                | BuiltinOp::TLCDefer
+                | BuiltinOp::ToolboxTETrace
+                | BuiltinOp::ToolboxTEPosition
+                | BuiltinOp::TLCGet
+                | BuiltinOp::TLCSet
+                | BuiltinOp::TLCGetOrDefault
+                | BuiltinOp::Trace
+                | BuiltinOp::CounterExample
+                | BuiltinOp::PickSuccessor
+                | BuiltinOp::TLCCache
+                | BuiltinOp::JsonSerialize
+                | BuiltinOp::JsonDeserialize
+                | BuiltinOp::NdJsonSerialize
+                | BuiltinOp::NdJsonDeserialize
+                | BuiltinOp::CBORSerialize
+                | BuiltinOp::CBORDeserialize
+                | BuiltinOp::FromCBOR
+                | BuiltinOp::DotDiGraph
+                | BuiltinOp::IOSerialize
+                | BuiltinOp::IODeserialize
+                | BuiltinOp::Serialize
+                | BuiltinOp::Deserialize
+                | BuiltinOp::IOExec
+                | BuiltinOp::IOEnvExec
+                | BuiltinOp::IOExecTemplate
+                | BuiltinOp::IOEnvExecTemplate
+                | BuiltinOp::IOEnv
+                | BuiltinOp::CSVWrite
+                | BuiltinOp::CSVWriteRecord
+                | BuiltinOp::CSVRead
+                | BuiltinOp::CSVRecords,
             ..
         }
     );
@@ -15561,6 +27012,11 @@ fn push_pattern_locals(pat: &BinderPattern, out: &mut Vec<LocalId>) {
     match pat {
         BinderPattern::Single(id) => out.push(*id),
         BinderPattern::Tuple(ids) => out.extend(ids.iter().copied()),
+        BinderPattern::NestedTuple(pats) => {
+            for sub in pats {
+                push_pattern_locals(sub, out);
+            }
+        }
     }
 }
 
@@ -15572,6 +27028,11 @@ fn push_pattern_local_set(pat: &BinderPattern, out: &mut HashSet<LocalId>) {
         BinderPattern::Tuple(ids) => {
             for &id in ids {
                 out.insert(id);
+            }
+        }
+        BinderPattern::NestedTuple(pats) => {
+            for sub in pats {
+                push_pattern_local_set(sub, out);
             }
         }
     }
@@ -15713,8 +27174,8 @@ fn extract_var_tuple_pair(
     side_fx: &[bool],
     lhs: &HirExpr,
     rhs: &HirExpr,
-) -> Option<(Vec<VarId>, Vec<OpId>)> {
-    for (prime_expr, base_expr) in [(lhs, rhs), (rhs, lhs)] {
+) -> Option<(Vec<VarId>, Vec<OpId>, bool)> {
+    for (lhs_is_primed, prime_expr, base_expr) in [(true, lhs, rhs), (false, rhs, lhs)] {
         let mut guards = Vec::new();
         if let Some(primed_tree) = extract_var_tree(spec, side_fx, prime_expr, true, 0, &mut guards)
             && matches!(primed_tree, VarTreeShape::Tuple(_))
@@ -15727,7 +27188,7 @@ fn extract_var_tuple_pair(
             if !vars_list.is_empty() {
                 guards.sort_unstable_by_key(|id| id.0);
                 guards.dedup();
-                return Some((vars_list, guards));
+                return Some((vars_list, guards, lhs_is_primed));
             }
         }
     }

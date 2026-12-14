@@ -22,11 +22,82 @@ bazel_dep(name = "rules_rust_prost", version = "0.75.0", dev_dependency = True)
 # breaks every time upstream publishes.
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
 http_file(
     name = "tla2tools",
     downloaded_file_path = "tla2tools.jar",
     sha256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
     urls = ["https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"],
+)
+
+###############################################################################
+# External public TLA+ acceptance test suites (read-only archives)
+###############################################################################
+#
+# Note: tlaplus/ValidationTestSuite (Python/Jinja2/Git-LFS generator) and
+# tlaplus/model-checker-hardening (Java 25/Maven/Apalache IR fuzzer) are
+# excluded because both have 0 static .cfg files and require runtime generators.
+
+# tlaplus/tlaplus v1.7.4 (MIT): TLC test-model acceptance suite.
+http_archive(
+    name = "tlaplus",
+    build_file_content = """
+exports_files(
+    glob([
+        "LICENSE",
+        "tlatools/org.lamport.tlatools/test-model/**/*.tla",
+        "tlatools/org.lamport.tlatools/test-model/**/*.cfg",
+    ]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "eb4e54b6c8dc4945cbd697dbfe55819b6fc3f13fe9561afd7d6523c18ea4c350",
+    strip_prefix = "tlaplus-1.7.4",
+    urls = ["https://github.com/tlaplus/tlaplus/archive/refs/tags/v1.7.4.tar.gz"],
+)
+
+# tlaplus/Examples (MIT / BSD-2-Clause / Apache-2.0): public TLA+ specifications.
+http_archive(
+    name = "tlaplus_examples",
+    build_file_content = """
+exports_files(
+    glob([
+        "LICENSE*",
+        "specifications/**/LICENSE*",
+        "specifications/**/*.tla",
+        "specifications/**/*.cfg",
+        "specifications/**/*.json",
+        "specifications/**/*.ndjson",
+    ]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "7549a89e36442b5e9e9d76f692423c8ddc701a5e507f4961809afa0f25fcd63b",
+    strip_prefix = "Examples-b4f5c74b7cdd9cc7735ed9451858901d330b7815",
+    urls = ["https://github.com/tlaplus/Examples/archive/b4f5c74b7cdd9cc7735ed9451858901d330b7815.tar.gz"],
+)
+
+# tlaplus/CommunityModules (MIT): community modules and their TLA+ tests.
+http_archive(
+    name = "community_modules",
+    build_file_content = """
+exports_files(
+    glob([
+        "LICENSE",
+        "modules/*.tla",
+        "tests/**/*.tla",
+        "tests/**/*.cfg",
+        "tests/**/*.ndjson",
+        "tests/**/*.json",
+        "tests/**/*.vos",
+    ]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "6d1d0cbf74dd56a4752ec165a3e06851c7541062a620c53d704a47e4aa85fddf",
+    strip_prefix = "CommunityModules-cbf7a667423a3768aa3c87fe622faf7db1baa2e7",
+    urls = ["https://github.com/tlaplus/CommunityModules/archive/cbf7a667423a3768aa3c87fe622faf7db1baa2e7.tar.gz"],
 )
 
 ###############################################################################

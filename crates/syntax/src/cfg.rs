@@ -27,17 +27,21 @@ impl std::error::Error for CfgParseError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CfgTokKind {
     Ident(String),
-    Int(i64),
+    UInt(u64),
     Str(String),
+    Op(String),
     Eq,
     LeftArrow,
     MapsTo,
+    Bang,
     LBrace,
     RBrace,
     LAngle,
     RAngle,
     LBracket,
     RBracket,
+    LParen,
+    RParen,
     Comma,
     Eof,
 }
@@ -214,20 +218,137 @@ impl<'a> CfgLexer<'a> {
         if let Some(b) = self.peek_byte()
             && (b.is_ascii_alphabetic() || b == b'_')
         {
+            while let Some(c) = self.peek_byte() {
+                if c.is_ascii_alphanumeric() || c == b'_' {
+                    self.advance_ascii(1);
+                } else {
+                    break;
+                }
+            }
+            let text = &self.src[start..self.pos];
+            if text.bytes().any(|c| c.is_ascii_alphabetic()) {
+                return Ok(CfgTok {
+                    kind: CfgTokKind::Ident(text.to_owned()),
+                    line,
+                    col,
+                });
+            }
             return Err(CfgParseError {
                 line,
                 col,
-                message: "Unexpected alphabetic character after integer literal in .cfg".to_owned(),
+                message: "Unexpected underscore immediately after integer literal in .cfg"
+                    .to_owned(),
             });
         }
         let text = &self.src[start..self.pos];
-        let val = text.parse::<i64>().map_err(|_| CfgParseError {
+        let val = text.parse::<u64>().map_err(|_| CfgParseError {
             line,
             col,
             message: format!("Integer literal out of range in .cfg: {text}"),
         })?;
+        if val > i64::MIN.unsigned_abs() {
+            return Err(CfgParseError {
+                line,
+                col,
+                message: format!("Integer literal out of range in .cfg: {text}"),
+            });
+        }
         Ok(CfgTok {
-            kind: CfgTokKind::Int(val),
+            kind: CfgTokKind::UInt(val),
+            line,
+            col,
+        })
+    }
+
+    fn lex_backslash(&mut self, line: u32, col: u32) -> Result<CfgTok, CfgParseError> {
+        self.advance_ascii(1); // '\'
+        if self.peek_byte() == Some(b'/') {
+            self.advance_ascii(1);
+            return Ok(CfgTok {
+                kind: CfgTokKind::Op("\\/".to_owned()),
+                line,
+                col,
+            });
+        }
+        let word_start = self.pos;
+        while let Some(b) = self.peek_byte() {
+            if b.is_ascii_alphanumeric() {
+                self.advance_ascii(1);
+            } else {
+                break;
+            }
+        }
+        if self.pos == word_start {
+            return Ok(CfgTok {
+                kind: CfgTokKind::Op("\\".to_owned()),
+                line,
+                col,
+            });
+        }
+        let word = &self.src[word_start..self.pos];
+        if !matches!(
+            word,
+            "div"
+                | "o"
+                | "circ"
+                | "leq"
+                | "geq"
+                | "neq"
+                | "in"
+                | "notin"
+                | "subseteq"
+                | "cup"
+                | "union"
+                | "cap"
+                | "intersect"
+                | "X"
+                | "times"
+                | "land"
+                | "lor"
+                | "lnot"
+                | "neg"
+                | "equiv"
+                | "oplus"
+                | "ominus"
+                | "otimes"
+                | "oslash"
+                | "odot"
+                | "subset"
+                | "supset"
+                | "supseteq"
+                | "bigcirc"
+                | "prec"
+                | "preceq"
+                | "succ"
+                | "succeq"
+                | "ll"
+                | "gg"
+                | "sqcap"
+                | "sqcup"
+                | "sqsubset"
+                | "sqsubseteq"
+                | "sqsupset"
+                | "sqsupseteq"
+                | "sim"
+                | "simeq"
+                | "asymp"
+                | "approx"
+                | "cong"
+                | "doteq"
+                | "propto"
+                | "star"
+                | "bullet"
+                | "wr"
+                | "uplus"
+        ) {
+            return Err(CfgParseError {
+                line,
+                col,
+                message: format!("Unknown backslash operator '\\{word}' in .cfg"),
+            });
+        }
+        Ok(CfgTok {
+            kind: CfgTokKind::Op(format!("\\{word}")),
             line,
             col,
         })
@@ -266,18 +387,72 @@ impl<'a> CfgLexer<'a> {
                 col,
             });
         }
+        if b == b'\\' {
+            return self.lex_backslash(line, col);
+        }
+        self.lex_symbol(line, col, b)
+    }
 
-        let multi: &[(&[u8], CfgTokKind)] = &[
-            (b"|->", CfgTokKind::MapsTo),
-            (b"<-", CfgTokKind::LeftArrow),
-            (b"<<", CfgTokKind::LAngle),
-            (b">>", CfgTokKind::RAngle),
+    fn lex_symbol(&mut self, line: u32, col: u32, b: u8) -> Result<CfgTok, CfgParseError> {
+        const MULTI_OP: &[(&[u8], &str)] = &[
+            (b"(\\X)", "(\\X)"),
+            (b"(+)", "(+)"),
+            (b"(-)", "(-)"),
+            (b"(.)", "(.)"),
+            (b"(/)", "(/)"),
+            (b"<=>", "<=>"),
+            (b"::=", "::="),
+            (b"...", "..."),
+            (b"=>", "=>"),
+            (b"=<", "=<"),
+            (b"<=", "<="),
+            (b"<:", "<:"),
+            (b"<>", "<>"),
+            (b">=", ">="),
+            (b"/\\", "/\\"),
+            (b"/=", "/="),
+            (b"..", ".."),
+            (b":=", ":="),
+            (b":>", ":>"),
+            (b"@@", "@@"),
+            (b"~>", "~>"),
+            (b"-.", "-."),
+            (b"^+", "^+"),
+            (b"^*", "^*"),
+            (b"^#", "^#"),
+            (b"++", "++"),
+            (b"--", "--"),
+            (b"**", "**"),
+            (b"//", "//"),
+            (b"^^", "^^"),
+            (b"%%", "%%"),
+            (b"&&", "&&"),
+            (b"||", "||"),
+            (b"|-", "|-"),
+            (b"|=", "|="),
+            (b"-|", "-|"),
+            (b"=|", "=|"),
+            (b"!!", "!!"),
+            (b"??", "??"),
+            (b"##", "##"),
+            (b"$$", "$$"),
         ];
-        for (pat, kind) in multi {
+        for (pat, kind) in [
+            (&b"|->"[..], CfgTokKind::MapsTo),
+            (&b"<-"[..], CfgTokKind::LeftArrow),
+            (&b"<<"[..], CfgTokKind::LAngle),
+            (&b">>"[..], CfgTokKind::RAngle),
+        ] {
+            if self.starts_with(pat) {
+                self.advance_ascii(pat.len());
+                return Ok(CfgTok { kind, line, col });
+            }
+        }
+        for &(pat, op) in MULTI_OP {
             if self.starts_with(pat) {
                 self.advance_ascii(pat.len());
                 return Ok(CfgTok {
-                    kind: kind.clone(),
+                    kind: CfgTokKind::Op(op.to_owned()),
                     line,
                     col,
                 });
@@ -287,11 +462,27 @@ impl<'a> CfgLexer<'a> {
         self.advance_ascii(1);
         let kind = match b {
             b'=' => CfgTokKind::Eq,
+            b'!' => CfgTokKind::Bang,
             b'{' => CfgTokKind::LBrace,
             b'}' => CfgTokKind::RBrace,
             b'[' => CfgTokKind::LBracket,
             b']' => CfgTokKind::RBracket,
+            b'(' => CfgTokKind::LParen,
+            b')' => CfgTokKind::RParen,
             b',' => CfgTokKind::Comma,
+            b'+' => CfgTokKind::Op("+".to_owned()),
+            b'-' => CfgTokKind::Op("-".to_owned()),
+            b'*' => CfgTokKind::Op("*".to_owned()),
+            b'/' => CfgTokKind::Op("/".to_owned()),
+            b'%' => CfgTokKind::Op("%".to_owned()),
+            b'^' => CfgTokKind::Op("^".to_owned()),
+            b'<' => CfgTokKind::Op("<".to_owned()),
+            b'>' => CfgTokKind::Op(">".to_owned()),
+            b'#' => CfgTokKind::Op("#".to_owned()),
+            b'~' => CfgTokKind::Op("~".to_owned()),
+            b'|' => CfgTokKind::Op("|".to_owned()),
+            b'&' => CfgTokKind::Op("&".to_owned()),
+            b'$' => CfgTokKind::Op("$".to_owned()),
             other => {
                 let ch = char::from(other);
                 return Err(CfgParseError {
@@ -340,6 +531,9 @@ fn is_section_keyword(s: &str) -> bool {
             | "CHECK_DEADLOCK"
             | "ALIAS"
             | "POSTCONDITION"
+            | "TYPE"
+            | "TYPE_CONSTRAINT"
+            | "TERMINAL"
     )
 }
 
@@ -356,6 +550,12 @@ impl<'a> CfgParser<'a> {
     fn peek(&self) -> &'a CfgTok {
         self.tokens
             .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().expect("cfg tokens end with Eof"))
+    }
+
+    fn peek_n(&self, offset: usize) -> &'a CfgTok {
+        self.tokens
+            .get(self.pos + offset)
             .unwrap_or_else(|| self.tokens.last().expect("cfg tokens end with Eof"))
     }
 
@@ -443,6 +643,24 @@ impl<'a> CfgParser<'a> {
                     kw,
                     self.peek(),
                 )?,
+                "TYPE" => set_singleton(
+                    &mut cfg.type_name,
+                    self.expect_name("TYPE")?,
+                    kw,
+                    self.peek(),
+                )?,
+                "TYPE_CONSTRAINT" => set_singleton(
+                    &mut cfg.type_constraint,
+                    self.expect_name("TYPE_CONSTRAINT")?,
+                    kw,
+                    self.peek(),
+                )?,
+                "TERMINAL" => set_singleton(
+                    &mut cfg.terminal,
+                    self.expect_name("TERMINAL")?,
+                    kw,
+                    self.peek(),
+                )?,
                 other => return Err(self.err(format!("Unsupported .cfg directive '{other}'"))),
             }
         }
@@ -472,21 +690,154 @@ impl<'a> CfgParser<'a> {
         Ok(())
     }
 
+    fn parse_const_lhs(&mut self) -> Result<String, CfgParseError> {
+        match &self.peek().kind {
+            CfgTokKind::Ident(name) if !is_section_keyword(name) => {
+                let mut full = name.clone();
+                self.bump();
+                while matches!(self.peek().kind, CfgTokKind::Bang) {
+                    self.bump();
+                    match &self.peek().kind {
+                        CfgTokKind::Ident(seg) if !is_section_keyword(seg) => {
+                            full.push('!');
+                            full.push_str(seg);
+                            self.bump();
+                        }
+                        CfgTokKind::Op(op) => {
+                            full.push('!');
+                            full.push_str(op);
+                            self.bump();
+                            break;
+                        }
+                        _ => {
+                            return Err(self.err(format!(
+                                "Expected identifier or operator after '!' in '{full}!'"
+                            )));
+                        }
+                    }
+                }
+                Ok(full)
+            }
+            CfgTokKind::Op(op) => {
+                let op = op.clone();
+                self.bump();
+                Ok(op)
+            }
+            CfgTokKind::Eq if matches!(self.peek_n(1).kind, CfgTokKind::LeftArrow) => {
+                self.bump();
+                Ok("=".to_owned())
+            }
+            _ => Err(self.err("Expected identifier or operator for CONSTANT name")),
+        }
+    }
+
+    fn parse_const_rhs(&mut self) -> Result<(String, Option<String>), CfgParseError> {
+        let target_module = if matches!(self.peek().kind, CfgTokKind::LBracket) {
+            self.bump();
+            let mod_name = self.expect_name("module name in '[Mod] Repl'")?;
+            self.expect_tok(&CfgTokKind::RBracket)?;
+            Some(mod_name)
+        } else {
+            None
+        };
+        let rhs = match &self.peek().kind {
+            CfgTokKind::Ident(name) if !is_section_keyword(name) => {
+                let s = name.clone();
+                self.bump();
+                s
+            }
+            CfgTokKind::Op(op) => {
+                let s = op.clone();
+                self.bump();
+                s
+            }
+            _ => {
+                return Err(
+                    self.err("Expected identifier or operator for CONSTANT substitution target")
+                );
+            }
+        };
+        if matches!(self.peek().kind, CfgTokKind::Bang) {
+            return Err(self
+                .err("Module-qualified name ('M!Op') is not allowed on right-hand side of '<-'"));
+        }
+        Ok((rhs, target_module))
+    }
+
     fn parse_constants(&mut self, dest: &mut Vec<ConstBinding>) -> Result<(), CfgParseError> {
         while !matches!(self.peek().kind, CfgTokKind::Eof) && self.peek_section_keyword().is_none()
         {
             let line = self.peek().line;
-            let lhs = self.expect_name("CONSTANT name")?;
+            let lhs = self.parse_const_lhs()?;
+            if matches!(self.peek().kind, CfgTokKind::LParen) {
+                self.bump();
+                let args = self.parse_comma_values(&CfgTokKind::RParen)?;
+                self.expect_tok(&CfgTokKind::RParen)?;
+                if args.is_empty() {
+                    return Err(self.err(format!(
+                        "Expected at least one argument in parameterized CONSTANT '{lhs}()'"
+                    )));
+                }
+                match self.peek().kind {
+                    CfgTokKind::Eq => {
+                        self.bump();
+                        let value = self.parse_value()?;
+                        dest.push(ConstBinding::ParamAssign {
+                            lhs,
+                            args,
+                            value,
+                            line,
+                        });
+                    }
+                    CfgTokKind::LeftArrow => {
+                        return Err(self.err(format!(
+                            "Parameterized CONSTANT '{lhs}(...)' must use '=', not '<-'"
+                        )));
+                    }
+                    _ => {
+                        return Err(self.err(format!(
+                            "Expected '=' after CONSTANT '{lhs}(...)', found {:?}",
+                            self.peek().kind
+                        )));
+                    }
+                }
+                continue;
+            }
             match self.peek().kind {
                 CfgTokKind::Eq => {
                     self.bump();
-                    let value = self.parse_value()?;
-                    dest.push(ConstBinding::Assign { lhs, value, line });
+                    if matches!(self.peek().kind, CfgTokKind::LBracket)
+                        && matches!(&self.peek_n(1).kind, CfgTokKind::Ident(m) if !is_section_keyword(m))
+                        && matches!(self.peek_n(2).kind, CfgTokKind::RBracket)
+                    {
+                        self.bump();
+                        let module = self.expect_name("module name in '= [Mod] Val'")?;
+                        self.expect_tok(&CfgTokKind::RBracket)?;
+                        let value = self.parse_value()?;
+                        dest.push(ConstBinding::ModAssign {
+                            lhs,
+                            module,
+                            value,
+                            line,
+                        });
+                    } else {
+                        let value = self.parse_value()?;
+                        dest.push(ConstBinding::Assign { lhs, value, line });
+                    }
                 }
                 CfgTokKind::LeftArrow => {
                     self.bump();
-                    let rhs = self.expect_name("CONSTANT substitution target")?;
-                    dest.push(ConstBinding::Substitute { lhs, rhs, line });
+                    let (rhs, target_module) = self.parse_const_rhs()?;
+                    if let Some(module) = target_module {
+                        dest.push(ConstBinding::ModSubstitute {
+                            lhs,
+                            module,
+                            rhs,
+                            line,
+                        });
+                    } else {
+                        dest.push(ConstBinding::Substitute { lhs, rhs, line });
+                    }
                 }
                 _ => {
                     return Err(self.err(format!(
@@ -502,9 +853,36 @@ impl<'a> CfgParser<'a> {
     fn parse_value(&mut self) -> Result<CfgValue, CfgParseError> {
         let tok = self.peek().clone();
         match tok.kind {
-            CfgTokKind::Int(n) => {
+            CfgTokKind::UInt(n) => {
                 self.bump();
-                Ok(CfgValue::Int(n))
+                let signed = i64::try_from(n).map_err(|_| CfgParseError {
+                    line: tok.line,
+                    col: tok.col,
+                    message: format!("Integer literal out of range in .cfg: {n}"),
+                })?;
+                Ok(CfgValue::Int(signed))
+            }
+            CfgTokKind::Op(ref op) if op == "-" => {
+                self.bump();
+                let next = self.peek().clone();
+                let CfgTokKind::UInt(n) = next.kind else {
+                    return Err(self.err(format!(
+                        "Expected integer literal after '-' in .cfg value, found {:?}",
+                        next.kind
+                    )));
+                };
+                self.bump();
+                let signed = if n == i64::MIN.unsigned_abs() {
+                    i64::MIN
+                } else {
+                    let pos = i64::try_from(n).map_err(|_| CfgParseError {
+                        line: next.line,
+                        col: next.col,
+                        message: format!("Integer literal out of range in .cfg: -{n}"),
+                    })?;
+                    -pos
+                };
+                Ok(CfgValue::Int(signed))
             }
             CfgTokKind::Str(s) => {
                 self.bump();
@@ -613,4 +991,178 @@ pub fn parse_cfg(src: &str) -> Result<CfgFile, CfgParseError> {
     let tokens = tokenize_cfg(src)?;
     let mut parser = CfgParser::new(&tokens);
     parser.parse_all()
+}
+
+/// Strips TLA+ `(* ... *)` block comments (preserving `comment_depth` across lines)
+/// and `\*` line comments from a single line, returning `(active_text, first_active_byte)`.
+fn strip_tla_line_comments(line: &str, comment_depth: &mut usize) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut first_active: Option<usize> = None;
+    while i < len {
+        if *comment_depth > 0 {
+            if i + 1 < len && bytes[i] == b'(' && bytes[i + 1] == b'*' {
+                *comment_depth += 1;
+                i += 2;
+            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b')' {
+                *comment_depth -= 1;
+                out.push(' ');
+                i += 2;
+            } else {
+                let ch = line[i..].chars().next().expect("valid utf8");
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if in_string {
+            let ch = line[i..].chars().next().expect("valid utf8");
+            out.push(ch);
+            if ch == '\\' && i + 1 < len {
+                let next_ch = line[i + 1..].chars().next().expect("valid utf8");
+                out.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+            } else {
+                if ch == '"' {
+                    in_string = false;
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            if first_active.is_none() {
+                first_active = Some(i);
+            }
+            in_string = true;
+            out.push('"');
+            i += 1;
+        } else if i + 1 < len && bytes[i] == b'(' && bytes[i + 1] == b'*' {
+            *comment_depth += 1;
+            i += 2;
+        } else if i + 1 < len && bytes[i] == b'\\' && bytes[i + 1] == b'*' {
+            break;
+        } else {
+            let ch = line[i..].chars().next().expect("valid utf8");
+            if !ch.is_whitespace() && first_active.is_none() {
+                first_active = Some(i);
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    (out, first_active.unwrap_or(len))
+}
+
+fn parse_framed_header<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
+    let start_dashes = trimmed.bytes().take_while(|&b| b == b'-').count();
+    if start_dashes < 4 {
+        return None;
+    }
+    let end_dashes = trimmed.bytes().rev().take_while(|&b| b == b'-').count();
+    if end_dashes < 4 || start_dashes + end_dashes > trimmed.len() {
+        return None;
+    }
+    let inner = trimmed[start_dashes..trimmed.len() - end_dashes].trim();
+    let after_kw = inner.strip_prefix(keyword)?;
+    if !after_kw.is_empty() && !after_kw.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let name = after_kw.trim();
+    if !name.is_empty() && name.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(name)
+}
+
+fn is_equals_footer(trimmed: &str) -> bool {
+    trimmed.len() >= 4 && trimmed.bytes().all(|b| b == b'=')
+}
+
+/// Extracts an embedded `---- CONFIG <Name> ---- ... ====` block from a `.tla` source file,
+/// preserving leading newlines so `.cfg` parse errors report original `.tla` line numbers.
+///
+/// Returns `Ok(None)` if no embedded `CONFIG` block is present.
+///
+/// # Errors
+///
+/// Returns [`CfgParseError`] if a `---- CONFIG ... ----` header is missing its closing `====`.
+pub fn extract_embedded_cfg(src: &str) -> Result<Option<String>, CfgParseError> {
+    extract_embedded_cfg_for(src, None)
+}
+
+/// Extracts an embedded `---- CONFIG <Name> ---- ... ====` block from a `.tla` source file,
+/// preferring a block whose `<Name>` matches `preferred_name` if multiple blocks exist.
+///
+/// # Errors
+///
+/// Returns [`CfgParseError`] if a `---- CONFIG ... ----` header is missing its closing `====`.
+pub fn extract_embedded_cfg_for(
+    src: &str,
+    preferred_name: Option<&str>,
+) -> Result<Option<String>, CfgParseError> {
+    let mut comment_depth = 0usize;
+    let mut module_depth = 0usize;
+    let mut active_config: Option<(usize, String, Vec<&str>)> = None;
+    let mut blocks: Vec<(String, String)> = Vec::new();
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let was_in_comment = comment_depth > 0;
+        let (active, first_active) = strip_tla_line_comments(line, &mut comment_depth);
+        let trimmed = active.trim();
+
+        if let Some((start_line, ref name, ref mut body_lines)) = active_config {
+            if is_equals_footer(trimmed) {
+                if was_in_comment && first_active > 0 {
+                    body_lines.push(&line[..first_active]);
+                }
+                let mut extracted = "\n".repeat(start_line);
+                extracted.push_str(&body_lines.join("\n"));
+                if !extracted.ends_with('\n') {
+                    extracted.push('\n');
+                }
+                blocks.push((name.clone(), extracted));
+                active_config = None;
+            } else {
+                body_lines.push(line);
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if parse_framed_header(trimmed, "MODULE").is_some() {
+            module_depth += 1;
+        } else if module_depth > 0 && is_equals_footer(trimmed) {
+            module_depth -= 1;
+        } else if module_depth == 0
+            && let Some(cfg_name) = parse_framed_header(trimmed, "CONFIG")
+        {
+            active_config = Some((line_no, cfg_name.to_owned(), Vec::new()));
+        }
+    }
+
+    if let Some((start_line, _, _)) = active_config {
+        return Err(CfgParseError {
+            line: u32::try_from(start_line).unwrap_or(u32::MAX),
+            col: 1,
+            message: "Unterminated CONFIG block (expected '====')".to_owned(),
+        });
+    }
+
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    if let Some(pref) = preferred_name
+        && let Some((_, body)) = blocks.iter().find(|(n, _)| n == pref)
+    {
+        return Ok(Some(body.clone()));
+    }
+    Ok(blocks.into_iter().next().map(|(_, b)| b))
 }

@@ -21,8 +21,29 @@ pub enum ConstBinding {
         value: CfgValue,
         line: u32,
     },
+    /// `lhs(arg1, ...) = value` (parameterized constant assignment)
+    ParamAssign {
+        lhs: String,
+        args: Vec<CfgValue>,
+        value: CfgValue,
+        line: u32,
+    },
+    /// `lhs = [module] value` (module-scoped constant assignment)
+    ModAssign {
+        lhs: String,
+        module: String,
+        value: CfgValue,
+        line: u32,
+    },
     /// `lhs <- rhs` (operator or constant replacement)
     Substitute { lhs: String, rhs: String, line: u32 },
+    /// `lhs <- [module] rhs` (module-scoped operator or constant replacement)
+    ModSubstitute {
+        lhs: String,
+        module: String,
+        rhs: String,
+        line: u32,
+    },
 }
 
 /// Parsed TLC `.cfg` configuration file.
@@ -41,4 +62,7 @@ pub struct CfgFile {
     pub check_deadlock: Option<bool>,
     pub alias: Option<String>,
     pub postcondition: Option<String>,
+    pub type_name: Option<String>,
+    pub type_constraint: Option<String>,
+    pub terminal: Option<String>,
 }

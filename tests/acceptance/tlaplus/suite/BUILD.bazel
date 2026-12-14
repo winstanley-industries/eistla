@@ -1,0 +1,941 @@
+load("//tests/acceptance:defs.bzl", "acceptance_cli_test", "acceptance_tlc_test")
+
+# ---------------------------------------------------------------------------
+# tlaplus/tlaplus v1.7.4 test-model/suite (103 active JUnit-backed specs)
+# Excluded: 12 non-JUnit/helper cfgs (test, test201a, test203a, test206a,
+# test219a, test23bis, test30-true, test49a..c, testa, testfoo) + test61
+# (@Ignore'd upstream in Test61.java: known ISpec parameterized INSTANCE bug).
+# ---------------------------------------------------------------------------
+
+acceptance_cli_test(
+    name = "etest1",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest1.cfg",
+    expect_exit_codes = [150],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest1.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest10",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest10.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest10.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest11",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest11.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest11.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest12",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest12.cfg",
+    expect_exit_codes = [10],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest12.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest13",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest13.cfg",
+    expect_exit_codes = [10],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest13.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest14",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest14.cfg",
+    expect_exit_codes = [10],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest14.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest15",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest15.cfg",
+    expect_exit_codes = [10],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest15.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest16",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest16.cfg",
+    expect_exit_codes = [150],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest16.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest2",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest2.cfg",
+    expect_exit_codes = [150],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest2.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "etest3",
+    check_deadlock = True,
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest3.cfg",
+    expect = "deadlock",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest3.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "etest4",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest4.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest4.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest5",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest5.cfg",
+    expect_exit_codes = [150],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest5.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest6",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest6.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest6.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest7",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest7.cfg",
+    expect_exit_codes = [151],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest7.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "etest8",
+    cli_args = [
+        "-deadlock",
+        "-simulate",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest8.cfg",
+    expect_exit_codes = [255],
+    expect_output = [
+        "The first argument of Assert evaluated to FALSE",
+        "Test successfully completed\\.",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest8.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [255],
+)
+
+acceptance_cli_test(
+    name = "etest9",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest9.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/etest9.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "test1",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test1.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test1.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test10",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test10.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test10.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test11",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test11.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test11.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test12",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test12.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test12.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test13",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test13.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test13.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test14",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test14.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test14.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test15",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test15.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test15.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test16",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test16.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test16.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test17",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test17.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test17.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test18",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test18.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test18.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test19",
+    size = "medium",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test19.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test19.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test2.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test2.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test20",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test20.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test20.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test201",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test201.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test201a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test201.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test202",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test202.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test202.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test203",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test203.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test203a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test203.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test204",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test204.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test204.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test205",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test205.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test204.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test205.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test206",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test206.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test206a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test206.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test207",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test207.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test207.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test208",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test208.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test1.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test2.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test208.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test209",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test209.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test1.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test2.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test209.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test21",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test21.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test21.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "test210",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test210.cfg",
+    expect_exit_codes = [150],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test1.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test2.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test210.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "test212",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test212.cfg",
+    expect_exit_codes = [150],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test212a.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test212b.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test212.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "test213",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test213.cfg",
+    expect_exit_codes = [150],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test213b.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test213.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "test214",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test214.cfg",
+    expect_exit_codes = [150],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test214.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "test215",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test215.cfg",
+    expect_exit_codes = [150],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test215.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "test216",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test216.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test216a.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test216b.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test216c.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test216.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "test217",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test217.cfg",
+    expect_exit_codes = [150],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test217a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test217.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "test219",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test219.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test206a.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test219a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test219.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test22",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test22.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test22.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test220",
+    check_deadlock = True,
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test220.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test220.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test23",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test23.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test23.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test24",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test24.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test24.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test25",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test25.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test25.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test26",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test26.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test26.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test27",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test27.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test27.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test28",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test28.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test28.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test29",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test29.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test29.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test3",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test3.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test3.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test30",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test30.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test30.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test31",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test31.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test31.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test32",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test32.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test32.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test33",
+    size = "medium",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test33.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test33.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test34",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test34.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test34.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test35",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test35.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test35.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test36",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test36.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test36.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test37",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test37.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test37.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test38",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test38.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test38a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test38.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test39",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test39.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test39.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test4",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test4.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test4.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test40",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test40.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test40.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test41",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test41.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test41.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test42",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test42.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test42.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test43",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test43.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test43.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test44",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test44.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test44.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test45",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test45.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test45.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test46",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test46.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test46.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test47",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test47.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test47a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test47.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test48",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test48.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test48.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test49",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test49.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test49.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test5",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test5.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test5.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test50",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test50.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test50.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test51",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test51.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test51a.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test51b.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test51.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test52",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test52.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test52.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test53",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test53.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test53.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test54",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test54.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test54.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test55",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test55.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test55a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test55.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test56",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test56.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test56a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test56.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test57",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test57.cfg",
+    expect = "invariant",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test57a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test57.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test58",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test58.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test58.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test59",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test59.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test59a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test59.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test6",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test6.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test6.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test60",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test60.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test60.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test62",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test62.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test62.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test63",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test63.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test63a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test63.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test63a",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test63a.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test63a.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test64",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test64.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test64a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test64.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test64a",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test64a.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test64a.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test65",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test65.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test65a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test65.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test65a",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test65a.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test65a.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test7",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test7.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test7.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test8",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test8.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test8.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test9",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test9.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test9.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test99",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test99.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test99.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "test999",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test999.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/suite/test999.tla",
+    with_aot = True,
+)

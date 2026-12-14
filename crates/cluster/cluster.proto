@@ -18,6 +18,27 @@ service ClusterService {
 
   // Cross-node parent pointer lookup for shortest counterexample trace reconstruction.
   rpc FetchParent(ParentRequest) returns (ParentResponse);
+
+  // Synchronizes coordinator ASSUME/Init TLCSet register values to peer nodes before BFS.
+  rpc SyncRegisters(SyncRegistersRequest) returns (Empty);
+
+  // Broadcasts a graceful TLCSet("exit", TRUE) stop signal across cluster nodes.
+  rpc RequestExit(Empty) returns (Empty);
+
+  // Collects final worker TLCSet registers, action counts, and coverage from a peer.
+  rpc CollectNodeEndData(Empty) returns (NodeEndData);
+
+  // Streams local liveness graph vertices and transitions from a peer to the coordinator.
+  rpc StreamLivenessShard(LivenessShardRequest) returns (stream LivenessShardChunk);
+
+  // Streams distinct states and dump edges from a peer to the coordinator for -dump.
+  rpc StreamDumpShard(Empty) returns (stream DumpShardChunk);
+
+  // Streams shard state, frontier, and liveness metadata to coordinator for -checkpoint.
+  rpc StreamCheckpointShard(Empty) returns (stream CheckpointShardChunk);
+
+  // Reports per-node simulation statistics, registers, and action counts to coordinator.
+  rpc ReportSimSummary(SimSummary) returns (Empty);
 }
 
 message Empty {}
@@ -27,6 +48,7 @@ message HandshakeRequest {
   uint32 node_id = 2;
   uint64 vocab_hash = 3;
   uint32 expected_node_id = 4;
+  uint64 config_hash = 5;
 }
 
 message HandshakeResponse {
@@ -46,6 +68,9 @@ message StateItem {
   uint32 depth = 6;
   string action_label = 7;
   bytes encoded_state = 8;
+  bool skip_enqueue = 9;
+  bool inv_checked = 10;
+  repeated RegisterEntry register_updates = 11;
 }
 
 message StateBatch {
@@ -66,6 +91,11 @@ message QuiescenceProbe {
   uint64 total_generated = 4;
   uint32 max_depth = 5;
   uint64 total_checked = 6;
+  uint64 total_queue_left = 7;
+  repeated CoverageActionEntry coverage = 8;
+  uint64 init_generated = 9;
+  uint64 init_distinct = 10;
+  bool has_coverage = 11;
 }
 
 message QuiescenceStatus {
@@ -79,6 +109,12 @@ message QuiescenceStatus {
   bool aborted = 8;
   uint64 checked_count = 9;
   string fatal_error = 10;
+  uint64 queue_left = 11;
+  bool graceful_exit = 12;
+  bool workers_done = 13;
+  uint64 active_peer_writers = 14;
+  uint64 active_stream_batches = 15;
+  uint64 in_flight_work_items = 16;
 }
 
 message TraceItem {
@@ -95,6 +131,7 @@ enum ViolationKind {
   EVAL_FAILURE = 5;
   ASSUMPTION_FALSE = 6;
   ASSUMPTION_EVAL_ERROR = 7;
+  TEMPORAL = 8;
 }
 
 message ViolationNotice {
@@ -114,6 +151,18 @@ message ViolationNotice {
   uint64 anchor_fp128_hi = 14;
   uint32 anchor_node = 15;
   repeated TraceItem tail = 16;
+  repeated string temporal_names = 17;
+  bool has_loop_start = 18;
+  uint32 loop_start = 19;
+  bool has_loop_action_label = 20;
+  string loop_action_label = 21;
+  bool keep_running = 22;
+  bool has_stats = 23;
+  uint64 stats_distinct = 24;
+  uint64 stats_generated = 25;
+  uint32 stats_max_depth = 26;
+  uint64 stats_checked = 27;
+  uint64 stats_queue_left = 28;
 }
 
 message ParentRequest {
@@ -128,4 +177,133 @@ message ParentResponse {
   uint32 parent_node = 4;
   string action_label = 5;
   bytes encoded_state = 6;
+  bool in_visited = 7;
+  uint64 first_parent_fp128_lo = 8;
+  uint64 first_parent_fp128_hi = 9;
+  uint32 first_parent_node = 10;
+  bool first_is_init = 11;
+  bool inv_checked = 12;
+}
+
+message RegisterEntry {
+  int64 reg = 1;
+  bytes encoded_value = 2;
+}
+
+message SyncRegistersRequest {
+  repeated RegisterEntry entries = 1;
+  bool has_recovered = 2;
+  uint64 recovered_examined = 3;
+  uint64 recovered_queue = 4;
+}
+
+message ActionCountEntry {
+  string name = 1;
+  int64 count = 2;
+}
+
+message CoverageActionEntry {
+  string name = 1;
+  bool has_location = 2;
+  string location = 3;
+  uint64 generated = 4;
+  uint64 distinct = 5;
+}
+
+message NodeEndData {
+  uint32 node_id = 1;
+  repeated RegisterEntry registers = 2;
+  repeated CoverageActionEntry coverage = 3;
+  repeated ActionCountEntry action_counts = 4;
+}
+
+message LivenessShardRequest {
+  bool expanded_only = 1;
+}
+
+message LivenessVertex {
+  uint64 fp128_lo = 1;
+  uint64 fp128_hi = 2;
+  uint32 depth = 3;
+  bool is_init = 4;
+  bytes encoded_state = 5;
+}
+
+message LivenessEdge {
+  uint64 src_fp128_lo = 1;
+  uint64 src_fp128_hi = 2;
+  uint64 dst_fp128_lo = 3;
+  uint64 dst_fp128_hi = 4;
+  string action_label = 5;
+  bool has_concrete_dst = 6;
+  bytes encoded_concrete_dst = 7;
+}
+
+message LivenessShardChunk {
+  uint32 node_id = 1;
+  repeated LivenessVertex vertices = 2;
+  repeated LivenessEdge edges = 3;
+}
+
+message DumpNode {
+  uint64 fp128_lo = 1;
+  uint64 fp128_hi = 2;
+  bool is_init = 3;
+  bytes encoded_state = 4;
+}
+
+message DumpEdge {
+  uint64 src_fp128_lo = 1;
+  uint64 src_fp128_hi = 2;
+  uint64 dst_fp128_lo = 3;
+  uint64 dst_fp128_hi = 4;
+  string action_label = 5;
+}
+
+message DumpShardChunk {
+  uint32 node_id = 1;
+  repeated DumpNode nodes = 2;
+  repeated DumpEdge edges = 3;
+}
+
+message CheckpointNode {
+  uint64 fp128_lo = 1;
+  uint64 fp128_hi = 2;
+  uint64 parent_fp128_lo = 3;
+  uint64 parent_fp128_hi = 4;
+  uint32 parent_node = 5;
+  uint32 depth = 6;
+  string action_label = 7;
+  bytes encoded_state = 8;
+  bool is_init = 9;
+  bool in_frontier = 10;
+  bool inv_checked = 11;
+}
+
+message CheckpointLivenessEdge {
+  uint64 src_fp128_lo = 1;
+  uint64 src_fp128_hi = 2;
+  uint64 dst_fp128_lo = 3;
+  uint64 dst_fp128_hi = 4;
+  string action_label = 5;
+  bool has_concrete_dst = 6;
+  bytes encoded_concrete_dst = 7;
+}
+
+message CheckpointShardChunk {
+  uint32 node_id = 1;
+  repeated CheckpointNode nodes = 2;
+  repeated CheckpointLivenessEdge liveness_edges = 3;
+  repeated uint64 extra_fps_lo = 4;
+  repeated uint64 extra_fps_hi = 5;
+}
+
+message SimSummary {
+  uint32 node_id = 1;
+  uint64 states_checked = 2;
+  uint32 max_depth = 3;
+  uint64 completed_traces = 4;
+  repeated RegisterEntry registers = 5;
+  repeated ActionCountEntry action_counts = 6;
+  string fatal_error = 7;
 }

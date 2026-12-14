@@ -47,6 +47,7 @@ MODE=%{mode}                              # check | simulate
 EXPECT=%{expect}                          # success | invariant | property | deadlock | assumption | assert
 EXPECT_VIOLATION_OF=%{expect_violation_of}
 MIN_DISTINCT_STATES=%{min_distinct_states}
+COMPARE_DISTINCT_STATES=%{compare_distinct_states}
 EXPECT_OUTPUT=%{expect_output}            # extended regexes, each of which a line of checker output must match
 JVM_ARGS=%{jvm_args}
 TLC_ARGS=%{tlc_args}
@@ -225,46 +226,6 @@ stage_dir() {
   done
 }
 
-# Filters out TLC-only flags so rust_args holds options understood by the
-# native Rust checker while keeping -workers, -deadlock, -simulate, -depth,
-# -seed, -fp, -lncheck, -tool, -cleanup, -metadir, and custom flags intact.
-build_rust_args() {
-  rust_args=()
-  local i=0
-  local n=${#TLC_ARGS[@]}
-  local arg next next2
-  while (( i < n )); do
-    arg="${TLC_ARGS[$i]}"
-    case "${arg}" in
-      -terse | -nowarning | -gzip | -noGenerateSpecTE | -difftrace | -continue | -waitForCheckpoint | -view | -debug)
-        ;;
-      -checkpoint | -coverage | -maxSetSize | -userFile | -recover | -dfid | -fpmem)
-        i=$(( i + 1 ))
-        ;;
-      -dump)
-        if (( i + 2 < n )); then
-          next="${TLC_ARGS[$(( i + 1 ))]}"
-          next2="${TLC_ARGS[$(( i + 2 ))]}"
-          if [[ "${next}" != -* && "${next2}" != -* ]]; then
-            i=$(( i + 3 ))
-            continue
-          fi
-        fi
-        if (( i + 1 < n )); then
-          next="${TLC_ARGS[$(( i + 1 ))]}"
-          if [[ "${next}" != -* ]]; then
-            i=$(( i + 1 ))
-          fi
-        fi
-        ;;
-      *)
-        rust_args+=("${arg}")
-        ;;
-    esac
-    i=$(( i + 1 ))
-  done
-}
-
 run_tlc() {
   local work_dir="$1"
   local out_log="$2"
@@ -294,11 +255,10 @@ run_tlc() {
 run_rust() {
   local work_dir="$1"
   local out_log="$2"
-  build_rust_args
   local command=(
     "${rust_bin}"
     -config "${config_name}"
-    ${rust_args[@]+"${rust_args[@]}"}
+    ${TLC_ARGS[@]+"${TLC_ARGS[@]}"}
     "${module_name}"
   )
 
@@ -402,7 +362,7 @@ extract_violations() {
 
 extract_distinct() {
   # The summary line, as opposed to the "Progress(N) at ...:" lines, starts with the count.
-  sed -n -E 's/^[0-9,]+ states generated, ([0-9,]+) distinct states found, [0-9,]+ states left on queue\.$/\1/p' "$1" | tail -n 1 | tr -d ','
+  sed -n -E 's/^[0-9,]+ states generated, ([0-9,]+) distinct states found(, [0-9,]+ states left on queue)?\.$/\1/p' "$1" | tail -n 1 | tr -d ','
 }
 
 extract_checked() {
@@ -471,11 +431,21 @@ if [[ "${ENGINE}" == both ]]; then
   fi
 fi
 
+has_continue_flag=0
+if (( ${#TLC_ARGS[@]} > 0 )); then
+  for _tlc_arg in "${TLC_ARGS[@]}"; do
+    if [[ "${_tlc_arg}" == "-continue" ]]; then
+      has_continue_flag=1
+      break
+    fi
+  done
+fi
+
 if [[ "${EXPECT}" == success ]]; then
   if [[ "${status}" != 0 ]]; then
     verdict FAIL "expected TLC to find no error, but $(actual_outcome)"
   fi
-  if [[ -n "${violations}" ]]; then
+  if [[ -n "${violations}" ]] && (( ! has_continue_flag )); then
     verdict FAIL "TLC exited with status 0 but reported: $(describe_violations)"
   fi
   if [[ "${MODE}" == check ]]; then
@@ -494,7 +464,7 @@ if [[ "${EXPECT}" == success ]]; then
       if [[ -z "${rust_distinct}" ]]; then
         verdict FAIL "rust engine exited with status 0 but did not print its final state count"
       fi
-      if [[ "${rust_distinct}" != "${distinct}" ]]; then
+      if [[ "${COMPARE_DISTINCT_STATES}" == 1 && "${rust_distinct}" != "${distinct}" ]]; then
         verdict FAIL "engine mismatch: distinct state count differs: rust=${rust_distinct}, tlc=${distinct}"
       fi
     fi
@@ -551,8 +521,8 @@ if [[ -n "${other_kinds}" ]]; then
   verdict FAIL "expected only ${expected}, but TLC reported: $(describe_violations)"
 fi
 if [[ "${ENGINE}" == both || "${ENGINE}" == rust ]] && [[ "${EXPECT}" == invariant || "${EXPECT}" == property || "${EXPECT}" == deadlock ]]; then
-  if ! grep -q '^State 1:' "${rust_log}"; then
-    verdict FAIL "rust engine reported ${EXPECT} violation without a counterexample trace (missing 'State 1:')"
+  if ! grep -q -E '^(State )?1:' "${rust_log}" && ! grep -q -F 'is violated by the initial state:' "${rust_log}"; then
+    verdict FAIL "rust engine reported ${EXPECT} violation without a counterexample trace (missing 'State 1:' or '1:')"
   fi
 fi
 

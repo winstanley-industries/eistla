@@ -8,9 +8,14 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::{Arc, RwLock};
 
-use crate::eval::{EvalError, EvalErrorKind, EvalResult};
-use crate::intern::{AtomId, InternTable, Span, StrId};
-use crate::value::{BuiltinSet, LazySet, Perm, Value};
+use crate::eval::{EvalError, EvalErrorKind, EvalResult, check_max_set_size_tlc};
+use crate::intern::{AtomId, InternTable, Span, StrId, with_active_intern};
+use crate::value::{
+    BuiltinSet, LambdaFuncEval, LazyFunc, LazySet, Perm, SetPredEval, UnnormFlag, Value,
+    new_unnorm_flag,
+};
+
+const MAX_LAZY_ENUM_GUARD: u128 = 1_000_000;
 
 pub use crate::value::ExceptPathKey;
 
@@ -20,8 +25,6 @@ pub use crate::value::ExceptPathKey;
 
 const DEFAULT_FIRST_CHUNK_WORDS: usize = 8 * 1024; // 64 KiB
 const MAX_CHUNK_WORDS: usize = 1024 * 1024; // 8 MiB
-const MAX_ENUM_SET_CARD: usize = 1_000_000;
-const MAX_ENUM_SET_CARD_U128: u128 = 1_000_000;
 
 #[derive(Clone, Copy)]
 struct RawChunk {
@@ -62,6 +65,9 @@ pub struct Bump {
     cap: Cell<usize>,
     cur_idx: Cell<usize>,
     chunks: RefCell<Vec<RawChunk>>,
+    drop_arcs: RefCell<Vec<*const dyn SetPredEval>>,
+    drop_funcs: RefCell<Vec<*const LazyFunc>>,
+    drop_unnorm_flags: RefCell<Vec<*const dyn UnnormFlag>>,
     next_chunk_words: Cell<usize>,
     immortal: bool,
 }
@@ -74,11 +80,33 @@ impl Default for Bump {
 
 impl Drop for Bump {
     fn drop(&mut self) {
+        for raw in self.drop_arcs.get_mut().drain(..) {
+            // SAFETY: Each pointer was produced by `Arc::into_raw` when pushed to `drop_arcs`.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
+        for raw in self.drop_funcs.get_mut().drain(..) {
+            // SAFETY: Each pointer was produced by `Arc::into_raw` when pushed to `drop_funcs`.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
+        for raw in self.drop_unnorm_flags.get_mut().drain(..) {
+            // SAFETY: Each pointer was produced by `Arc::into_raw` when pushed to `drop_unnorm_flags`.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
         for chunk in self.chunks.get_mut().drain(..) {
             // SAFETY: Each chunk is uniquely owned until `Drop` / `into_frozen`.
             unsafe { free_raw_chunk(chunk) };
         }
     }
+}
+
+/// Saved write cursor inside a [`Bump`] arena for scoped rollback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BumpCheckpoint {
+    cur_idx: usize,
+    pos: usize,
+    drop_arcs_len: usize,
+    drop_funcs_len: usize,
+    drop_unnorm_flags_len: usize,
 }
 
 impl Bump {
@@ -112,9 +140,36 @@ impl Bump {
             cap: Cell::new(first.words),
             cur_idx: Cell::new(0),
             chunks: RefCell::new(vec![first]),
+            drop_arcs: RefCell::new(Vec::new()),
+            drop_funcs: RefCell::new(Vec::new()),
+            drop_unnorm_flags: RefCell::new(Vec::new()),
             next_chunk_words: Cell::new((words.saturating_mul(2)).min(MAX_CHUNK_WORDS)),
             immortal,
         }
+    }
+
+    /// Stores an [`Arc<dyn SetPredEval>`] to be dropped when this arena resets or drops.
+    #[inline]
+    pub fn alloc_set_pred(&self, pred: Arc<dyn SetPredEval>) -> *const dyn SetPredEval {
+        let raw = Arc::into_raw(pred);
+        self.drop_arcs.borrow_mut().push(raw);
+        raw
+    }
+
+    /// Stores an [`Arc<LazyFunc>`] to be dropped when this arena resets or drops.
+    #[inline]
+    pub fn alloc_lazy_func(&self, func: Arc<LazyFunc>) -> *const LazyFunc {
+        let raw = Arc::into_raw(func);
+        self.drop_funcs.borrow_mut().push(raw);
+        raw
+    }
+
+    /// Stores an [`Arc<dyn UnnormFlag>`] to be dropped when this arena resets or drops.
+    #[inline]
+    pub fn alloc_unnorm_flag(&self, flag: Arc<dyn UnnormFlag>) -> *const dyn UnnormFlag {
+        let raw = Arc::into_raw(flag);
+        self.drop_unnorm_flags.borrow_mut().push(raw);
+        raw
     }
 
     /// Returns `true` if allocations in this arena live for the entire BFS run.
@@ -331,6 +386,18 @@ impl Bump {
     /// Panics if called on an immortal arena (`Bump::new_immortal`).
     pub fn reset(&mut self) {
         assert!(!self.immortal, "Cannot reset an immortal Bump arena");
+        for raw in self.drop_arcs.get_mut().drain(..) {
+            // SAFETY: All values allocated in prior cycles are invalidated on `reset(&mut self)`.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
+        for raw in self.drop_funcs.get_mut().drain(..) {
+            // SAFETY: All values allocated in prior cycles are invalidated on `reset(&mut self)`.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
+        for raw in self.drop_unnorm_flags.get_mut().drain(..) {
+            // SAFETY: All values allocated in prior cycles are invalidated on `reset(&mut self)`.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
         let chunks = self.chunks.get_mut();
         if let Some(first) = chunks.first() {
             self.ptr.set(first.ptr.as_ptr());
@@ -340,11 +407,75 @@ impl Bump {
         }
     }
 
+    /// Captures the current write cursor of this arena for a later [`Bump::restore`].
+    #[inline]
+    #[must_use]
+    pub fn checkpoint(&self) -> BumpCheckpoint {
+        BumpCheckpoint {
+            cur_idx: self.cur_idx.get(),
+            pos: self.pos.get(),
+            drop_arcs_len: self.drop_arcs.borrow().len(),
+            drop_funcs_len: self.drop_funcs.borrow().len(),
+            drop_unnorm_flags_len: self.drop_unnorm_flags.borrow().len(),
+        }
+    }
+
+    /// Restores the write cursor to `cp` without freeing chunk memory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is an immortal arena (`self.immortal`).
+    ///
+    /// # Safety
+    ///
+    /// Caller must guarantee that no live reference or `AVal` allocated after `cp`
+    /// outlives this call, and that `self` is not an immortal arena (`!self.immortal`).
+    pub unsafe fn restore(&self, cp: BumpCheckpoint) {
+        assert!(!self.immortal, "Cannot restore an immortal Bump arena");
+        {
+            let mut arcs = self.drop_arcs.borrow_mut();
+            while arcs.len() > cp.drop_arcs_len {
+                if let Some(raw) = arcs.pop() {
+                    // SAFETY: Caller guarantees all values allocated after `cp` are dead.
+                    unsafe { drop(Arc::from_raw(raw)) };
+                }
+            }
+        }
+        {
+            let mut funcs = self.drop_funcs.borrow_mut();
+            while funcs.len() > cp.drop_funcs_len {
+                if let Some(raw) = funcs.pop() {
+                    // SAFETY: Caller guarantees all values allocated after `cp` are dead.
+                    unsafe { drop(Arc::from_raw(raw)) };
+                }
+            }
+        }
+        {
+            let mut flags = self.drop_unnorm_flags.borrow_mut();
+            while flags.len() > cp.drop_unnorm_flags_len {
+                if let Some(raw) = flags.pop() {
+                    // SAFETY: Caller guarantees all values allocated after `cp` are dead.
+                    unsafe { drop(Arc::from_raw(raw)) };
+                }
+            }
+        }
+        let chunks = self.chunks.borrow();
+        if let Some(chunk) = chunks.get(cp.cur_idx) {
+            self.cur_idx.set(cp.cur_idx);
+            self.ptr.set(chunk.ptr.as_ptr());
+            self.cap.set(chunk.words);
+            self.pos.set(cp.pos);
+        }
+    }
+
     /// Converts this mutable arena into a `Send + Sync` immutable [`FrozenArena`].
     #[must_use]
     pub fn into_frozen(mut self) -> FrozenArena {
         FrozenArena {
             chunks: std::mem::take(self.chunks.get_mut()),
+            drop_arcs: std::mem::take(self.drop_arcs.get_mut()),
+            drop_funcs: std::mem::take(self.drop_funcs.get_mut()),
+            drop_unnorm_flags: std::mem::take(self.drop_unnorm_flags.get_mut()),
             immortal: self.immortal,
         }
     }
@@ -357,6 +488,18 @@ impl Bump {
     #[must_use]
     pub fn from_frozen(mut frozen: FrozenArena) -> Self {
         assert!(!frozen.immortal, "Cannot reclaim an immortal FrozenArena");
+        for raw in frozen.drop_arcs.drain(..) {
+            // SAFETY: All allocations in `frozen` are invalidated when reclaimed.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
+        for raw in frozen.drop_funcs.drain(..) {
+            // SAFETY: All allocations in `frozen` are invalidated when reclaimed.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
+        for raw in frozen.drop_unnorm_flags.drain(..) {
+            // SAFETY: All allocations in `frozen` are invalidated when reclaimed.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
         let chunks = std::mem::take(&mut frozen.chunks);
         let (ptr, cap) = if let Some(first) = chunks.first() {
             (first.ptr.as_ptr(), first.words)
@@ -374,6 +517,9 @@ impl Bump {
             cap: Cell::new(cap),
             cur_idx: Cell::new(0),
             chunks: RefCell::new(chunks),
+            drop_arcs: RefCell::new(Vec::new()),
+            drop_funcs: RefCell::new(Vec::new()),
+            drop_unnorm_flags: RefCell::new(Vec::new()),
             next_chunk_words: Cell::new(next),
             immortal: frozen.immortal,
         }
@@ -406,6 +552,9 @@ impl Bump {
 /// Immutable, `Send + Sync` view of arena chunks shared across worker threads.
 pub struct FrozenArena {
     chunks: Vec<RawChunk>,
+    drop_arcs: Vec<*const dyn SetPredEval>,
+    drop_funcs: Vec<*const LazyFunc>,
+    drop_unnorm_flags: Vec<*const dyn UnnormFlag>,
     immortal: bool,
 }
 
@@ -417,6 +566,18 @@ unsafe impl Sync for FrozenArena {}
 
 impl Drop for FrozenArena {
     fn drop(&mut self) {
+        for raw in self.drop_arcs.drain(..) {
+            // SAFETY: `FrozenArena` owns all remaining allocations when dropped.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
+        for raw in self.drop_funcs.drain(..) {
+            // SAFETY: `FrozenArena` owns all remaining allocations when dropped.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
+        for raw in self.drop_unnorm_flags.drain(..) {
+            // SAFETY: `FrozenArena` owns all remaining allocations when dropped.
+            unsafe { drop(Arc::from_raw(raw)) };
+        }
         for chunk in self.chunks.drain(..) {
             // SAFETY: `FrozenArena` owns all remaining chunks when dropped.
             unsafe { free_raw_chunk(chunk) };
@@ -881,8 +1042,18 @@ const TAG_SPARSE_ATOM_FUNC: u8 = 13;
 const TAG_DENSE_INT_FUNC: u8 = 14;
 const TAG_FUNC: u8 = 15;
 const TAG_LAZY_SET: u8 = 16;
+const TAG_INFINITY: u8 = 17;
+const TAG_REAL_BOX: u8 = 18;
+const TAG_LAZY_FUNC: u8 = 19;
 
 const FIRST_PTR_TAG: u8 = TAG_INT_RANGE_BOX;
+
+/// Arena-boxed reduced rational number (`den > 1`, `gcd(|num|, den) == 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AReal {
+    pub num: i64,
+    pub den: i64,
+}
 
 /// Flag indicating backing arena slices live in an immortal `'const` arena.
 pub const FLAG_IMMORTAL: u8 = 0x01;
@@ -890,6 +1061,8 @@ const FLAG_LAZY_FINITE: u8 = 0x02;
 const FLAG_ALL_IMMEDIATE: u8 = 0x04;
 const FLAG_NO_ATOMS: u8 = 0x08;
 const FLAG_HAS_LAZY_SET: u8 = 0x10;
+const FLAG_RANGE_ORIGIN: u8 = 0x20;
+const FLAG_UNNORM: u8 = 0x40;
 const HEADER_EQ_MASK: u64 = !0xFF00_u64;
 
 #[inline]
@@ -945,6 +1118,14 @@ pub enum ALazySet<'a> {
     Intersect(&'a [AVal<'a>]),
     Diff(AVal<'a>, AVal<'a>),
     Cross(&'a [AVal<'a>]),
+    SetPred {
+        base: AVal<'a>,
+        pred: *const dyn SetPredEval,
+    },
+    Unnorm {
+        items: &'a [AVal<'a>],
+        norm: *const dyn UnnormFlag,
+    },
 }
 
 /// Canonical 16-byte, `Copy`, zero-`Drop` TLA+ runtime value backed by arena `'a`.
@@ -971,6 +1152,13 @@ impl std::fmt::Debug for AVal<'_> {
             .finish()
     }
 }
+
+/// Literal compatibility flag: value can be compared via `=`/`#` against an integer literal.
+pub const STUTTER_REQ_INT: u8 = 1 << 0;
+/// Literal compatibility flag: value can be compared via `=`/`#` against a boolean literal.
+pub const STUTTER_REQ_BOOL: u8 = 1 << 1;
+/// Literal compatibility flag: value can be compared via `=`/`#` against a string literal.
+pub const STUTTER_REQ_STR: u8 = 1 << 2;
 
 impl<'a> AVal<'a> {
     #[inline]
@@ -1011,14 +1199,14 @@ impl<'a> AVal<'a> {
 
     #[inline]
     const fn is_immediate(self) -> bool {
-        self.tag() < FIRST_PTR_TAG
+        self.tag() < FIRST_PTR_TAG || self.tag() == TAG_INFINITY
     }
 
     /// Returns `true` if `self` holds an inline scalar/bitset value with no arena pointers.
     #[inline]
     #[must_use]
     pub const fn is_immediate_value(self) -> bool {
-        self.tag() < FIRST_PTR_TAG
+        self.tag() < FIRST_PTR_TAG || self.tag() == TAG_INFINITY
     }
 
     /// Returns `true` if values in this [`AVal`] reside in an immortal arena (or inline immediate).
@@ -1049,11 +1237,67 @@ impl<'a> AVal<'a> {
         (self.flags() & FLAG_HAS_LAZY_SET) != 0
     }
 
-    /// Returns `true` if `self` is a sequence (`TAG_SEQ`).
+    /// Returns `true` if `self` is a concrete function/record/sequence whose range values
+    /// are all guaranteed compatible (`=`, `#`) with every literal class in `req_mask`
+    /// (`STUTTER_REQ_INT | STUTTER_REQ_BOOL | STUTTER_REQ_STR`).
+    #[must_use]
+    pub fn all_func_range_compatible_with_lit_mask(self, req_mask: u8) -> bool {
+        if req_mask == 0 {
+            return true;
+        }
+        if self.has_lazy_set() {
+            return false;
+        }
+        let val_ok = |v: Self| -> bool {
+            let tag = v.tag();
+            if tag == TAG_ATOM {
+                return true;
+            }
+            if (req_mask & STUTTER_REQ_INT) != 0
+                && !matches!(tag, TAG_INT | TAG_REAL_BOX | TAG_INFINITY)
+            {
+                return false;
+            }
+            if (req_mask & STUTTER_REQ_BOOL) != 0 && tag != TAG_BOOL {
+                return false;
+            }
+            if (req_mask & STUTTER_REQ_STR) != 0 && tag != TAG_STR {
+                return false;
+            }
+            true
+        };
+        match self.tag() {
+            TAG_SEQ | TAG_RECORD | TAG_DENSE_ATOM_FUNC => {
+                self.as_aval_slice().iter().copied().all(val_ok)
+            }
+            TAG_SPARSE_ATOM_FUNC => self
+                .as_sparse_atom_entries()
+                .iter()
+                .all(|&(_, v)| val_ok(v)),
+            TAG_DENSE_INT_FUNC => self.as_dense_int_func().vals.iter().copied().all(val_ok),
+            TAG_FUNC => self.as_func_entries().iter().all(|&(_, v)| val_ok(v)),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `self` is a sequence (`TAG_SEQ` or empty `TAG_FUNC`).
     #[inline]
     #[must_use]
     pub const fn is_seq(self) -> bool {
-        self.tag() == TAG_SEQ
+        self.tag() == TAG_SEQ || (self.tag() == TAG_FUNC && self.len() == 0)
+    }
+
+    /// Returns `true` if `self` is an interned string (`TAG_STR`).
+    #[inline]
+    #[must_use]
+    pub const fn is_str(self) -> bool {
+        self.tag() == TAG_STR
+    }
+
+    #[inline]
+    #[must_use]
+    const fn is_empty_seq_or_func(self) -> bool {
+        self.len() == 0 && matches!(self.tag(), TAG_SEQ | TAG_FUNC)
     }
 
     /// Returns `true` if `self` is a set value (finite or lazy).
@@ -1061,6 +1305,108 @@ impl<'a> AVal<'a> {
     #[must_use]
     pub const fn is_set(self) -> bool {
         self.is_set_tag()
+    }
+
+    /// Returns `true` if `self` is an unmaterialized [`ALazySet`].
+    #[inline]
+    #[must_use]
+    pub const fn is_lazy_set(self) -> bool {
+        self.tag() == TAG_LAZY_SET
+    }
+
+    /// Returns `true` if `self` is an unmaterialized normalized [`ALazySet`] (not `ALazySet::Unnorm`).
+    #[inline]
+    #[must_use]
+    pub fn is_normalized_lazy_set(self) -> bool {
+        self.tag() == TAG_LAZY_SET && !matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. })
+    }
+
+    /// Returns `true` if constructing `[x \in self |-> ...]` should build a lazy `TAG_LAZY_FUNC`,
+    /// matching TLC's `FcnLambdaValue` evaluation semantics.
+    #[must_use]
+    pub fn should_build_lazy_func(self, shapes: &ShapeTable) -> bool {
+        let _ = shapes;
+        matches!(self.tag(), TAG_LAZY_SET | TAG_STR_SET)
+            || self.try_as_int_range().is_some_and(|(lo, hi)| {
+                (i128::from(hi) - i128::from(lo) + 1)
+                    > i128::try_from(MAX_LAZY_ENUM_GUARD).unwrap_or(i128::MAX)
+            })
+            || (self.tag() == TAG_SET
+                && self
+                    .as_aval_slice()
+                    .iter()
+                    .any(|&it| matches!(it.tag(), TAG_STR | TAG_SEQ) || it.has_lazy_set()))
+    }
+
+    /// Returns `true` if `self` is or contains any `Str` or `Seq` value or domain.
+    #[must_use]
+    pub fn contains_str_or_seq(self) -> bool {
+        match self.tag() {
+            TAG_STR | TAG_SEQ | TAG_STR_SET | TAG_LAZY_FUNC => true,
+            TAG_RECORD => self.len() > 0,
+            TAG_SET => self
+                .as_aval_slice()
+                .iter()
+                .any(|&it| it.contains_str_or_seq()),
+            TAG_FUNC => self
+                .as_func_entries()
+                .iter()
+                .any(|&(k, v)| k.contains_str_or_seq() || v.contains_str_or_seq()),
+            TAG_DENSE_ATOM_FUNC => self
+                .as_aval_slice()
+                .iter()
+                .any(|&v| v.contains_str_or_seq()),
+            TAG_SPARSE_ATOM_FUNC => self
+                .as_sparse_atom_entries()
+                .iter()
+                .any(|&(_, v)| v.contains_str_or_seq()),
+            TAG_DENSE_INT_FUNC => self
+                .as_dense_int_func()
+                .vals
+                .iter()
+                .any(|&v| v.contains_str_or_seq()),
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::Builtin(BuiltinSet::Str) | ALazySet::Seq(_) => true,
+                ALazySet::Unnorm { items, .. } => items.iter().any(|&it| it.contains_str_or_seq()),
+                ALazySet::Union(parts) | ALazySet::Intersect(parts) | ALazySet::Cross(parts) => {
+                    parts.iter().any(|&p| p.contains_str_or_seq())
+                }
+                ALazySet::Diff(l, _) | ALazySet::Subset(l) | ALazySet::SetPred { base: l, .. } => {
+                    l.contains_str_or_seq()
+                }
+                ALazySet::FuncSet { domain, codomain } => {
+                    domain.contains_str_or_seq() || codomain.contains_str_or_seq()
+                }
+                ALazySet::RecordSet { fields, .. } => !fields.is_empty(),
+                ALazySet::Builtin(_) => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if function/record `self`'s domain contains `Str`, `Seq`, or a `LazySet`.
+    #[must_use]
+    pub fn domain_has_str_or_seq(self) -> bool {
+        match self.tag() {
+            TAG_RECORD => self.len() > 0,
+            TAG_FUNC => self
+                .as_func_entries()
+                .iter()
+                .any(|&(k, _)| k.contains_str_or_seq()),
+            TAG_LAZY_FUNC => {
+                let dom = self.as_lazy_func().eval.domain();
+                matches!(dom, Value::LazySet(_)) || dom.should_build_lazy_func()
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `self` is a `TAG_LAZY_FUNC` whose domain is an unmaterialized [`LazySet`].
+    #[inline]
+    #[must_use]
+    pub fn has_lazy_domain(self) -> bool {
+        self.tag() == TAG_LAZY_FUNC
+            && matches!(self.as_lazy_func().eval.domain(), Value::LazySet(_))
     }
 
     /// Returns `true` if `self` is a dense atom-keyed function (`TAG_DENSE_ATOM_FUNC`).
@@ -1121,6 +1467,176 @@ impl<'a> AVal<'a> {
 
     #[inline]
     #[must_use]
+    pub const fn infinity(neg: bool) -> Self {
+        Self::from_parts(
+            TAG_INFINITY,
+            FLAG_IMMORTAL | FLAG_NO_ATOMS,
+            0,
+            0,
+            neg as u64,
+        )
+    }
+
+    #[inline]
+    fn real_boxed(num: i64, den: i64, bump: &'a Bump) -> Self {
+        let boxed = bump.alloc_one(AReal { num, den });
+        let flags = if bump.is_immortal() {
+            FLAG_IMMORTAL | FLAG_NO_ATOMS
+        } else {
+            FLAG_NO_ATOMS
+        };
+        Self::from_parts(
+            TAG_REAL_BOX,
+            flags,
+            0,
+            0,
+            std::ptr::from_ref(boxed) as usize as u64,
+        )
+    }
+
+    /// Constructs a canonical normalized rational (`Int` if reduced `den == 1`, else `AReal`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::DivisionByZero`] if `den == 0` or [`EvalErrorKind::EvalFailure`]
+    /// on `i64` overflow.
+    pub fn make_rational(num: i128, den: i128, bump: &'a Bump, span: Span) -> EvalResult<Self> {
+        match Value::make_rational(num, den, span)? {
+            Value::Int(n) => Ok(Self::int(n)),
+            Value::Real(n, d) => Ok(Self::real_boxed(n, d, bump)),
+            _ => unreachable!("make_rational returns Int or Real"),
+        }
+    }
+
+    /// Parses a decimal literal string into an `AVal` (`TAG_INT` or `TAG_REAL_BOX`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::EvalFailure`] on malformed syntax or overflow.
+    pub fn parse_real_literal(s: &str, bump: &'a Bump, span: Span) -> EvalResult<Self> {
+        match Value::parse_real_literal(s, span)? {
+            Value::Int(n) => Ok(Self::int(n)),
+            Value::Real(n, d) => Ok(Self::real_boxed(n, d, bump)),
+            _ => unreachable!("parse_real_literal returns Int or Real"),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_rational(self) -> Option<(i128, i128)> {
+        match self.tag() {
+            TAG_INT => Some((i128::from(self.payload.cast_signed()), 1)),
+            TAG_REAL_BOX => {
+                let r = self.as_real_box();
+                Some((i128::from(r.num), i128::from(r.den)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates unary negation `-self` over `Int`, `Real`, and `Infinity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on type error or overflow.
+    #[inline]
+    pub fn arith_neg(self, bump: &'a Bump, span: Span) -> EvalResult<Self> {
+        match self.tag() {
+            TAG_INT => self
+                .payload
+                .cast_signed()
+                .checked_neg()
+                .map(Self::int)
+                .ok_or_else(|| {
+                    EvalError::new(
+                        EvalErrorKind::EvalFailure {
+                            message: "Integer negation overflow".to_owned(),
+                        },
+                        span,
+                    )
+                }),
+            TAG_REAL_BOX => {
+                let r = self.as_real_box();
+                let nn = r.num.checked_neg().ok_or_else(|| {
+                    EvalError::new(
+                        EvalErrorKind::EvalFailure {
+                            message: "Rational negation overflow".to_owned(),
+                        },
+                        span,
+                    )
+                })?;
+                Ok(Self::real_boxed(nn, r.den, bump))
+            }
+            TAG_INFINITY => Ok(Self::infinity(self.payload == 0)),
+            _ => Err(err_type_static("Unary '-' requires numeric operand", span)),
+        }
+    }
+
+    /// Evaluates numeric binary arithmetic (`+`, `-`, `*`, `/`, `^`) over `Int`, `Real`, and
+    /// `Infinity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on type mismatch, division by zero, indeterminate infinity ops,
+    /// or overflow.
+    pub fn arith_binop(
+        self,
+        op: crate::hir::BinOp,
+        other: Self,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        let to_num = |v: Self| -> EvalResult<Value> {
+            match v.tag() {
+                TAG_INT => Ok(Value::Int(v.payload.cast_signed())),
+                TAG_REAL_BOX => {
+                    let r = v.as_real_box();
+                    Ok(Value::Real(r.num, r.den))
+                }
+                TAG_INFINITY => Ok(Value::Infinity(v.payload != 0)),
+                _ => Err(err_type_static(
+                    "Arithmetic operation requires numeric operands",
+                    span,
+                )),
+            }
+        };
+        let l = to_num(self)?;
+        let r = to_num(other)?;
+        match Value::arith_binop(op, &l, &r, span)? {
+            Value::Int(n) => Ok(Self::int(n)),
+            Value::Real(n, d) => Ok(Self::real_boxed(n, d, bump)),
+            Value::Infinity(neg) => Ok(Self::infinity(neg)),
+            _ => unreachable!("arith_binop returns numeric value"),
+        }
+    }
+
+    /// Evaluates numeric comparison (`<`, `<=`, `>`, `>=`) over `Int`, `Real`, and `Infinity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::TypeError`] if either operand is non-numeric.
+    pub fn arith_cmp(self, op: crate::hir::BinOp, other: Self, span: Span) -> EvalResult<bool> {
+        let to_num = |v: Self| -> EvalResult<Value> {
+            match v.tag() {
+                TAG_INT => Ok(Value::Int(v.payload.cast_signed())),
+                TAG_REAL_BOX => {
+                    let r = v.as_real_box();
+                    Ok(Value::Real(r.num, r.den))
+                }
+                TAG_INFINITY => Ok(Value::Infinity(v.payload != 0)),
+                _ => Err(err_type_static(
+                    "Comparison requires numeric operands",
+                    span,
+                )),
+            }
+        };
+        let l = to_num(self)?;
+        let r = to_num(other)?;
+        Value::arith_cmp(op, &l, &r, span)
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn str_id(s: StrId) -> Self {
         Self::from_parts(TAG_STR, FLAG_IMMORTAL | FLAG_NO_ATOMS, s.0, 0, 0)
     }
@@ -1152,10 +1668,48 @@ impl<'a> AVal<'a> {
     #[inline]
     #[must_use]
     pub const fn int_set(mask: u64) -> Self {
+        Self::int_set_with_flags(mask, FLAG_IMMORTAL | FLAG_NO_ATOMS)
+    }
+
+    #[inline]
+    #[must_use]
+    const fn int_set_with_flags(mask: u64, flags: u8) -> Self {
         if mask == 0 {
             Self::empty_set()
         } else {
-            Self::from_parts(TAG_INT_SET, FLAG_IMMORTAL | FLAG_NO_ATOMS, 0, 0, mask)
+            Self::from_parts(TAG_INT_SET, flags, 0, 0, mask)
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn without_range_origin(self) -> Self {
+        Self {
+            header: self.header & !((FLAG_RANGE_ORIGIN as u64) << 8),
+            payload: self.payload,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn set_exact_len(self) -> Option<usize> {
+        match self.tag() {
+            TAG_ATOM_SET | TAG_INT_SET | TAG_STR_SET => Some(self.payload.count_ones() as usize),
+            TAG_INT_RANGE | TAG_INT_RANGE_BOX => {
+                let (lo, hi) = if self.tag() == TAG_INT_RANGE {
+                    self.as_int_range_inline()
+                } else {
+                    self.as_int_range_box()
+                };
+                if hi >= lo {
+                    Some(usize::try_from(i128::from(hi) - i128::from(lo) + 1).unwrap_or(usize::MAX))
+                } else {
+                    Some(0)
+                }
+            }
+            TAG_SET => Some(self.len()),
+            _ => None,
         }
     }
 
@@ -1170,11 +1724,42 @@ impl<'a> AVal<'a> {
         }
     }
 
-    /// Canonical empty sequence `<<>>` (also empty record / empty function).
+    /// Unnormalized non-empty bitset over `StrId` in `0..64` (used for `DOMAIN record` so
+    /// `(Str, Seq)` equality checks match TLC `SetEnumValue(isNormalized=false)`).
+    #[inline]
+    #[must_use]
+    pub const fn str_set_unnorm(mask: u64) -> Self {
+        if mask == 0 {
+            Self::empty_set()
+        } else {
+            Self::from_parts(
+                TAG_STR_SET,
+                FLAG_IMMORTAL | FLAG_NO_ATOMS | FLAG_UNNORM,
+                0,
+                0,
+                mask,
+            )
+        }
+    }
+
+    /// Canonical empty sequence `<<>>` (also empty record).
     #[inline]
     #[must_use]
     pub const fn empty_seq() -> Self {
         Self::from_parts(TAG_SEQ, FLAG_IMMORTAL | FLAG_NO_ATOMS, 0, 0, 0)
+    }
+
+    /// Canonical empty function `[x \in {} |-> ...]` (equal to `<<>>`, distinct tag so `EXCEPT` succeeds).
+    #[inline]
+    #[must_use]
+    pub const fn empty_func() -> Self {
+        Self::from_parts(
+            TAG_FUNC,
+            FLAG_IMMORTAL | FLAG_NO_ATOMS | FLAG_ALL_IMMEDIATE,
+            0,
+            0,
+            0,
+        )
     }
 
     /// Boolean domain `BOOLEAN = {FALSE, TRUE}`.
@@ -1286,7 +1871,7 @@ impl<'a> AVal<'a> {
     #[inline]
     fn dense_atom_func(base: AtomId, vals: &'a [AVal<'a>], immortal: bool) -> Self {
         if vals.is_empty() {
-            return Self::empty_seq();
+            return Self::empty_func();
         }
         let len = u32::try_from(vals.len()).expect("dense atom func len fits u32");
         let flags = container_flags(vals, immortal, false);
@@ -1302,7 +1887,7 @@ impl<'a> AVal<'a> {
     #[inline]
     fn sparse_atom_func(entries: &'a [(AtomId, AVal<'a>)], immortal: bool) -> Self {
         if entries.is_empty() {
-            return Self::empty_seq();
+            return Self::empty_func();
         }
         let len = u32::try_from(entries.len()).expect("sparse atom func len fits u32");
         let mut all_immortal = immortal;
@@ -1335,7 +1920,7 @@ impl<'a> AVal<'a> {
     #[inline]
     fn dense_int_func(base: i64, vals: &'a [AVal<'a>], bump: &'a Bump) -> Self {
         if vals.is_empty() {
-            return Self::empty_seq();
+            return Self::empty_func();
         }
         if base == 1 {
             return Self::from_seq_slice(vals, bump.is_immortal());
@@ -1364,7 +1949,7 @@ impl<'a> AVal<'a> {
     #[inline]
     fn general_func(entries: &'a [(AVal<'a>, AVal<'a>)], immortal: bool) -> Self {
         if entries.is_empty() {
-            return Self::empty_seq();
+            return Self::empty_func();
         }
         let len = u32::try_from(entries.len()).expect("func len fits u32");
         let mut all_immortal = immortal;
@@ -1422,6 +2007,18 @@ impl<'a> AVal<'a> {
             }
             ALazySet::Diff(l, r) => {
                 (l.is_immediate() || l.is_immortal()) && (r.is_immediate() || r.is_immortal())
+            }
+            ALazySet::SetPred { base, .. } => base.is_immediate() || base.is_immortal(),
+            ALazySet::Unnorm { items, .. } => {
+                let mut i = 0;
+                while i < items.len() {
+                    let p = items[i];
+                    if !(p.is_immediate() || p.is_immortal()) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
             }
         }
     }
@@ -1526,6 +2123,85 @@ impl<'a> AVal<'a> {
         unsafe { &*self.payload_ptr::<ALazySet<'a>>() }
     }
 
+    #[inline]
+    fn as_real_box(self) -> AReal {
+        // SAFETY: `TAG_REAL_BOX` payload stores `&'a AReal`.
+        unsafe { *self.payload_ptr::<AReal>() }
+    }
+
+    #[inline]
+    fn as_lazy_func(self) -> &'a LazyFunc {
+        // SAFETY: `TAG_LAZY_FUNC` payload stores `Arc::into_raw(Arc<LazyFunc>)` kept alive by `'a`.
+        unsafe { &*self.payload_ptr::<LazyFunc>() }
+    }
+
+    #[inline]
+    fn clone_lazy_func_arc(self) -> Arc<LazyFunc> {
+        let raw = self.payload_ptr::<LazyFunc>();
+        // SAFETY: `raw` was produced by `Arc::into_raw` and remains valid for `'a`.
+        unsafe {
+            Arc::increment_strong_count(raw);
+            Arc::from_raw(raw)
+        }
+    }
+
+    /// Arena-backed lazy/recursive function constructor.
+    #[inline]
+    #[must_use]
+    pub fn make_lazy_func(func: Arc<LazyFunc>, bump: &'a Bump) -> Self {
+        let raw = bump.alloc_lazy_func(func);
+        let flags = FLAG_HAS_LAZY_SET | if bump.is_immortal() { FLAG_IMMORTAL } else { 0 };
+        Self::from_parts(TAG_LAZY_FUNC, flags, 0, 0, raw as usize as u64)
+    }
+
+    /// Returns `true` if `self` is a `TAG_LAZY_FUNC` over an infinite domain.
+    #[inline]
+    #[must_use]
+    pub fn is_infinite_lazy_func(self) -> bool {
+        self.tag() == TAG_LAZY_FUNC
+            && !self
+                .as_lazy_func()
+                .eval
+                .domain()
+                .allows_empty_cross_enum(Span::default())
+    }
+
+    /// Returns `true` if `self` is a `TAG_LAZY_FUNC` whose domain requires the
+    /// lazy function-construction fallback (infinite domain, `should_build_lazy_func`,
+    /// or exceeding enumeration limits).
+    #[inline]
+    #[must_use]
+    pub fn lazy_func_needs_lazy_domain_fallback(self) -> bool {
+        if self.tag() != TAG_LAZY_FUNC {
+            return false;
+        }
+        let dom = self.as_lazy_func().eval.domain();
+        !dom.allows_empty_cross_enum(Span::default())
+            || dom.should_build_lazy_func()
+            || dom.exceeds_enum_limit(Span::default()).unwrap_or(true)
+    }
+
+    /// Returns `true` if `self` is a `TAG_LAZY_FUNC` whose domain is infinite or
+    /// exceeds the lazy-set enumeration limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if evaluating the domain's enumeration limit fails.
+    #[inline]
+    pub fn is_lazy_func_exceeding_enum_limit(self, span: Span) -> EvalResult<bool> {
+        if self.tag() != TAG_LAZY_FUNC {
+            return Ok(false);
+        }
+        self.as_lazy_func().eval.domain().exceeds_enum_limit(span)
+    }
+
+    /// Returns `true` if `self` is any function-like value (seq, record, atom/int/general/lazy func).
+    #[inline]
+    #[must_use]
+    pub const fn is_func_like(self) -> bool {
+        self.is_func_tag()
+    }
+
     // -----------------------------------------------------------------------
     // Bitwise & Semantic Equality / Total Ordering
     // -----------------------------------------------------------------------
@@ -1572,10 +2248,10 @@ impl<'a> AVal<'a> {
     /// Returns [`EvalErrorKind::TypeError`] if not `Seq`.
     #[inline]
     pub fn as_seq(self, span: Span) -> EvalResult<&'a [AVal<'a>]> {
-        if self.tag() == TAG_SEQ {
-            Ok(self.as_aval_slice())
-        } else {
-            Err(err_type_static("Expected sequence value", span))
+        match self.tag() {
+            TAG_SEQ => Ok(self.as_aval_slice()),
+            TAG_FUNC if self.len() == 0 => Ok(&[]),
+            _ => Err(err_type_static("Expected sequence value", span)),
         }
     }
 
@@ -1600,7 +2276,7 @@ impl<'a> AVal<'a> {
         }
         match self.tag() {
             TAG_ATOM => (1, 1),
-            TAG_LAZY_SET => (3, 0),
+            TAG_LAZY_SET | TAG_LAZY_FUNC => (3, 0),
             _ => (2, self.shallow_sym_weight()),
         }
     }
@@ -1718,17 +2394,23 @@ impl<'a> AVal<'a> {
                 parts[0].ensure_is_set(span)?;
                 return Ok(parts[0]);
             }
-            2 => return parts[0].union(parts[1], shapes, bump, span),
+            2 => return parts[0].union_expr(parts[1], shapes, bump, span),
             _ => {}
         }
-        let mut any_infinite = false;
+        let mut any_lazy = false;
+        let mut all_atom_sets = true;
         for &p in parts {
             p.ensure_is_set(span)?;
-            if !p.is_finite() {
-                any_infinite = true;
+            if (p.tag() == TAG_LAZY_SET && !matches!(*p.as_lazy_set(), ALazySet::Unnorm { .. }))
+                || !p.is_finite()
+            {
+                any_lazy = true;
+            }
+            if p.tag() != TAG_ATOM_SET {
+                all_atom_sets = false;
             }
         }
-        if any_infinite {
+        if any_lazy {
             let stored = if temp_parts.is_some() || bump.is_immortal() {
                 bump.alloc_slice_copy(parts)
             } else {
@@ -1741,14 +2423,19 @@ impl<'a> AVal<'a> {
                 bump.is_immortal(),
             ));
         }
-        let mut out = BumpVec::new(bump);
-        for &p in parts {
-            p.for_each_elem(shapes, bump, span, |e| {
-                out.push(e);
-                Ok(true)
-            })?;
+        if all_atom_sets {
+            let mut mask = 0u64;
+            for &p in parts {
+                mask |= p.payload;
+            }
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::atom_set(mask));
         }
-        Self::normalize_set_in_place(out.into_mut_slice(), shapes, bump, span)
+        let mut acc = parts[0];
+        for &p in &parts[1..] {
+            acc = acc.union_expr(p, shapes, bump, span)?;
+        }
+        Ok(acc)
     }
 
     /// Returns `true` if `self` equals `other` under canonical TLA+ equality.
@@ -1758,11 +2445,10 @@ impl<'a> AVal<'a> {
         if self.bitwise_eq(other) {
             return true;
         }
-        let ta = self.tag();
-        let tb = other.tag();
-        if ta < FIRST_PTR_TAG && tb < FIRST_PTR_TAG {
+        if self.is_immediate() && other.is_immediate() {
             return false;
         }
+        let ta = self.tag();
         if ((self.header ^ other.header) & HEADER_EQ_MASK) == 0
             && matches!(ta, TAG_SEQ | TAG_RECORD)
             && self.len() == 2
@@ -1776,9 +2462,13 @@ impl<'a> AVal<'a> {
         self.eq_val_slow(other, shapes)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn eq_val_slow(self, other: Self, shapes: &ShapeTable) -> bool {
         let ta = self.tag();
         let tb = other.tag();
+        if ta == TAG_LAZY_FUNC || tb == TAG_LAZY_FUNC {
+            return self.to_value(shapes) == other.to_value(shapes);
+        }
         if ta == TAG_LAZY_SET || tb == TAG_LAZY_SET {
             if ta == TAG_LAZY_SET && tb == TAG_LAZY_SET {
                 match (self.as_lazy_set(), other.as_lazy_set()) {
@@ -1795,15 +2485,70 @@ impl<'a> AVal<'a> {
                             codomain: r2,
                         },
                     ) => return d1.eq_val(*d2, shapes) && r1.eq_val(*r2, shapes),
+                    (
+                        ALazySet::RecordSet { fields: fa, .. },
+                        ALazySet::RecordSet { fields: fb, .. },
+                    ) => {
+                        if fa.len() != fb.len() {
+                            return false;
+                        }
+                        if record_fields_sorted(fa) && record_fields_sorted(fb) {
+                            return fa
+                                .iter()
+                                .zip(fb.iter())
+                                .all(|((ka, va), (kb, vb))| ka == kb && va.eq_val(*vb, shapes));
+                        }
+                        let mut sa: Vec<(StrId, AVal<'_>)> = fa.to_vec();
+                        let mut sb: Vec<(StrId, AVal<'_>)> = fb.to_vec();
+                        sa.sort_by_key(|(k, _)| *k);
+                        sb.sort_by_key(|(k, _)| *k);
+                        return sa
+                            .iter()
+                            .zip(sb.iter())
+                            .all(|((ka, va), (kb, vb))| ka == kb && va.eq_val(*vb, shapes));
+                    }
+                    (ALazySet::Union(pa), ALazySet::Union(pb))
+                    | (ALazySet::Intersect(pa), ALazySet::Intersect(pb))
+                    | (ALazySet::Cross(pa), ALazySet::Cross(pb))
+                    | (ALazySet::Unnorm { items: pa, .. }, ALazySet::Unnorm { items: pb, .. }) => {
+                        return pa.len() == pb.len()
+                            && pa.iter().zip(pb.iter()).all(|(x, y)| x.eq_val(*y, shapes));
+                    }
+                    (ALazySet::Diff(la, ra), ALazySet::Diff(lb, rb)) => {
+                        return la.eq_val(*lb, shapes) && ra.eq_val(*rb, shapes);
+                    }
+                    (
+                        ALazySet::SetPred { base: ba, pred: pa },
+                        ALazySet::SetPred { base: bb, pred: pb },
+                    ) => {
+                        if !ba.eq_val(*bb, shapes) {
+                            return false;
+                        }
+                        // SAFETY: both `SetPredEval` pointers live for `'a`.
+                        let (pred_a, pred_b) = unsafe { (&**pa, &**pb) };
+                        if pred_a.identity_tag() == pred_b.identity_tag() {
+                            return true;
+                        }
+                        if let (Some(ra), Some(rb)) = (pred_a.to_wire_repr(), pred_b.to_wire_repr())
+                        {
+                            return crate::value::set_pred_wire_repr_eq(&ra, &rb);
+                        }
+                        return false;
+                    }
                     _ => {}
                 }
             }
             if self.is_finite() && other.is_finite() {
                 let bump = Bump::with_capacity_bytes(4096);
-                if let (Ok(ca), Ok(cb)) = (
-                    self.to_canonical(&bump, shapes, Span::default()),
-                    other.to_canonical(&bump, shapes, Span::default()),
-                ) {
+                let sp = Span::default();
+                let limit = usize::try_from(MAX_LAZY_ENUM_GUARD).unwrap_or(usize::MAX);
+                if !self.definitely_exceeds_limit(limit, shapes)
+                    && !other.definitely_exceeds_limit(limit, shapes)
+                    && let (Ok(ca), Ok(cb)) = (
+                        self.to_canonical(&bump, shapes, sp),
+                        other.to_canonical(&bump, shapes, sp),
+                    )
+                {
                     if ca.tag() == TAG_LAZY_SET || cb.tag() == TAG_LAZY_SET {
                         return false;
                     }
@@ -1812,11 +2557,15 @@ impl<'a> AVal<'a> {
             }
             return false;
         }
+        if self.is_empty_seq_or_func() && other.is_empty_seq_or_func() {
+            return true;
+        }
         if ta != tb {
             return false;
         }
         match ta {
             TAG_INT_RANGE_BOX => self.as_int_range_box() == other.as_int_range_box(),
+            TAG_REAL_BOX => self.as_real_box() == other.as_real_box(),
             TAG_SET | TAG_SEQ => {
                 let a = self.as_aval_slice();
                 let b = other.as_aval_slice();
@@ -1905,12 +2654,909 @@ impl<'a> AVal<'a> {
         self.tla_eq_slow(scalar, shapes, span)
     }
 
+    /// Evaluates TLA+ expression equality `self = other` with TLC type-comparability
+    /// enforcement (`TypeError` on incompatible non-`Atom` types) and `ModelValue`
+    /// (`Atom`) compatibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on incompatible operand types or infinite/unenumerable sets.
+    #[inline]
+    pub fn tla_expr_eq(self, other: Self, shapes: &ShapeTable, span: Span) -> EvalResult<bool> {
+        if self.bitwise_eq(other)
+            && !self.has_lazy_set()
+            && (self.is_immediate()
+                || matches!(self.tag(), TAG_INT_RANGE_BOX | TAG_REAL_BOX)
+                || (self.is_all_immediate()
+                    && matches!(
+                        self.tag(),
+                        TAG_SEQ
+                            | TAG_RECORD
+                            | TAG_DENSE_ATOM_FUNC
+                            | TAG_SPARSE_ATOM_FUNC
+                            | TAG_DENSE_INT_FUNC
+                    )))
+        {
+            return Ok(true);
+        }
+        if self.tag() == TAG_ATOM || other.tag() == TAG_ATOM {
+            if self.has_lazy_set() || other.has_lazy_set() {
+                return self.tla_expr_eq_slow(other, shapes, span);
+            }
+            return Ok(self.bitwise_eq(other));
+        }
+        let ta = self.tag();
+        let tb = other.tag();
+        if self.is_immediate() && other.is_immediate() && ta == tb {
+            return Ok(self.bitwise_eq(other));
+        }
+        self.tla_expr_eq_slow(other, shapes, span)
+    }
+
+    /// Fast TLA+ expression equality against an immediate scalar (`Int`, `Bool`, `Str`, `Atom`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on incompatible types or infinite lazy sets.
+    #[inline]
+    pub fn eq_scalar_expr(self, scalar: Self, shapes: &ShapeTable, span: Span) -> EvalResult<bool> {
+        if self.tag() == TAG_ATOM || scalar.tag() == TAG_ATOM {
+            if self.has_lazy_set() || scalar.has_lazy_set() {
+                return self.tla_expr_eq_slow(scalar, shapes, span);
+            }
+            return Ok(self.bitwise_eq(scalar));
+        }
+        let ta = self.tag();
+        let tb = scalar.tag();
+        if ta == tb {
+            return Ok(self.bitwise_eq(scalar));
+        }
+        if tb == TAG_INT && matches!(ta, TAG_REAL_BOX | TAG_INFINITY) {
+            return Ok(false);
+        }
+        if (ta == TAG_LAZY_SET && !lazy_is_finite(self.as_lazy_set(), shapes))
+            || self.contains_infinite_lazy_set(shapes)
+        {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to compare infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        if ta == TAG_SEQ && tb == TAG_STR {
+            return self.tla_expr_eq_slow(scalar, shapes, span);
+        }
+        let msg = if self.is_set_tag() {
+            "Attempted to check equality of a set with a non-set value."
+        } else {
+            "Attempted to compare values of incompatible types."
+        };
+        Err(err_type_static(msg, span))
+    }
+
+    #[inline]
+    const fn is_func_tag(self) -> bool {
+        matches!(
+            self.tag(),
+            TAG_SEQ
+                | TAG_RECORD
+                | TAG_DENSE_ATOM_FUNC
+                | TAG_SPARSE_ATOM_FUNC
+                | TAG_DENSE_INT_FUNC
+                | TAG_FUNC
+                | TAG_LAZY_FUNC
+        )
+    }
+
+    #[inline]
+    const fn is_num_tag(self) -> bool {
+        matches!(self.tag(), TAG_INT | TAG_REAL_BOX | TAG_INFINITY)
+    }
+
+    #[cold]
+    fn tla_expr_eq_slow(self, other: Self, shapes: &ShapeTable, span: Span) -> EvalResult<bool> {
+        if self.tag() == TAG_ATOM || other.tag() == TAG_ATOM {
+            if self.has_lazy_set() {
+                self.check_atom_eq_lazy(shapes, span)?;
+            }
+            if other.has_lazy_set() {
+                other.check_atom_eq_lazy(shapes, span)?;
+            }
+            return Ok(self.bitwise_eq(other));
+        }
+        let ta = self.tag();
+        let tb = other.tag();
+        if ta == tb && matches!(ta, TAG_BOOL | TAG_INT | TAG_STR) {
+            return Ok(self.bitwise_eq(other));
+        }
+        if self.is_num_tag() && other.is_num_tag() {
+            return Ok(self.eq_val(other, shapes));
+        }
+        if self.is_set_tag() && other.is_set_tag() {
+            return self.set_tla_expr_eq(other, shapes, span);
+        }
+        if self.is_func_tag() && other.is_func_tag() {
+            return self.func_tla_expr_eq(other, shapes, span);
+        }
+        if ta == TAG_SEQ && tb == TAG_STR {
+            let items = self.as_aval_slice();
+            let sid = StrId(other.aux());
+            if let Some(res) = with_active_intern(|intern| {
+                let units = intern.get_str_utf16(sid);
+                if items.len() != units.len() {
+                    for &item in items {
+                        item.check_set_preds_in_val(shapes, span)?;
+                    }
+                    return Ok(false);
+                }
+                for (&item, unit) in items.iter().zip(units) {
+                    let ch = Self::str_id(intern.intern_utf16_raw(&[unit]));
+                    if !item.tla_expr_eq(ch, shapes, span)? {
+                        for &rest in items {
+                            rest.check_set_preds_in_val(shapes, span)?;
+                        }
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }) {
+                return res;
+            }
+            return Err(err_type_static(
+                "Attempted to compare values of incompatible types.",
+                span,
+            ));
+        }
+        let is_inf = |v: Self| {
+            (v.tag() == TAG_LAZY_SET && !lazy_is_finite(v.as_lazy_set(), shapes))
+                || v.contains_infinite_lazy_set(shapes)
+        };
+        if is_inf(self) || is_inf(other) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to compare infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        let msg = if self.is_set_tag() || other.is_set_tag() {
+            "Attempted to check equality of a set with a non-set value."
+        } else {
+            "Attempted to compare values of incompatible types."
+        };
+        Err(err_type_static(msg, span))
+    }
+
+    fn aval_set_pred_struct_eq(
+        ba: Self,
+        pa: *const dyn SetPredEval,
+        bb: Self,
+        pb: *const dyn SetPredEval,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> bool {
+        let scratch = Bump::with_capacity_bytes(1024);
+        let unenum = !ba.is_finite()
+            || !bb.is_finite()
+            || ba
+                .exceeds_enum_limit(shapes, &scratch, span)
+                .unwrap_or(true)
+            || bb
+                .exceeds_enum_limit(shapes, &scratch, span)
+                .unwrap_or(true);
+        if !unenum {
+            return false;
+        }
+        // SAFETY: both `SetPredEval` pointers live for `'a`.
+        let (pred_a, pred_b) = unsafe { (&*pa, &*pb) };
+        pred_a.identity_tag() == pred_b.identity_tag()
+            || matches!(
+                (pred_a.to_wire_repr(), pred_b.to_wire_repr()),
+                (Some(ra), Some(rb)) if crate::value::set_pred_wire_repr_eq(&ra, &rb)
+            )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn set_tla_expr_eq(self, other: Self, shapes: &ShapeTable, span: Span) -> EvalResult<bool> {
+        if self.tag() == TAG_ATOM_SET && other.tag() == TAG_ATOM_SET {
+            return Ok(self.payload == other.payload);
+        }
+        if self.tag() == TAG_INT_SET && other.tag() == TAG_INT_SET {
+            return Ok(self.payload == other.payload);
+        }
+        if self.tag() == TAG_STR_SET && other.tag() == TAG_STR_SET {
+            return Ok(self.payload == other.payload);
+        }
+        if self.tag() == TAG_LAZY_SET && other.tag() == TAG_LAZY_SET {
+            match (self.as_lazy_set(), other.as_lazy_set()) {
+                (ALazySet::Builtin(x), ALazySet::Builtin(y)) => {
+                    return match (x, y) {
+                        (BuiltinSet::Any, _) | (_, BuiltinSet::Any) => Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Attempted to compare ANY with another value".to_owned(),
+                            },
+                            span,
+                        )),
+                        (a, b) if a == b => Ok(true),
+                        (BuiltinSet::Nat, BuiltinSet::Int) | (BuiltinSet::Int, BuiltinSet::Nat) => {
+                            Ok(false)
+                        }
+                        _ => Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Attempted to compare infinite set".to_owned(),
+                            },
+                            span,
+                        )),
+                    };
+                }
+                (ALazySet::Subset(a), ALazySet::Subset(b))
+                | (ALazySet::Seq(a), ALazySet::Seq(b)) => return a.tla_expr_eq(*b, shapes, span),
+                (
+                    ALazySet::FuncSet {
+                        domain: d1,
+                        codomain: r1,
+                    },
+                    ALazySet::FuncSet {
+                        domain: d2,
+                        codomain: r2,
+                    },
+                ) => {
+                    if !d1.tla_expr_eq(*d2, shapes, span)? {
+                        if !r1.aval_pair_needs_defer(*r2, shapes, span) {
+                            r1.check_set_preds_in_val(shapes, span)?;
+                            r2.check_set_preds_in_val(shapes, span)?;
+                        }
+                        return Ok(false);
+                    }
+                    return r1.tla_expr_eq(*r2, shapes, span);
+                }
+                (ALazySet::Cross(pa), ALazySet::Cross(pb))
+                    if self.is_finite_or_empty_cross(shapes)
+                        && other.is_finite_or_empty_cross(shapes) =>
+                {
+                    let empty_a = aval_is_empty_stream(self, shapes, span)?;
+                    let empty_b = aval_is_empty_stream(other, shapes, span)?;
+                    if empty_a || empty_b {
+                        for &a in *pa {
+                            a.check_set_preds_in_val(shapes, span)?;
+                        }
+                        for &b in *pb {
+                            b.check_set_preds_in_val(shapes, span)?;
+                        }
+                        return Ok(empty_a == empty_b);
+                    }
+                    if pa.len() != pb.len() {
+                        for &a in *pa {
+                            a.check_set_preds_in_val(shapes, span)?;
+                        }
+                        for &b in *pb {
+                            b.check_set_preds_in_val(shapes, span)?;
+                        }
+                        return Ok(false);
+                    }
+                    for (i, (&a, &b)) in pa.iter().zip(pb.iter()).enumerate() {
+                        if !a.tla_expr_eq(b, shapes, span)? {
+                            for (&aj, &bj) in pa[i + 1..].iter().zip(&pb[i + 1..]) {
+                                if !aj.aval_pair_needs_defer(bj, shapes, span) {
+                                    aj.check_set_preds_in_val(shapes, span)?;
+                                    bj.check_set_preds_in_val(shapes, span)?;
+                                }
+                            }
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                (
+                    ALazySet::RecordSet { fields: fa, .. },
+                    ALazySet::RecordSet { fields: fb, .. },
+                ) if self.is_finite_or_empty_cross(shapes)
+                    && other.is_finite_or_empty_cross(shapes) =>
+                {
+                    let empty_a = aval_is_empty_stream(self, shapes, span)?;
+                    let empty_b = aval_is_empty_stream(other, shapes, span)?;
+                    if empty_a || empty_b {
+                        for &(_, va) in *fa {
+                            va.check_set_preds_in_val(shapes, span)?;
+                        }
+                        for &(_, vb) in *fb {
+                            vb.check_set_preds_in_val(shapes, span)?;
+                        }
+                        return Ok(empty_a == empty_b);
+                    }
+                    let norm_fields = |fields: &[(StrId, Self)]| -> Vec<(StrId, Self)> {
+                        let mut out: Vec<(StrId, Self)> = Vec::with_capacity(fields.len());
+                        for &(k, v) in fields {
+                            if !out.iter().any(|(ek, _)| *ek == k) {
+                                out.push((k, v));
+                            }
+                        }
+                        out.sort_unstable_by_key(|(k, _)| *k);
+                        out
+                    };
+                    let na = norm_fields(fa);
+                    let nb = norm_fields(fb);
+                    if na.len() != nb.len() {
+                        for &(_, va) in &na {
+                            va.check_set_preds_in_val(shapes, span)?;
+                        }
+                        for &(_, vb) in &nb {
+                            vb.check_set_preds_in_val(shapes, span)?;
+                        }
+                        return Ok(false);
+                    }
+                    for (i, ((ka, va), (kb, vb))) in na.iter().zip(nb.iter()).enumerate() {
+                        if ka != kb {
+                            for &(_, v) in &na[i..] {
+                                v.check_set_preds_in_val(shapes, span)?;
+                            }
+                            for &(_, v) in &nb[i..] {
+                                v.check_set_preds_in_val(shapes, span)?;
+                            }
+                            return Ok(false);
+                        }
+                        if !va.tla_expr_eq(*vb, shapes, span)? {
+                            for (offset, ((kaj, vaj), (kbj, vbj))) in
+                                na[i + 1..].iter().zip(&nb[i + 1..]).enumerate()
+                            {
+                                if kaj != kbj {
+                                    for &(_, v) in &na[i + 1 + offset..] {
+                                        v.check_set_preds_in_val(shapes, span)?;
+                                    }
+                                    for &(_, v) in &nb[i + 1 + offset..] {
+                                        v.check_set_preds_in_val(shapes, span)?;
+                                    }
+                                    break;
+                                }
+                                if !vaj.aval_pair_needs_defer(*vbj, shapes, span) {
+                                    vaj.check_set_preds_in_val(shapes, span)?;
+                                    vbj.check_set_preds_in_val(shapes, span)?;
+                                }
+                            }
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                (
+                    ALazySet::SetPred { base: ba, pred: pa },
+                    ALazySet::SetPred { base: bb, pred: pb },
+                ) if Self::aval_set_pred_struct_eq(*ba, *pa, *bb, *pb, shapes, span)
+                    && ba.tla_expr_eq(*bb, shapes, span)? =>
+                {
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        let scratch = Bump::with_capacity_bytes(4096);
+        if self.tag() == TAG_LAZY_SET
+            && let ALazySet::Subset(base) = *self.as_lazy_set()
+            && subset_base_exceeds_enum_limit(base, shapes, &scratch, span)?
+        {
+            return subset_gt24_eq_non_subset_expr(base, other, shapes, &scratch, span);
+        }
+        if other.tag() == TAG_LAZY_SET
+            && let ALazySet::Subset(base) = *other.as_lazy_set()
+            && subset_base_exceeds_enum_limit(base, shapes, &scratch, span)?
+        {
+            return subset_gt24_eq_non_subset_expr(base, self, shapes, &scratch, span);
+        }
+        let ca = if self.tag() == TAG_LAZY_SET {
+            let c = self.to_canonical(&scratch, shapes, span)?;
+            self.check_dropped_set_preds_after_canon(shapes, span)?;
+            c
+        } else {
+            self
+        };
+        let cb = if other.tag() == TAG_LAZY_SET {
+            let c = other.to_canonical(&scratch, shapes, span)?;
+            other.check_dropped_set_preds_after_canon(shapes, span)?;
+            c
+        } else {
+            other
+        };
+        if ca.tag() == TAG_LAZY_SET || cb.tag() == TAG_LAZY_SET {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to compare infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        let len_a = ca.cardinality(shapes, &scratch, span)?;
+        let len_b = cb.cardinality(shapes, &scratch, span)?;
+        if len_a != len_b {
+            if (ca.has_lazy_set() || cb.has_lazy_set())
+                && !AVal::aval_compatible_shapes_for_defer(ca, cb, shapes, span)
+            {
+                ca.check_set_preds_in_val(shapes, span)?;
+                cb.check_set_preds_in_val(shapes, span)?;
+            }
+            return Ok(false);
+        }
+        if len_a == 0 {
+            return Ok(true);
+        }
+        let ta = ca.tag();
+        let tb = cb.tag();
+        if ta == tb {
+            match ta {
+                TAG_ATOM_SET | TAG_INT_SET | TAG_STR_SET => return Ok(ca.payload == cb.payload),
+                TAG_INT_RANGE => {
+                    return Ok(ca.as_int_range_inline() == cb.as_int_range_inline());
+                }
+                TAG_INT_RANGE_BOX => {
+                    return Ok(ca.as_int_range_box() == cb.as_int_range_box());
+                }
+                TAG_SET => {
+                    let va = ca.as_aval_slice();
+                    let vb = cb.as_aval_slice();
+                    if let (Some(&a0), Some(&al), Some(&b0), Some(&bl)) =
+                        (va.first(), va.last(), vb.first(), vb.last())
+                    {
+                        let a_tag = a0.tag();
+                        let b_tag = b0.tag();
+                        if a_tag == al.tag()
+                            && b_tag == bl.tag()
+                            && matches!(a_tag, TAG_INT | TAG_STR | TAG_BOOL | TAG_ATOM)
+                            && matches!(b_tag, TAG_INT | TAG_STR | TAG_BOOL | TAG_ATOM)
+                        {
+                            if a_tag == TAG_ATOM || b_tag == TAG_ATOM {
+                                return Ok(a_tag == b_tag
+                                    && va.iter().zip(vb.iter()).all(|(x, y)| x.bitwise_eq(*y)));
+                            }
+                            if a_tag == b_tag {
+                                return Ok(va.iter().zip(vb.iter()).all(|(x, y)| x.bitwise_eq(*y)));
+                            }
+                            return Err(err_type_static(
+                                "Attempted to compare sets of incompatible types.",
+                                span,
+                            ));
+                        }
+                    }
+                    if va.len() == vb.len()
+                        && !ca.has_lazy_set()
+                        && !cb.has_lazy_set()
+                        && va.iter().zip(vb.iter()).all(|(x, y)| x.eq_val(*y, shapes))
+                    {
+                        return Ok(true);
+                    }
+                    let rhs_has_str = vb.iter().any(|it| it.tag() == TAG_STR);
+                    let has_lazy = ca.has_lazy_set() || cb.has_lazy_set();
+                    for (i, &x) in va.iter().enumerate() {
+                        let found = if x.tag() == TAG_SEQ && rhs_has_str {
+                            match cb.contains_expr(x, shapes, &scratch, span) {
+                                Ok(true) => true,
+                                Ok(false) => {
+                                    if let Some(str_equiv) = aval_seq_as_utf16_str(x) {
+                                        cb.contains_expr(str_equiv, shapes, &scratch, span)?
+                                    } else {
+                                        false
+                                    }
+                                }
+                                Err(e) if matches!(e.kind, EvalErrorKind::TypeError { .. }) => {
+                                    if let Some(str_equiv) = aval_seq_as_utf16_str(x) {
+                                        cb.contains_expr(str_equiv, shapes, &scratch, span)?
+                                    } else {
+                                        return Err(e);
+                                    }
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            cb.contains_expr(x, shapes, &scratch, span)?
+                        };
+                        if !found {
+                            if has_lazy {
+                                for &xj in &va[i + 1..] {
+                                    if !vb.iter().any(|&y| {
+                                        AVal::aval_compatible_shapes_for_defer(xj, y, shapes, span)
+                                    }) {
+                                        xj.check_set_preds_in_val(shapes, span)?;
+                                    }
+                                }
+                                for &yj in vb {
+                                    if !va.iter().any(|&x| {
+                                        AVal::aval_compatible_shapes_for_defer(x, yj, shapes, span)
+                                    }) {
+                                        yj.check_set_preds_in_val(shapes, span)?;
+                                    }
+                                }
+                            }
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        let rhs_has_str = cb.tag() == TAG_STR_SET
+            || (cb.tag() == TAG_SET && cb.as_aval_slice().iter().any(|it| it.tag() == TAG_STR));
+        let elems = ca.enumerate_slice(shapes, &scratch, span)?;
+        let has_lazy = ca.has_lazy_set() || cb.has_lazy_set();
+        for (i, &x) in elems.iter().enumerate() {
+            let found = if x.tag() == TAG_SEQ && rhs_has_str {
+                match cb.contains_expr(x, shapes, &scratch, span) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        if let Some(str_equiv) = aval_seq_as_utf16_str(x) {
+                            cb.contains_expr(str_equiv, shapes, &scratch, span)?
+                        } else {
+                            false
+                        }
+                    }
+                    Err(e) if matches!(e.kind, EvalErrorKind::TypeError { .. }) => {
+                        if let Some(str_equiv) = aval_seq_as_utf16_str(x) {
+                            cb.contains_expr(str_equiv, shapes, &scratch, span)?
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                cb.contains_expr(x, shapes, &scratch, span)?
+            };
+            if !found {
+                if has_lazy {
+                    for &xj in &elems[i + 1..] {
+                        let compat = cb.tag() == TAG_SET
+                            && cb.as_aval_slice().iter().any(|&y| {
+                                AVal::aval_compatible_shapes_for_defer(xj, y, shapes, span)
+                            });
+                        if !compat {
+                            xj.check_set_preds_in_val(shapes, span)?;
+                        }
+                    }
+                    if cb.tag() == TAG_SET {
+                        for &yj in cb.as_aval_slice() {
+                            if !elems.iter().any(|&x| {
+                                AVal::aval_compatible_shapes_for_defer(x, yj, shapes, span)
+                            }) {
+                                yj.check_set_preds_in_val(shapes, span)?;
+                            }
+                        }
+                    } else {
+                        cb.check_set_preds_in_val(shapes, span)?;
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn func_tla_expr_eq(self, other: Self, shapes: &ShapeTable, span: Span) -> EvalResult<bool> {
+        func_tla_expr_eq_vals(self, other, shapes, span)
+    }
+
+    #[inline]
+    const fn is_flat_scalar_tag(tag: u8) -> bool {
+        matches!(
+            tag,
+            TAG_BOOL | TAG_INT | TAG_STR | TAG_ATOM | TAG_INFINITY | TAG_REAL_BOX
+        )
+    }
+
+    #[inline]
+    fn is_uniform_flat_scalar_slice(items: &[Self]) -> bool {
+        let (Some(&first), Some(&last)) = (items.first(), items.last()) else {
+            return true;
+        };
+        let ta = first.tag();
+        ta == last.tag() && Self::is_flat_scalar_tag(ta)
+    }
+
+    #[inline]
+    fn is_uniform_flat_scalar_func_keys(entries: &[(Self, Self)]) -> bool {
+        let (Some(&(first, _)), Some(&(last, _))) = (entries.first(), entries.last()) else {
+            return true;
+        };
+        let ta = first.tag();
+        ta == last.tag() && Self::is_flat_scalar_tag(ta)
+    }
+
+    #[inline]
+    fn slice_has_str_and_seq(items: &[Self]) -> bool {
+        if items.len() < 2 || Self::is_uniform_flat_scalar_slice(items) {
+            return false;
+        }
+        items.iter().any(|x| x.tag() == TAG_STR) && items.iter().any(|x| x.tag() == TAG_SEQ)
+    }
+
+    #[inline]
+    fn func_entries_have_str_and_seq(entries: &[(Self, Self)]) -> bool {
+        if entries.len() < 2 || Self::is_uniform_flat_scalar_func_keys(entries) {
+            return false;
+        }
+        entries.iter().any(|(k, _)| k.tag() == TAG_STR)
+            && entries.iter().any(|(k, _)| k.tag() == TAG_SEQ)
+    }
+
+    fn ensure_sorted_slice_expr_comparable(
+        items: &[Self],
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<()> {
+        if items.len() <= 1 || Self::is_uniform_flat_scalar_slice(items) {
+            return Ok(());
+        }
+        let mut prev: Option<Self> = None;
+        for &item in items {
+            if item.tag() == TAG_ATOM {
+                continue;
+            }
+            if let Some(p) = prev {
+                if p.tag() == TAG_STR && item.tag() == TAG_SEQ {
+                    let _ = item.tla_expr_cmp(p, shapes, span)?;
+                } else {
+                    let _ = p.tla_expr_cmp(item, shapes, span)?;
+                }
+            }
+            prev = Some(item);
+        }
+        Ok(())
+    }
+
+    fn ensure_sorted_func_keys_expr_comparable(
+        entries: &[(Self, Self)],
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<()> {
+        if entries.len() <= 1 || Self::is_uniform_flat_scalar_func_keys(entries) {
+            return Ok(());
+        }
+        let mut prev: Option<Self> = None;
+        for &(key, _) in entries {
+            if key.tag() == TAG_ATOM {
+                continue;
+            }
+            if let Some(p) = prev {
+                if p.tag() == TAG_STR && key.tag() == TAG_SEQ {
+                    let _ = key.tla_expr_cmp(p, shapes, span)?;
+                } else {
+                    let _ = p.tla_expr_cmp(key, shapes, span)?;
+                }
+            }
+            prev = Some(key);
+        }
+        Ok(())
+    }
+
+    /// Partial-order TLA+ expression comparison enforcing TLC type comparability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on incompatible operand types or infinite/unenumerable sets.
+    #[allow(clippy::too_many_lines)]
+    pub fn tla_expr_cmp(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<Ordering> {
+        if self.tag() == TAG_ATOM || other.tag() == TAG_ATOM {
+            return Ok(self.cmp_val(other, shapes));
+        }
+        let ta = self.tag();
+        let tb = other.tag();
+        if ta == tb && matches!(ta, TAG_BOOL | TAG_INT | TAG_STR) {
+            return Ok(self.cmp_val(other, shapes));
+        }
+        if self.is_num_tag() && other.is_num_tag() {
+            return Ok(self.cmp_val(other, shapes));
+        }
+        if self.is_set_tag() && other.is_set_tag() {
+            return self.set_tla_expr_cmp(other, shapes, span);
+        }
+        if self.is_func_tag() && other.is_func_tag() {
+            return self.func_tla_expr_cmp(other, shapes, span);
+        }
+        if ta == TAG_SEQ && tb == TAG_STR {
+            let items = self.as_aval_slice();
+            let sid = StrId(other.aux());
+            if let Some(res) = with_active_intern(|intern| {
+                let units = intern.get_str_utf16(sid);
+                let len_ord = items.len().cmp(&units.len());
+                if len_ord != Ordering::Equal {
+                    return Ok(len_ord);
+                }
+                for (&item, unit) in items.iter().zip(units) {
+                    let ch = Self::str_id(intern.intern_utf16_raw(&[unit]));
+                    let ord = item.tla_expr_cmp(ch, shapes, span)?;
+                    if ord != Ordering::Equal {
+                        return Ok(ord);
+                    }
+                }
+                Ok(Ordering::Equal)
+            }) {
+                return res;
+            }
+            return Err(err_type_static(
+                "Attempted to compare values of incompatible types.",
+                span,
+            ));
+        }
+        let is_inf = |v: Self| {
+            (v.tag() == TAG_LAZY_SET && !lazy_is_finite(v.as_lazy_set(), shapes))
+                || v.contains_infinite_lazy_set(shapes)
+        };
+        if is_inf(self) || is_inf(other) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to compare infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        let msg = if self.is_set_tag() || other.is_set_tag() {
+            "Attempted to check equality of a set with a non-set value."
+        } else {
+            "Attempted to compare values of incompatible types."
+        };
+        Err(err_type_static(msg, span))
+    }
+
+    fn set_tla_expr_cmp(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<Ordering> {
+        if self.tag() == TAG_LAZY_SET || other.tag() == TAG_LAZY_SET {
+            return self
+                .to_value(shapes)
+                .tla_expr_cmp(&other.to_value(shapes), span);
+        }
+        if self.tag() == TAG_SET {
+            Self::ensure_sorted_slice_expr_comparable(self.as_aval_slice(), shapes, span)?;
+        }
+        if other.tag() == TAG_SET {
+            Self::ensure_sorted_slice_expr_comparable(other.as_aval_slice(), shapes, span)?;
+        }
+        let scratch = Bump::with_capacity_bytes(1024);
+        let len_a = self.cardinality(shapes, &scratch, span)?;
+        let len_b = other.cardinality(shapes, &scratch, span)?;
+        if len_a != len_b {
+            return Ok(len_a.cmp(&len_b));
+        }
+        if len_a == 0 {
+            return Ok(Ordering::Equal);
+        }
+        if self.set_tla_expr_eq(other, shapes, span)? {
+            Ok(Ordering::Equal)
+        } else {
+            Ok(self.cmp_val(other, shapes))
+        }
+    }
+
+    fn func_tla_expr_cmp(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<Ordering> {
+        let ta = self.tag();
+        let tb = other.tag();
+        if (ta == TAG_SEQ || self.is_empty_seq_or_func())
+            && (tb == TAG_SEQ || other.is_empty_seq_or_func())
+        {
+            let sa: &[Self] = if ta == TAG_SEQ {
+                self.as_aval_slice()
+            } else {
+                &[]
+            };
+            let sb: &[Self] = if tb == TAG_SEQ {
+                other.as_aval_slice()
+            } else {
+                &[]
+            };
+            if sa.len() != sb.len() {
+                return Ok(sa.len().cmp(&sb.len()));
+            }
+            for (x, y) in sa.iter().zip(sb.iter()) {
+                let c = x.tla_expr_cmp(*y, shapes, span)?;
+                if c != Ordering::Equal {
+                    return Ok(c);
+                }
+            }
+            return Ok(Ordering::Equal);
+        }
+        if ta == TAG_RECORD && tb == TAG_RECORD {
+            let va = self.as_aval_slice();
+            let vb = other.as_aval_slice();
+            if va.len() != vb.len() {
+                return Ok(va.len().cmp(&vb.len()));
+            }
+            if self.aux() == other.aux() {
+                for (&x, &y) in va.iter().zip(vb.iter()) {
+                    let c = x.tla_expr_cmp(y, shapes, span)?;
+                    if c != Ordering::Equal {
+                        return Ok(c);
+                    }
+                }
+                return Ok(Ordering::Equal);
+            }
+            return shapes.with_fields(ShapeId(self.aux()), |fa| {
+                shapes.with_fields(ShapeId(other.aux()), |fb| {
+                    for ((ka, x), (kb, y)) in fa.iter().zip(va).zip(fb.iter().zip(vb)) {
+                        let kc = ka.cmp(kb);
+                        if kc != Ordering::Equal {
+                            return Ok(kc);
+                        }
+                        let vc = x.tla_expr_cmp(*y, shapes, span)?;
+                        if vc != Ordering::Equal {
+                            return Ok(vc);
+                        }
+                    }
+                    Ok(Ordering::Equal)
+                })
+            });
+        }
+        if ta == TAG_DENSE_ATOM_FUNC && tb == TAG_DENSE_ATOM_FUNC {
+            let kc = self.aux().cmp(&other.aux());
+            if kc != Ordering::Equal {
+                return Ok(kc);
+            }
+            let sa = self.as_aval_slice();
+            let sb = other.as_aval_slice();
+            if sa.len() != sb.len() {
+                return Ok(sa.len().cmp(&sb.len()));
+            }
+            for (&x, &y) in sa.iter().zip(sb.iter()) {
+                let c = x.tla_expr_cmp(y, shapes, span)?;
+                if c != Ordering::Equal {
+                    return Ok(c);
+                }
+            }
+            return Ok(Ordering::Equal);
+        }
+        if ta == TAG_SPARSE_ATOM_FUNC && tb == TAG_SPARSE_ATOM_FUNC {
+            let sa = self.as_sparse_atom_entries();
+            let sb = other.as_sparse_atom_entries();
+            if sa.len() != sb.len() {
+                return Ok(sa.len().cmp(&sb.len()));
+            }
+            for ((ka, va), (kb, vb)) in sa.iter().zip(sb.iter()) {
+                let kc = ka.cmp(kb);
+                if kc != Ordering::Equal {
+                    return Ok(kc);
+                }
+                let vc = va.tla_expr_cmp(*vb, shapes, span)?;
+                if vc != Ordering::Equal {
+                    return Ok(vc);
+                }
+            }
+            return Ok(Ordering::Equal);
+        }
+        self.to_value(shapes)
+            .tla_expr_cmp(&other.to_value(shapes), span)
+    }
+
     #[cold]
     fn tla_eq_slow(self, other: Self, shapes: &ShapeTable, span: Span) -> EvalResult<bool> {
         let ta = self.tag();
         let tb = other.tag();
+        if ta == TAG_ATOM || tb == TAG_ATOM {
+            if self.has_lazy_set() {
+                self.check_atom_eq_lazy(shapes, span)?;
+            }
+            if other.has_lazy_set() {
+                other.check_atom_eq_lazy(shapes, span)?;
+            }
+            return Ok(self.bitwise_eq(other));
+        }
+        if ta == TAG_LAZY_FUNC || tb == TAG_LAZY_FUNC {
+            return self.to_value(shapes).tla_eq(&other.to_value(shapes), span);
+        }
         if ta == TAG_LAZY_SET || tb == TAG_LAZY_SET {
             return self.tla_eq_lazy(other, shapes, span);
+        }
+        if self.is_empty_seq_or_func() && other.is_empty_seq_or_func() {
+            return Ok(true);
         }
         if ta != tb {
             let both_sets = self.is_set_tag() && other.is_set_tag();
@@ -1944,8 +3590,23 @@ impl<'a> AVal<'a> {
                 if a.len() != b.len() {
                     return Ok(false);
                 }
-                for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
-                    if ka != kb || !va.tla_eq(*vb, shapes, span)? {
+                let mut deferred: Vec<usize> = Vec::new();
+                for (i, ((ka, va), (kb, vb))) in a.iter().zip(b.iter()).enumerate() {
+                    if ka != kb {
+                        return Ok(false);
+                    }
+                    if (va.has_unenum_lazy(shapes, span) || vb.has_unenum_lazy(shapes, span))
+                        && Self::aval_compatible_shapes_for_defer(*va, *vb, shapes, span)
+                    {
+                        deferred.push(i);
+                        continue;
+                    }
+                    if !va.tla_eq(*vb, shapes, span)? {
+                        return Ok(false);
+                    }
+                }
+                for i in deferred {
+                    if !a[i].1.tla_eq(b[i].1, shapes, span)? {
                         return Ok(false);
                     }
                 }
@@ -1959,29 +3620,1102 @@ impl<'a> AVal<'a> {
                 }
                 Self::slice_tla_eq(da.vals, db.vals, shapes, span)
             }
-            TAG_FUNC => {
-                let a = self.as_func_entries();
-                let b = other.as_func_entries();
-                if a.len() != b.len() {
-                    return Ok(false);
-                }
-                for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
-                    if !ka.tla_eq(*kb, shapes, span)? || !va.tla_eq(*vb, shapes, span)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
+            TAG_FUNC => Self::func_entries_tla_eq(
+                self.as_func_entries(),
+                other.as_func_entries(),
+                shapes,
+                span,
+            ),
             _ => Ok(false),
         }
     }
 
-    fn slice_tla_eq(a: &[Self], b: &[Self], shapes: &ShapeTable, span: Span) -> EvalResult<bool> {
+    fn func_entries_atom_first(entries: &[(Self, Self)]) -> impl Iterator<Item = &(Self, Self)> {
+        entries
+            .iter()
+            .filter(|(k, _)| k.tag() == TAG_ATOM)
+            .chain(entries.iter().filter(|(k, _)| k.tag() != TAG_ATOM))
+    }
+
+    fn func_entries_tla_eq(
+        a: &[(Self, Self)],
+        b: &[(Self, Self)],
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<bool> {
         if a.len() != b.len() {
             return Ok(false);
         }
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            if !x.tla_eq(y, shapes, span)? {
+        let mut deferred_pairs: Vec<(Self, Self, Self, Self)> = Vec::new();
+        let mut deferred_vals: Vec<(Self, Self)> = Vec::new();
+        for (&(ka, va), &(kb, vb)) in
+            Self::func_entries_atom_first(a).zip(Self::func_entries_atom_first(b))
+        {
+            if (ka.has_unenum_lazy(shapes, span) || kb.has_unenum_lazy(shapes, span))
+                && Self::aval_compatible_shapes_for_defer(ka, kb, shapes, span)
+            {
+                deferred_pairs.push((ka, kb, va, vb));
+                continue;
+            }
+            if !ka.tla_eq(kb, shapes, span)? {
+                return Ok(false);
+            }
+            if (va.has_unenum_lazy(shapes, span) || vb.has_unenum_lazy(shapes, span))
+                && Self::aval_compatible_shapes_for_defer(va, vb, shapes, span)
+            {
+                deferred_vals.push((va, vb));
+                continue;
+            }
+            if !va.tla_eq(vb, shapes, span)? {
+                return Ok(false);
+            }
+        }
+        for (va, vb) in deferred_vals {
+            if !va.tla_eq(vb, shapes, span)? {
+                return Ok(false);
+            }
+        }
+        for (ka, kb, va, vb) in deferred_pairs {
+            if !ka.tla_eq(kb, shapes, span)? || !va.tla_eq(vb, shapes, span)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn has_unenum_lazy(self, shapes: &ShapeTable, span: Span) -> bool {
+        if !self.has_lazy_set() {
+            return false;
+        }
+        match self.tag() {
+            TAG_LAZY_SET => {
+                let scratch = Bump::with_capacity_bytes(512);
+                match *self.as_lazy_set() {
+                    ALazySet::SetPred { base, .. } => {
+                        !base.is_finite()
+                            || base
+                                .exceeds_enum_limit(shapes, &scratch, span)
+                                .unwrap_or(true)
+                    }
+                    _ => {
+                        !lazy_is_finite(self.as_lazy_set(), shapes)
+                            || self
+                                .exceeds_enum_limit(shapes, &scratch, span)
+                                .unwrap_or(true)
+                    }
+                }
+            }
+            TAG_LAZY_FUNC => {
+                let lf = self.as_lazy_func();
+                !lf.eval.domain().is_finite()
+                    || lf.eval.domain().exceeds_enum_limit(span).unwrap_or(true)
+                    || lf.eval.may_contain_set_pred(span)
+                    || lf
+                        .overrides
+                        .iter()
+                        .any(|(k, v)| k.has_unenum_lazy(span) || v.has_unenum_lazy(span))
+            }
+            TAG_SET | TAG_SEQ | TAG_RECORD | TAG_DENSE_ATOM_FUNC => self
+                .as_aval_slice()
+                .iter()
+                .any(|x| x.has_unenum_lazy(shapes, span)),
+            TAG_DENSE_INT_FUNC => self
+                .as_dense_int_func()
+                .vals
+                .iter()
+                .any(|x| x.has_unenum_lazy(shapes, span)),
+            TAG_SPARSE_ATOM_FUNC => self
+                .as_sparse_atom_entries()
+                .iter()
+                .any(|(_, v)| v.has_unenum_lazy(shapes, span)),
+            TAG_FUNC => self
+                .as_func_entries()
+                .iter()
+                .any(|(k, v)| k.has_unenum_lazy(shapes, span) || v.has_unenum_lazy(shapes, span)),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ADeferSetElem<'a> {
+    AVal(AVal<'a>),
+    Int,
+    Str,
+    Atom,
+    Cross(&'a [AVal<'a>]),
+    RecordSet(&'a [(StrId, AVal<'a>)]),
+    Subset(AVal<'a>),
+}
+
+impl<'a> AVal<'a> {
+    fn is_empty_concrete_set(self) -> bool {
+        match self.tag() {
+            TAG_ATOM_SET | TAG_INT_SET | TAG_STR_SET => self.payload == 0,
+            TAG_INT_RANGE => {
+                let (lo, hi) = self.as_int_range_inline();
+                lo > hi
+            }
+            TAG_INT_RANGE_BOX => {
+                let (lo, hi) = self.as_int_range_box();
+                lo > hi
+            }
+            TAG_SET => self.as_aval_slice().is_empty(),
+            TAG_LAZY_SET => {
+                matches!(self.as_lazy_set(), ALazySet::Unnorm { items, .. } if items.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    fn set_defer_elem_shape(self, shapes: &ShapeTable, span: Span) -> Option<ADeferSetElem<'a>> {
+        match self.tag() {
+            TAG_INT_RANGE => {
+                let (lo, hi) = self.as_int_range_inline();
+                (lo <= hi).then_some(ADeferSetElem::Int)
+            }
+            TAG_INT_RANGE_BOX => {
+                let (lo, hi) = self.as_int_range_box();
+                (lo <= hi).then_some(ADeferSetElem::Int)
+            }
+            TAG_ATOM_SET => (self.payload != 0).then_some(ADeferSetElem::Atom),
+            TAG_INT_SET => (self.payload != 0).then_some(ADeferSetElem::Int),
+            TAG_STR_SET => (self.payload != 0).then_some(ADeferSetElem::Str),
+            TAG_SET => {
+                let items = self.as_aval_slice();
+                let first = *items.first()?;
+                if items
+                    .iter()
+                    .skip(1)
+                    .all(|e| Self::aval_compatible_shapes_for_defer(first, *e, shapes, span))
+                {
+                    Some(ADeferSetElem::AVal(first))
+                } else {
+                    None
+                }
+            }
+            TAG_LAZY_SET => {
+                match *self.as_lazy_set() {
+                    ALazySet::Unnorm { items, .. } => {
+                        let first = *items.first()?;
+                        if items.iter().skip(1).all(|e| {
+                            Self::aval_compatible_shapes_for_defer(first, *e, shapes, span)
+                        }) {
+                            Some(ADeferSetElem::AVal(first))
+                        } else {
+                            None
+                        }
+                    }
+                    ALazySet::SetPred { base, .. } => {
+                        if !base.is_finite() {
+                            return None;
+                        }
+                        base.set_defer_elem_shape(shapes, span)
+                    }
+                    ALazySet::Cross(parts) => {
+                        if parts
+                            .iter()
+                            .all(|p| p.set_defer_elem_shape(shapes, span).is_some())
+                        {
+                            Some(ADeferSetElem::Cross(parts))
+                        } else {
+                            None
+                        }
+                    }
+                    ALazySet::RecordSet { fields, .. } => {
+                        if fields
+                            .iter()
+                            .all(|(_, s)| s.set_defer_elem_shape(shapes, span).is_some())
+                        {
+                            Some(ADeferSetElem::RecordSet(fields))
+                        } else {
+                            None
+                        }
+                    }
+                    ALazySet::Subset(base) => {
+                        if base.is_finite() && !base.contains_infinite_lazy_set(shapes) {
+                            Some(ADeferSetElem::Subset(base))
+                        } else {
+                            None
+                        }
+                    }
+                    ALazySet::Union(parts) => {
+                        let mut first_elem: Option<ADeferSetElem<'a>> = None;
+                        for &p in parts {
+                            if p.is_empty_concrete_set() {
+                                continue;
+                            }
+                            let elem = p.set_defer_elem_shape(shapes, span)?;
+                            if let Some(fe) = first_elem {
+                                if !Self::aval_defer_set_elems_compatible(fe, elem, shapes, span) {
+                                    return None;
+                                }
+                            } else {
+                                first_elem = Some(elem);
+                            }
+                        }
+                        first_elem
+                    }
+                    ALazySet::Builtin(_)
+                    | ALazySet::Seq(_)
+                    | ALazySet::Intersect(_)
+                    | ALazySet::Diff(_, _)
+                    | ALazySet::FuncSet { .. } => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn aval_defer_set_elems_compatible(
+        lhs: ADeferSetElem<'a>,
+        rhs: ADeferSetElem<'a>,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> bool {
+        match (lhs, rhs) {
+            (ADeferSetElem::AVal(va), ADeferSetElem::AVal(vb)) => {
+                Self::aval_compatible_shapes_for_defer(va, vb, shapes, span)
+            }
+            (ADeferSetElem::Int, ADeferSetElem::Int)
+            | (ADeferSetElem::Str, ADeferSetElem::Str)
+            | (ADeferSetElem::Atom, _)
+            | (_, ADeferSetElem::Atom) => true,
+            (ADeferSetElem::AVal(val), ADeferSetElem::Int)
+            | (ADeferSetElem::Int, ADeferSetElem::AVal(val)) => {
+                val.is_num_tag() || val.tag() == TAG_ATOM
+            }
+            (ADeferSetElem::AVal(val), ADeferSetElem::Str)
+            | (ADeferSetElem::Str, ADeferSetElem::AVal(val)) => {
+                matches!(val.tag(), TAG_STR | TAG_ATOM)
+            }
+            (ADeferSetElem::Cross(pa), ADeferSetElem::Cross(pb)) => {
+                pa.len() != pb.len()
+                    || pa
+                        .iter()
+                        .zip(pb.iter())
+                        .all(|(x, y)| Self::aval_compatible_sets_for_defer(*x, *y, shapes, span))
+            }
+            (ADeferSetElem::AVal(seq_val), ADeferSetElem::Cross(parts))
+            | (ADeferSetElem::Cross(parts), ADeferSetElem::AVal(seq_val))
+                if seq_val.tag() == TAG_SEQ =>
+            {
+                let items = seq_val.as_aval_slice();
+                items.len() != parts.len()
+                    || items.iter().zip(parts.iter()).all(|(elem, factor)| {
+                        factor.set_defer_elem_shape(shapes, span).is_some_and(|ey| {
+                            Self::aval_defer_set_elems_compatible(
+                                ADeferSetElem::AVal(*elem),
+                                ey,
+                                shapes,
+                                span,
+                            )
+                        })
+                    })
+            }
+            (ADeferSetElem::RecordSet(fa), ADeferSetElem::RecordSet(fb)) => {
+                fa.len() != fb.len()
+                    || fa.iter().zip(fb.iter()).any(|((ka, _), (kb, _))| ka != kb)
+                    || fa.iter().zip(fb.iter()).all(|((_, sa), (_, sb))| {
+                        Self::aval_compatible_sets_for_defer(*sa, *sb, shapes, span)
+                    })
+            }
+            (ADeferSetElem::AVal(rec_val), ADeferSetElem::RecordSet(fields_set))
+            | (ADeferSetElem::RecordSet(fields_set), ADeferSetElem::AVal(rec_val))
+                if rec_val.tag() == TAG_RECORD =>
+            {
+                let vals = rec_val.as_aval_slice();
+                if vals.len() != fields_set.len() {
+                    return true;
+                }
+                shapes.with_fields(ShapeId(rec_val.aux()), |fields| {
+                    fields
+                        .iter()
+                        .zip(fields_set.iter())
+                        .any(|(ka, (kb, _))| ka != kb)
+                        || vals.iter().zip(fields_set.iter()).all(|(vr, (_, sf))| {
+                            sf.set_defer_elem_shape(shapes, span).is_some_and(|ef| {
+                                Self::aval_defer_set_elems_compatible(
+                                    ADeferSetElem::AVal(*vr),
+                                    ef,
+                                    shapes,
+                                    span,
+                                )
+                            })
+                        })
+                })
+            }
+            (ADeferSetElem::Subset(ba), ADeferSetElem::Subset(bb)) => {
+                Self::aval_compatible_shapes_for_defer(ba, bb, shapes, span)
+            }
+            (ADeferSetElem::AVal(set_val), ADeferSetElem::Subset(base_val))
+            | (ADeferSetElem::Subset(base_val), ADeferSetElem::AVal(set_val)) => {
+                set_val.is_set_tag()
+                    && Self::aval_compatible_shapes_for_defer(set_val, base_val, shapes, span)
+            }
+            _ => false,
+        }
+    }
+
+    fn aval_compatible_sets_for_defer(a: Self, b: Self, shapes: &ShapeTable, span: Span) -> bool {
+        if a.contains_infinite_lazy_set(shapes) || b.contains_infinite_lazy_set(shapes) {
+            return false;
+        }
+        if a.has_unenum_lazy(shapes, span) != b.has_unenum_lazy(shapes, span) {
+            return false;
+        }
+        if a.tag() == TAG_LAZY_SET && b.tag() == TAG_LAZY_SET {
+            match (a.as_lazy_set(), b.as_lazy_set()) {
+                (
+                    ALazySet::FuncSet {
+                        domain: d1,
+                        codomain: c1,
+                    },
+                    ALazySet::FuncSet {
+                        domain: d2,
+                        codomain: c2,
+                    },
+                ) => {
+                    return Self::aval_compatible_shapes_for_defer(*d1, *d2, shapes, span)
+                        && Self::aval_compatible_shapes_for_defer(*c1, *c2, shapes, span);
+                }
+                (ALazySet::Subset(ba), ALazySet::Subset(bb)) => {
+                    return Self::aval_compatible_shapes_for_defer(*ba, *bb, shapes, span);
+                }
+                (ALazySet::FuncSet { .. } | ALazySet::Subset(_), _)
+                | (_, ALazySet::FuncSet { .. } | ALazySet::Subset(_)) => return false,
+                _ => {}
+            }
+        }
+        let is_fs_or_sub = |v: Self| {
+            v.tag() == TAG_LAZY_SET
+                && matches!(
+                    v.as_lazy_set(),
+                    ALazySet::FuncSet { .. } | ALazySet::Subset(_)
+                )
+        };
+        if is_fs_or_sub(a) || is_fs_or_sub(b) {
+            return false;
+        }
+        match (
+            a.set_defer_elem_shape(shapes, span),
+            b.set_defer_elem_shape(shapes, span),
+        ) {
+            (None, None) => a.is_empty_concrete_set() && b.is_empty_concrete_set(),
+            (Some(ea), Some(eb)) => Self::aval_defer_set_elems_compatible(ea, eb, shapes, span),
+            _ => false,
+        }
+    }
+
+    fn has_unenum_set_pred(self, shapes: &ShapeTable, span: Span) -> bool {
+        if !self.has_lazy_set() {
+            return false;
+        }
+        match self.tag() {
+            TAG_LAZY_SET => {
+                let scratch = Bump::with_capacity_bytes(512);
+                match *self.as_lazy_set() {
+                    ALazySet::SetPred { base, .. } => {
+                        !base.is_finite()
+                            || base
+                                .exceeds_enum_limit(shapes, &scratch, span)
+                                .unwrap_or(true)
+                    }
+                    ALazySet::Union(parts)
+                    | ALazySet::Intersect(parts)
+                    | ALazySet::Cross(parts)
+                    | ALazySet::Unnorm { items: parts, .. } => {
+                        parts.iter().any(|p| p.has_unenum_set_pred(shapes, span))
+                    }
+                    ALazySet::RecordSet { fields, .. } => fields
+                        .iter()
+                        .any(|(_, s)| s.has_unenum_set_pred(shapes, span)),
+                    ALazySet::Diff(l, r) => {
+                        l.has_unenum_set_pred(shapes, span) || r.has_unenum_set_pred(shapes, span)
+                    }
+                    ALazySet::Subset(b) | ALazySet::Seq(b) => b.has_unenum_set_pred(shapes, span),
+                    ALazySet::FuncSet { domain, codomain } => {
+                        domain.has_unenum_set_pred(shapes, span)
+                            || codomain.has_unenum_set_pred(shapes, span)
+                    }
+                    ALazySet::Builtin(_) => false,
+                }
+            }
+            TAG_LAZY_FUNC => {
+                let lf = self.as_lazy_func();
+                lf.eval.domain().has_unenum_set_pred(span)
+                    || lf.eval.may_contain_set_pred(span)
+                    || lf
+                        .overrides
+                        .iter()
+                        .any(|(k, v)| k.has_unenum_set_pred(span) || v.has_unenum_set_pred(span))
+            }
+            TAG_SET | TAG_SEQ | TAG_RECORD | TAG_DENSE_ATOM_FUNC => self
+                .as_aval_slice()
+                .iter()
+                .any(|x| x.has_unenum_set_pred(shapes, span)),
+            TAG_DENSE_INT_FUNC => self
+                .as_dense_int_func()
+                .vals
+                .iter()
+                .any(|x| x.has_unenum_set_pred(shapes, span)),
+            TAG_SPARSE_ATOM_FUNC => self
+                .as_sparse_atom_entries()
+                .iter()
+                .any(|(_, v)| v.has_unenum_set_pred(shapes, span)),
+            TAG_FUNC => self.as_func_entries().iter().any(|(k, v)| {
+                k.has_unenum_set_pred(shapes, span) || v.has_unenum_set_pred(shapes, span)
+            }),
+            _ => false,
+        }
+    }
+
+    fn check_set_preds_in_val(self, shapes: &ShapeTable, span: Span) -> EvalResult<()> {
+        if !self.has_lazy_set() {
+            return Ok(());
+        }
+        match self.tag() {
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::SetPred { base, .. } => {
+                    let scratch = Bump::with_capacity_bytes(1024);
+                    let _ = self.to_canonical(&scratch, shapes, span)?;
+                    base.check_dropped_set_preds_after_canon(shapes, span)
+                }
+                ALazySet::Union(parts)
+                | ALazySet::Intersect(parts)
+                | ALazySet::Cross(parts)
+                | ALazySet::Unnorm { items: parts, .. } => {
+                    for &p in parts {
+                        p.check_set_preds_in_val(shapes, span)?;
+                    }
+                    Ok(())
+                }
+                ALazySet::RecordSet { fields, .. } => {
+                    for &(_, s) in fields {
+                        s.check_set_preds_in_val(shapes, span)?;
+                    }
+                    Ok(())
+                }
+                ALazySet::Diff(l, r) => {
+                    l.check_set_preds_in_val(shapes, span)?;
+                    r.check_set_preds_in_val(shapes, span)
+                }
+                ALazySet::Subset(b) | ALazySet::Seq(b) => b.check_set_preds_in_val(shapes, span),
+                ALazySet::FuncSet { domain, codomain } => {
+                    domain.check_set_preds_in_val(shapes, span)?;
+                    codomain.check_set_preds_in_val(shapes, span)
+                }
+                ALazySet::Builtin(_) => Ok(()),
+            },
+            TAG_LAZY_FUNC => {
+                let lf = self.as_lazy_func();
+                lf.eval.domain().check_set_preds_in_val(span)?;
+                lf.eval.check_body_set_preds(span)?;
+                for (k, v) in lf.overrides.iter() {
+                    k.check_set_preds_in_val(span)?;
+                    v.check_set_preds_in_val(span)?;
+                }
+                Ok(())
+            }
+            TAG_SET | TAG_SEQ | TAG_RECORD | TAG_DENSE_ATOM_FUNC => {
+                for &x in self.as_aval_slice() {
+                    x.check_set_preds_in_val(shapes, span)?;
+                }
+                Ok(())
+            }
+            TAG_DENSE_INT_FUNC => {
+                for &x in self.as_dense_int_func().vals {
+                    x.check_set_preds_in_val(shapes, span)?;
+                }
+                Ok(())
+            }
+            TAG_SPARSE_ATOM_FUNC => {
+                for &(_, v) in self.as_sparse_atom_entries() {
+                    v.check_set_preds_in_val(shapes, span)?;
+                }
+                Ok(())
+            }
+            TAG_FUNC => {
+                for &(k, v) in self.as_func_entries() {
+                    k.check_set_preds_in_val(shapes, span)?;
+                    v.check_set_preds_in_val(shapes, span)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_dropped_set_preds_after_canon(
+        self,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<()> {
+        if !self.has_lazy_set() || self.tag() != TAG_LAZY_SET {
+            return Ok(());
+        }
+        match *self.as_lazy_set() {
+            ALazySet::Cross(parts) => {
+                if self.is_empty_set_or_empty_cross(shapes)
+                    || aval_is_empty_stream(self, shapes, span).unwrap_or(false)
+                {
+                    for &p in parts {
+                        p.check_set_preds_in_val(shapes, span)?;
+                    }
+                } else {
+                    for &p in parts {
+                        p.check_dropped_set_preds_after_canon(shapes, span)?;
+                    }
+                }
+                Ok(())
+            }
+            ALazySet::RecordSet { fields, .. } => {
+                if self.is_empty_set_or_empty_cross(shapes)
+                    || aval_is_empty_stream(self, shapes, span).unwrap_or(false)
+                {
+                    for &(_, s) in fields {
+                        s.check_set_preds_in_val(shapes, span)?;
+                    }
+                } else {
+                    for &(_, s) in fields {
+                        s.check_dropped_set_preds_after_canon(shapes, span)?;
+                    }
+                }
+                Ok(())
+            }
+            ALazySet::FuncSet { domain, codomain } => {
+                if aval_is_empty_stream(domain, shapes, span).unwrap_or(false)
+                    || aval_is_empty_stream(codomain, shapes, span).unwrap_or(false)
+                {
+                    domain.check_set_preds_in_val(shapes, span)?;
+                    codomain.check_set_preds_in_val(shapes, span)?;
+                } else {
+                    domain.check_dropped_set_preds_after_canon(shapes, span)?;
+                    codomain.check_dropped_set_preds_after_canon(shapes, span)?;
+                }
+                Ok(())
+            }
+            ALazySet::Subset(base) | ALazySet::SetPred { base, .. } => {
+                base.check_dropped_set_preds_after_canon(shapes, span)
+            }
+            ALazySet::Union(parts) => {
+                for &p in parts {
+                    p.check_dropped_set_preds_after_canon(shapes, span)?;
+                }
+                Ok(())
+            }
+            ALazySet::Intersect(parts) => {
+                if parts.iter().any(|p| p.is_empty_set_or_empty_cross(shapes)) {
+                    for &p in parts {
+                        p.check_set_preds_in_val(shapes, span)?;
+                    }
+                } else {
+                    for &p in parts {
+                        p.check_dropped_set_preds_after_canon(shapes, span)?;
+                    }
+                }
+                Ok(())
+            }
+            ALazySet::Diff(lhs, rhs) => {
+                let scratch = Bump::with_capacity_bytes(1024);
+                if lhs.is_empty_set_or_empty_cross(shapes)
+                    || is_known_empty_diff(lhs, rhs, shapes, &scratch, span, true).unwrap_or(false)
+                {
+                    lhs.check_set_preds_in_val(shapes, span)?;
+                    rhs.check_set_preds_in_val(shapes, span)?;
+                } else {
+                    lhs.check_dropped_set_preds_after_canon(shapes, span)?;
+                    rhs.check_dropped_set_preds_after_canon(shapes, span)?;
+                }
+                Ok(())
+            }
+            ALazySet::Builtin(_) | ALazySet::Seq(_) | ALazySet::Unnorm { .. } => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn check_atom_eq_lazy(self, shapes: &ShapeTable, span: Span) -> EvalResult<()> {
+        if !self.has_lazy_set() {
+            return Ok(());
+        }
+        match self.tag() {
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::Builtin(_) => Ok(()),
+                ALazySet::Subset(base) => {
+                    if !base.is_finite() {
+                        return Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Attempted to compare infinite set".to_owned(),
+                            },
+                            span,
+                        ));
+                    }
+                    base.check_atom_eq_lazy(shapes, span)?;
+                    let scratch = Bump::with_capacity_bytes(512);
+                    if base.exceeds_enum_limit(shapes, &scratch, span)?
+                        || base.exact_cardinality_u128(shapes, &scratch, span)? > 30
+                    {
+                        return Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Subset cardinality exceeds TLC integer limit".to_owned(),
+                            },
+                            span,
+                        ));
+                    }
+                    Ok(())
+                }
+                ALazySet::Seq(base) => base.check_atom_eq_lazy(shapes, span),
+                ALazySet::FuncSet { domain, codomain } => {
+                    domain.check_atom_eq_lazy(shapes, span)?;
+                    codomain.check_atom_eq_lazy(shapes, span)
+                }
+                ALazySet::SetPred { .. } => {
+                    let scratch = Bump::with_capacity_bytes(1024);
+                    let _ = self.to_canonical(&scratch, shapes, span)?;
+                    Ok(())
+                }
+                ALazySet::Cross(parts)
+                | ALazySet::Union(parts)
+                | ALazySet::Intersect(parts)
+                | ALazySet::Unnorm { items: parts, .. } => {
+                    for &p in parts {
+                        p.check_atom_eq_lazy(shapes, span)?;
+                    }
+                    let scratch = Bump::with_capacity_bytes(1024);
+                    let _ = self.to_canonical(&scratch, shapes, span)?;
+                    Ok(())
+                }
+                ALazySet::RecordSet { fields, .. } => {
+                    for &(_, f) in fields {
+                        f.check_atom_eq_lazy(shapes, span)?;
+                    }
+                    let scratch = Bump::with_capacity_bytes(1024);
+                    let _ = self.to_canonical(&scratch, shapes, span)?;
+                    Ok(())
+                }
+                ALazySet::Diff(lhs, rhs) => {
+                    lhs.check_atom_eq_lazy(shapes, span)?;
+                    rhs.check_atom_eq_lazy(shapes, span)?;
+                    let scratch = Bump::with_capacity_bytes(1024);
+                    let _ = self.to_canonical(&scratch, shapes, span)?;
+                    Ok(())
+                }
+            },
+            TAG_LAZY_FUNC => {
+                let lf = self.as_lazy_func();
+                lf.eval.domain().check_atom_eq_domain_set(span)?;
+                lf.eval.check_body_set_preds(span)?;
+                for (k, v) in lf.overrides.iter() {
+                    k.check_atom_eq_lazy(span)?;
+                    v.check_atom_eq_lazy(span)?;
+                }
+                Ok(())
+            }
+            TAG_SET | TAG_SEQ | TAG_RECORD | TAG_DENSE_ATOM_FUNC => {
+                for &x in self.as_aval_slice() {
+                    x.check_atom_eq_lazy(shapes, span)?;
+                }
+                Ok(())
+            }
+            TAG_DENSE_INT_FUNC => {
+                for &x in self.as_dense_int_func().vals {
+                    x.check_atom_eq_lazy(shapes, span)?;
+                }
+                Ok(())
+            }
+            TAG_SPARSE_ATOM_FUNC => {
+                for &(_, v) in self.as_sparse_atom_entries() {
+                    v.check_atom_eq_lazy(shapes, span)?;
+                }
+                Ok(())
+            }
+            TAG_FUNC => {
+                for &(k, v) in self.as_func_entries() {
+                    k.check_atom_eq_lazy(shapes, span)?;
+                    v.check_atom_eq_lazy(shapes, span)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn atom_defer_forbidden(self, shapes: &ShapeTable, span: Span) -> bool {
+        if !self.has_lazy_set() {
+            return false;
+        }
+        match self.tag() {
+            TAG_LAZY_SET => {
+                let scratch = Bump::with_capacity_bytes(512);
+                match *self.as_lazy_set() {
+                    ALazySet::Builtin(_) => false,
+                    ALazySet::Subset(base) => {
+                        !base.is_finite()
+                            || base.atom_defer_forbidden(shapes, span)
+                            || base
+                                .exceeds_enum_limit(shapes, &scratch, span)
+                                .unwrap_or(true)
+                            || base
+                                .exact_cardinality_u128(shapes, &scratch, span)
+                                .unwrap_or(u128::MAX)
+                                > 30
+                    }
+                    ALazySet::Seq(base) => base.atom_defer_forbidden(shapes, span),
+                    ALazySet::FuncSet { domain, codomain } => {
+                        domain.atom_defer_forbidden(shapes, span)
+                            || codomain.atom_defer_forbidden(shapes, span)
+                    }
+                    ALazySet::SetPred { base, .. } => {
+                        !base.is_finite()
+                            || base
+                                .exceeds_enum_limit(shapes, &scratch, span)
+                                .unwrap_or(true)
+                    }
+                    ALazySet::Cross(parts)
+                    | ALazySet::Union(parts)
+                    | ALazySet::Intersect(parts)
+                    | ALazySet::Unnorm { items: parts, .. } => {
+                        !self.is_finite()
+                            || self
+                                .exceeds_enum_limit(shapes, &scratch, span)
+                                .unwrap_or(true)
+                            || parts.iter().any(|p| p.atom_defer_forbidden(shapes, span))
+                    }
+                    ALazySet::RecordSet { fields, .. } => {
+                        !self.is_finite()
+                            || self
+                                .exceeds_enum_limit(shapes, &scratch, span)
+                                .unwrap_or(true)
+                            || fields
+                                .iter()
+                                .any(|(_, s)| s.atom_defer_forbidden(shapes, span))
+                    }
+                    ALazySet::Diff(l, r) => {
+                        !self.is_finite()
+                            || self
+                                .exceeds_enum_limit(shapes, &scratch, span)
+                                .unwrap_or(true)
+                            || l.atom_defer_forbidden(shapes, span)
+                            || r.atom_defer_forbidden(shapes, span)
+                    }
+                }
+            }
+            TAG_LAZY_FUNC => {
+                let lf = self.as_lazy_func();
+                !lf.eval.domain().is_finite()
+                    || lf.eval.domain().has_unenum_set_pred(span)
+                    || lf.eval.may_contain_set_pred(span)
+                    || lf
+                        .overrides
+                        .iter()
+                        .any(|(k, v)| k.atom_defer_forbidden(span) || v.atom_defer_forbidden(span))
+            }
+            TAG_SET | TAG_SEQ | TAG_RECORD | TAG_DENSE_ATOM_FUNC => self
+                .as_aval_slice()
+                .iter()
+                .any(|x| x.atom_defer_forbidden(shapes, span)),
+            TAG_DENSE_INT_FUNC => self
+                .as_dense_int_func()
+                .vals
+                .iter()
+                .any(|x| x.atom_defer_forbidden(shapes, span)),
+            TAG_SPARSE_ATOM_FUNC => self
+                .as_sparse_atom_entries()
+                .iter()
+                .any(|(_, v)| v.atom_defer_forbidden(shapes, span)),
+            TAG_FUNC => self.as_func_entries().iter().any(|(k, v)| {
+                k.atom_defer_forbidden(shapes, span) || v.atom_defer_forbidden(shapes, span)
+            }),
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn aval_compatible_shapes_for_defer(a: Self, b: Self, shapes: &ShapeTable, span: Span) -> bool {
+        let ta = a.tag();
+        let tb = b.tag();
+        if ta == TAG_ATOM || tb == TAG_ATOM {
+            return !a.atom_defer_forbidden(shapes, span) && !b.atom_defer_forbidden(shapes, span);
+        }
+        if ta == tb && matches!(ta, TAG_BOOL | TAG_STR) {
+            return true;
+        }
+        if a.is_num_tag() && b.is_num_tag() {
+            return true;
+        }
+        if a.is_set_tag() && b.is_set_tag() {
+            return Self::aval_compatible_sets_for_defer(a, b, shapes, span);
+        }
+        if ta == TAG_SEQ && tb == TAG_SEQ {
+            let sa = a.as_aval_slice();
+            let sb = b.as_aval_slice();
+            if sa.len() != sb.len() {
+                return !a.has_unenum_set_pred(shapes, span)
+                    && !b.has_unenum_set_pred(shapes, span);
+            }
+            return sa
+                .iter()
+                .zip(sb.iter())
+                .all(|(x, y)| Self::aval_compatible_shapes_for_defer(*x, *y, shapes, span));
+        }
+        if ta == TAG_RECORD && tb == TAG_RECORD {
+            let ra = a.as_aval_slice();
+            let rb = b.as_aval_slice();
+            if ra.len() != rb.len() {
+                return !a.has_unenum_set_pred(shapes, span)
+                    && !b.has_unenum_set_pred(shapes, span);
+            }
+            if a.aux() == b.aux() {
+                return ra
+                    .iter()
+                    .zip(rb.iter())
+                    .all(|(x, y)| Self::aval_compatible_shapes_for_defer(*x, *y, shapes, span));
+            }
+            let (mut key_mismatch, mut val_incompatible) = (false, false);
+            shapes.with_fields(ShapeId(a.aux()), |fa| {
+                shapes.with_fields(ShapeId(b.aux()), |fb| {
+                    for ((&ka, &va), (&kb, &vb)) in fa.iter().zip(ra).zip(fb.iter().zip(rb)) {
+                        if ka != kb {
+                            key_mismatch = true;
+                            return;
+                        }
+                        if !Self::aval_compatible_shapes_for_defer(va, vb, shapes, span) {
+                            val_incompatible = true;
+                            return;
+                        }
+                    }
+                });
+            });
+            if val_incompatible {
+                return false;
+            }
+            if key_mismatch {
+                return !a.has_unenum_set_pred(shapes, span)
+                    && !b.has_unenum_set_pred(shapes, span);
+            }
+            return true;
+        }
+        if ta == TAG_DENSE_ATOM_FUNC && tb == TAG_DENSE_ATOM_FUNC {
+            let fa = a.as_aval_slice();
+            let fb = b.as_aval_slice();
+            if fa.len() != fb.len() || a.aux() != b.aux() {
+                return !a.has_unenum_set_pred(shapes, span)
+                    && !b.has_unenum_set_pred(shapes, span);
+            }
+            return fa
+                .iter()
+                .zip(fb.iter())
+                .all(|(x, y)| Self::aval_compatible_shapes_for_defer(*x, *y, shapes, span));
+        }
+        if ta == TAG_SPARSE_ATOM_FUNC && tb == TAG_SPARSE_ATOM_FUNC {
+            let fa = a.as_sparse_atom_entries();
+            let fb = b.as_sparse_atom_entries();
+            if fa.len() != fb.len() {
+                return !a.has_unenum_set_pred(shapes, span)
+                    && !b.has_unenum_set_pred(shapes, span);
+            }
+            for ((ka, va), (kb, vb)) in fa.iter().zip(fb.iter()) {
+                if ka != kb {
+                    return !a.has_unenum_set_pred(shapes, span)
+                        && !b.has_unenum_set_pred(shapes, span);
+                }
+                if !Self::aval_compatible_shapes_for_defer(*va, *vb, shapes, span) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if ta == TAG_DENSE_INT_FUNC && tb == TAG_DENSE_INT_FUNC {
+            let da = a.as_dense_int_func();
+            let db = b.as_dense_int_func();
+            if da.base != db.base || da.vals.len() != db.vals.len() {
+                return !a.has_unenum_set_pred(shapes, span)
+                    && !b.has_unenum_set_pred(shapes, span);
+            }
+            return da
+                .vals
+                .iter()
+                .zip(db.vals.iter())
+                .all(|(x, y)| Self::aval_compatible_shapes_for_defer(*x, *y, shapes, span));
+        }
+        if ta == TAG_FUNC && tb == TAG_FUNC {
+            let fa = a.as_func_entries();
+            let fb = b.as_func_entries();
+            if fa.len() != fb.len() {
+                return !a.has_unenum_set_pred(shapes, span)
+                    && !b.has_unenum_set_pred(shapes, span);
+            }
+            for ((ka, va), (kb, vb)) in
+                Self::func_entries_atom_first(fa).zip(Self::func_entries_atom_first(fb))
+            {
+                if !Self::aval_compatible_shapes_for_defer(*ka, *kb, shapes, span) {
+                    return false;
+                }
+                if ka.has_unenum_lazy(shapes, span) || kb.has_unenum_lazy(shapes, span) {
+                    if !Self::aval_compatible_shapes_for_defer(*va, *vb, shapes, span) {
+                        return false;
+                    }
+                    continue;
+                }
+                match ka.tla_eq(*kb, shapes, span) {
+                    Ok(false) => {
+                        return !a.has_unenum_set_pred(shapes, span)
+                            && !b.has_unenum_set_pred(shapes, span);
+                    }
+                    Ok(true) => {
+                        if !Self::aval_compatible_shapes_for_defer(*va, *vb, shapes, span) {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+            return true;
+        }
+        if ta == TAG_LAZY_FUNC && tb == TAG_LAZY_FUNC {
+            return Value::compatible_lazy_funcs_for_defer(
+                a.as_lazy_func(),
+                b.as_lazy_func(),
+                span,
+            );
+        }
+        if a.is_func_tag() && b.is_func_tag() {
+            return a.is_empty_seq_or_func() && b.is_empty_seq_or_func();
+        }
+        false
+    }
+
+    #[inline]
+    fn aval_pair_needs_defer(self, other: Self, shapes: &ShapeTable, span: Span) -> bool {
+        (self.has_unenum_lazy(shapes, span) || other.has_unenum_lazy(shapes, span))
+            && Self::aval_compatible_shapes_for_defer(self, other, shapes, span)
+    }
+
+    fn aval_pair_tla_eq(
+        x: Self,
+        y: Self,
+        shapes: &ShapeTable,
+        expr_eq: bool,
+        span: Span,
+    ) -> EvalResult<bool> {
+        if expr_eq {
+            x.tla_expr_eq(y, shapes, span)
+        } else {
+            x.tla_eq(y, shapes, span)
+        }
+    }
+
+    fn aval_slice_tla_eq_with_defer(
+        a: &[Self],
+        b: &[Self],
+        shapes: &ShapeTable,
+        expr_eq: bool,
+        span: Span,
+    ) -> EvalResult<bool> {
+        if a.len() != b.len() {
+            if expr_eq {
+                for &x in a {
+                    x.check_set_preds_in_val(shapes, span)?;
+                }
+                for &y in b {
+                    y.check_set_preds_in_val(shapes, span)?;
+                }
+            }
+            return Ok(false);
+        }
+        let has_lazy = a.iter().any(|x| x.has_lazy_set()) || b.iter().any(|y| y.has_lazy_set());
+        if !has_lazy {
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                if !Self::aval_pair_tla_eq(x, y, shapes, expr_eq, span)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let mut deferred: Vec<usize> = Vec::new();
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            if x.aval_pair_needs_defer(y, shapes, span) {
+                deferred.push(i);
+                continue;
+            }
+            if !Self::aval_pair_tla_eq(x, y, shapes, expr_eq, span)? {
+                if expr_eq {
+                    for (&xj, &yj) in a[i + 1..].iter().zip(&b[i + 1..]) {
+                        if !xj.aval_pair_needs_defer(yj, shapes, span) {
+                            xj.check_set_preds_in_val(shapes, span)?;
+                            yj.check_set_preds_in_val(shapes, span)?;
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        for i in deferred {
+            if !Self::aval_pair_tla_eq(a[i], b[i], shapes, expr_eq, span)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn slice_tla_eq(a: &[Self], b: &[Self], shapes: &ShapeTable, span: Span) -> EvalResult<bool> {
+        Self::aval_slice_tla_eq_with_defer(a, b, shapes, false, span)
+    }
+
+    fn cross_sets_eq(
+        self,
+        other: Self,
+        pa: &[Self],
+        pb: &[Self],
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<bool> {
+        let empty_a = aval_is_empty_stream(self, shapes, span)?;
+        let empty_b = aval_is_empty_stream(other, shapes, span)?;
+        if empty_a || empty_b {
+            return Ok(empty_a == empty_b);
+        }
+        if pa.len() != pb.len() {
+            return Ok(false);
+        }
+        for (&a, &b) in pa.iter().zip(pb.iter()) {
+            if !a.tla_eq(b, shapes, span)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn record_sets_eq(
+        self,
+        other: Self,
+        fa: &[(StrId, Self)],
+        fb: &[(StrId, Self)],
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<bool> {
+        let norm_fields = |fields: &[(StrId, Self)]| -> Vec<(StrId, Self)> {
+            let mut out: Vec<(StrId, Self)> = Vec::with_capacity(fields.len());
+            for &(k, v) in fields {
+                if !out.iter().any(|(ek, _)| *ek == k) {
+                    out.push((k, v));
+                }
+            }
+            out.sort_unstable_by_key(|(k, _)| *k);
+            out
+        };
+        let empty_a = aval_is_empty_stream(self, shapes, span)?;
+        let empty_b = aval_is_empty_stream(other, shapes, span)?;
+        if empty_a || empty_b {
+            return Ok(empty_a == empty_b);
+        }
+        let na = norm_fields(fa);
+        let nb = norm_fields(fb);
+        if na.len() != nb.len() {
+            return Ok(false);
+        }
+        for ((ka, va), (kb, vb)) in na.iter().zip(nb.iter()) {
+            if ka != kb || !va.tla_eq(*vb, shapes, span)? {
                 return Ok(false);
             }
         }
@@ -1995,6 +4729,12 @@ impl<'a> AVal<'a> {
                 (self.as_lazy_set(), other.as_lazy_set())
         {
             return match (x, y) {
+                (BuiltinSet::Any, _) | (_, BuiltinSet::Any) => Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Attempted to compare ANY with another value".to_owned(),
+                    },
+                    span,
+                )),
                 (a, b) if a == b => Ok(true),
                 (BuiltinSet::Nat, BuiltinSet::Int) | (BuiltinSet::Int, BuiltinSet::Nat) => {
                     Ok(false)
@@ -2036,6 +4776,28 @@ impl<'a> AVal<'a> {
                         codomain: r2,
                     },
                 ) => return Ok(d1.tla_eq(*d2, shapes, span)? && r1.tla_eq(*r2, shapes, span)?),
+                (ALazySet::Cross(pa), ALazySet::Cross(pb))
+                    if self.is_finite_or_empty_cross(shapes)
+                        && other.is_finite_or_empty_cross(shapes) =>
+                {
+                    return self.cross_sets_eq(other, pa, pb, shapes, span);
+                }
+                (
+                    ALazySet::RecordSet { fields: fa, .. },
+                    ALazySet::RecordSet { fields: fb, .. },
+                ) if self.is_finite_or_empty_cross(shapes)
+                    && other.is_finite_or_empty_cross(shapes) =>
+                {
+                    return self.record_sets_eq(other, fa, fb, shapes, span);
+                }
+                (
+                    ALazySet::SetPred { base: ba, pred: pa },
+                    ALazySet::SetPred { base: bb, pred: pb },
+                ) if Self::aval_set_pred_struct_eq(*ba, *pa, *bb, *pb, shapes, span)
+                    && ba.tla_eq(*bb, shapes, span)? =>
+                {
+                    return Ok(true);
+                }
                 _ => {}
             }
         }
@@ -2070,10 +4832,34 @@ impl<'a> AVal<'a> {
         if self.is_immediate() && other.is_immediate() {
             return cmp_imm_val(self, other);
         }
-        let ra = self.tag();
-        let rb = other.tag();
+        let ra = if self.tag() == TAG_FUNC && self.len() == 0 {
+            TAG_SEQ
+        } else {
+            self.tag()
+        };
+        let rb = if other.tag() == TAG_FUNC && other.len() == 0 {
+            TAG_SEQ
+        } else {
+            other.tag()
+        };
+        if ra == TAG_LAZY_FUNC || rb == TAG_LAZY_FUNC {
+            return cmp_aval_with_lazy_func(self, other, shapes);
+        }
         if ra != rb {
             return ra.cmp(&rb);
+        }
+        if ra == TAG_SEQ && self.tag() != other.tag() {
+            let a = if self.tag() == TAG_SEQ {
+                self.as_aval_slice()
+            } else {
+                &[]
+            };
+            let b = if other.tag() == TAG_SEQ {
+                other.as_aval_slice()
+            } else {
+                &[]
+            };
+            return slice_cmp(a, b, shapes);
         }
         self.cmp_val_same_tag(other, shapes)
     }
@@ -2086,6 +4872,11 @@ impl<'a> AVal<'a> {
             TAG_ATOM_SET | TAG_INT_SET | TAG_STR_SET => self.payload.cmp(&other.payload),
             TAG_INT_RANGE => self.as_int_range_inline().cmp(&other.as_int_range_inline()),
             TAG_INT_RANGE_BOX => self.as_int_range_box().cmp(&other.as_int_range_box()),
+            TAG_REAL_BOX => {
+                let a = self.as_real_box();
+                let b = other.as_real_box();
+                (a.num, a.den).cmp(&(b.num, b.den))
+            }
             TAG_SET | TAG_SEQ => slice_cmp(self.as_aval_slice(), other.as_aval_slice(), shapes),
             TAG_RECORD => {
                 if self.aux() == other.aux() {
@@ -2157,6 +4948,7 @@ impl<'a> AVal<'a> {
                 a.len().cmp(&b.len())
             }
             TAG_LAZY_SET => lazy_cmp(self.as_lazy_set(), other.as_lazy_set(), shapes),
+            TAG_LAZY_FUNC => self.to_value(shapes).cmp(&other.to_value(shapes)),
             _ => unreachable!("unknown AVal tag"),
         }
     }
@@ -2205,16 +4997,17 @@ impl<'a> AVal<'a> {
                 if let Some(off) = shapes.field_offset(ShapeId(self.aux()), field) {
                     Ok(self.as_aval_slice()[off])
                 } else {
-                    Err(err_eval_failure("Field not present in record", span))
+                    Err(err_eval_failure("Field not present in record", span).with_next_spec_eval())
                 }
             }
             TAG_SEQ if self.len() == 0 => {
-                Err(err_eval_failure("Field not present in empty record", span))
+                Err(err_eval_failure("Field not present in empty record", span)
+                    .with_next_spec_eval())
             }
-            _ => Err(err_type_static(
-                "Attempted field access on non-record value",
-                span,
-            )),
+            _ => Err(
+                err_type_static("Attempted field access on non-record value", span)
+                    .with_next_spec_eval(),
+            ),
         }
     }
 
@@ -2225,24 +5018,34 @@ impl<'a> AVal<'a> {
     /// Returns [`EvalError`] if `self` is not a function or `key \notin DOMAIN self`.
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    pub fn apply_fast(self, key: Self, shapes: &ShapeTable, span: Span) -> EvalResult<Self> {
+    pub fn apply_fast(
+        self,
+        key: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
         match self.tag() {
             TAG_DENSE_ATOM_FUNC => {
                 let vals = self.as_aval_slice();
                 if key.tag() != TAG_ATOM {
                     Self::check_mismatched_lazy_key(key, !vals.is_empty(), shapes, span)?;
-                    return Err(err_eval_failure("Key not in function domain", span));
+                    return Err(
+                        err_eval_failure("Key not in function domain", span).with_next_spec_eval()
+                    );
                 }
                 let off = key.aux().wrapping_sub(self.aux());
                 if usize::from(off) < vals.len() {
                     Ok(vals[usize::from(off)])
                 } else {
-                    Err(err_eval_failure("Atom key not in function domain", span))
+                    Err(err_eval_failure("Atom key not in function domain", span)
+                        .with_next_spec_eval())
                 }
             }
             TAG_SEQ => {
                 if key.tag() != TAG_INT {
-                    return Err(err_type_static("Sequence index must be an integer", span));
+                    return Err(err_type_static("Sequence index must be an integer", span)
+                        .with_next_spec_eval());
                 }
                 let idx = key.payload.cast_signed();
                 let items = self.as_aval_slice();
@@ -2251,13 +5054,15 @@ impl<'a> AVal<'a> {
                 {
                     return Ok(v);
                 }
-                Err(err_oob(idx, items.len(), span))
+                Err(err_oob(idx, items.len(), span).with_next_spec_eval())
             }
             TAG_DENSE_INT_FUNC => {
                 let df = self.as_dense_int_func();
                 if key.tag() != TAG_INT {
                     Self::check_mismatched_lazy_key(key, !df.vals.is_empty(), shapes, span)?;
-                    return Err(err_eval_failure("Key not in function domain", span));
+                    return Err(
+                        err_eval_failure("Key not in function domain", span).with_next_spec_eval()
+                    );
                 }
                 let k = key.payload.cast_signed();
                 if let Some(off) = k.checked_sub(df.base).and_then(|d| usize::try_from(d).ok())
@@ -2265,9 +5070,10 @@ impl<'a> AVal<'a> {
                 {
                     return Ok(df.vals[off]);
                 }
-                Err(err_eval_failure("Integer key not in function domain", span))
+                Err(err_eval_failure("Integer key not in function domain", span)
+                    .with_next_spec_eval())
             }
-            _ => self.apply_other(key, shapes, span),
+            _ => self.apply_other(key, shapes, bump, span),
         }
     }
 
@@ -2278,7 +5084,13 @@ impl<'a> AVal<'a> {
     /// Returns [`EvalError`] if `self` cannot be indexed by `idx` or `idx \notin DOMAIN self`.
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    pub fn apply_int_fast(self, idx: i64, shapes: &ShapeTable, span: Span) -> EvalResult<Self> {
+    pub fn apply_int_fast(
+        self,
+        idx: i64,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
         match self.tag() {
             TAG_SEQ => {
                 let items = self.as_aval_slice();
@@ -2287,7 +5099,7 @@ impl<'a> AVal<'a> {
                 {
                     return Ok(v);
                 }
-                Err(err_oob(idx, items.len(), span))
+                Err(err_oob(idx, items.len(), span).with_next_spec_eval())
             }
             TAG_DENSE_INT_FUNC => {
                 let df = self.as_dense_int_func();
@@ -2298,10 +5110,13 @@ impl<'a> AVal<'a> {
                 {
                     return Ok(df.vals[off]);
                 }
-                Err(err_eval_failure("Integer key not in function domain", span))
+                Err(err_eval_failure("Integer key not in function domain", span)
+                    .with_next_spec_eval())
             }
-            TAG_DENSE_ATOM_FUNC => Err(err_eval_failure("Key not in function domain", span)),
-            _ => self.apply_other(Self::int(idx), shapes, span),
+            TAG_DENSE_ATOM_FUNC => {
+                Err(err_eval_failure("Key not in function domain", span).with_next_spec_eval())
+            }
+            _ => self.apply_other(Self::int(idx), shapes, bump, span),
         }
     }
 
@@ -2314,7 +5129,14 @@ impl<'a> AVal<'a> {
     ///
     /// Returns [`EvalErrorKind::TypeError`] if `self` is not a function, record, or sequence.
     #[inline]
-    pub fn get_opt(self, key: Self, shapes: &ShapeTable, span: Span) -> EvalResult<Option<Self>> {
+    #[allow(clippy::too_many_lines)]
+    pub fn get_opt(
+        self,
+        key: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Option<Self>> {
         match self.tag() {
             TAG_SEQ => {
                 let items = self.as_aval_slice();
@@ -2378,18 +5200,68 @@ impl<'a> AVal<'a> {
             }
             TAG_FUNC => {
                 let entries = self.as_func_entries();
-                if !key.has_lazy_set() && !self.has_lazy_set() {
+                if key.tag() == TAG_SEQ && Self::func_entries_have_str_and_seq(entries) {
+                    for &(k, _) in entries {
+                        let matched = if k.tag() == TAG_STR {
+                            key.tla_expr_eq(k, shapes, span)?
+                        } else {
+                            k.tla_expr_eq(key, shapes, span)?
+                        };
+                        if matched {
+                            return Err(err_type_static(
+                                "Attempted to check equality of string with non-string.",
+                                span,
+                            )
+                            .with_next_spec_eval());
+                        }
+                    }
+                    return Ok(None);
+                }
+                let found = if !key.has_lazy_set() && !self.has_lazy_set() {
                     if entries.len() <= 6 {
-                        Ok(func_linear_find(entries, key, shapes))
+                        func_linear_find(entries, key, shapes)
                     } else {
-                        Ok(entries
+                        entries
                             .binary_search_by(|(k, _)| k.cmp_val(key, shapes))
                             .ok()
-                            .map(|pos| entries[pos].1))
+                            .map(|pos| entries[pos].1)
                     }
                 } else {
-                    Ok(func_find_lazy_idx(entries, key, shapes, span)?.map(|pos| entries[pos].1))
+                    func_find_lazy_idx(entries, key, shapes, span)?.map(|pos| entries[pos].1)
+                };
+                if found.is_some() {
+                    return Ok(found);
                 }
+                if key.tag() == TAG_STR {
+                    for &(k, v) in entries {
+                        if k.tag() == TAG_SEQ
+                            && k.tla_expr_eq(key, shapes, span)
+                                .map_err(EvalError::with_next_spec_eval)?
+                        {
+                            return Ok(Some(v));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            TAG_LAZY_FUNC => {
+                let lf = self.as_lazy_func();
+                if lf.overrides.is_empty()
+                    && let Some(mat) = lf.cache.get_materialized()
+                {
+                    return Self::from_value(mat, shapes, bump)?.get_opt(key, shapes, bump, span);
+                }
+                let kv = key.to_value(shapes);
+                for (k, v) in lf.overrides.iter().rev() {
+                    if k.tla_eq(&kv, span)? {
+                        return Self::from_value(v, shapes, bump).map(Some);
+                    }
+                }
+                if !lf.eval.domain().contains(&kv, span)? {
+                    return Ok(None);
+                }
+                let val = self.to_value(shapes).apply(&kv, span)?;
+                Self::from_value(&val, shapes, bump).map(Some)
             }
             _ => Err(err_type_static(
                 "DOMAIN applied to non-function value",
@@ -2398,9 +5270,191 @@ impl<'a> AVal<'a> {
         }
     }
 
+    /// Combined `key \in DOMAIN self` + `self[key]` lookup with TLC expression type-comparability
+    /// enforcement (matching [`Self::domain_contains_expr`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::TypeError`] if `self` is not a function, record, or sequence, or
+    /// if `key` has an incompatible type with a non-empty domain.
     #[inline]
     #[allow(clippy::too_many_lines)]
-    fn apply_other(self, key: Self, shapes: &ShapeTable, span: Span) -> EvalResult<Self> {
+    pub fn get_opt_expr(
+        self,
+        key: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Option<Self>> {
+        match self.tag() {
+            TAG_SEQ => {
+                let items = self.as_aval_slice();
+                if items.is_empty() {
+                    return Ok(None);
+                }
+                if key.tag() == TAG_INT {
+                    let idx = key.payload.cast_signed();
+                    return Ok(idx
+                        .checked_sub(1)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .and_then(|pos| items.get(pos).copied()));
+                }
+                if matches!(key.tag(), TAG_ATOM | TAG_REAL_BOX | TAG_INFINITY) {
+                    return Ok(None);
+                }
+                Self::check_mismatched_lazy_key(key, true, shapes, span)?;
+                Err(err_type_static(
+                    "Attempted to compare values of incompatible types in \\in.",
+                    span,
+                ))
+            }
+            TAG_DENSE_ATOM_FUNC => {
+                let slice = self.as_aval_slice();
+                if key.tag() != TAG_ATOM {
+                    Self::check_mismatched_lazy_key(key, !slice.is_empty(), shapes, span)?;
+                    return Ok(None);
+                }
+                let off = usize::from(key.aux().wrapping_sub(self.aux()));
+                Ok(slice.get(off).copied())
+            }
+            TAG_SPARSE_ATOM_FUNC => {
+                let entries = self.as_sparse_atom_entries();
+                if key.tag() != TAG_ATOM {
+                    Self::check_mismatched_lazy_key(key, !entries.is_empty(), shapes, span)?;
+                    return Ok(None);
+                }
+                let aid = AtomId(key.aux());
+                if entries.len() <= 8 {
+                    Ok(entries.iter().find_map(|&(k, v)| (k == aid).then_some(v)))
+                } else {
+                    Ok(entries
+                        .binary_search_by_key(&aid, |(k, _)| *k)
+                        .ok()
+                        .map(|pos| entries[pos].1))
+                }
+            }
+            TAG_DENSE_INT_FUNC => {
+                let df = self.as_dense_int_func();
+                if df.vals.is_empty() {
+                    return Ok(None);
+                }
+                if key.tag() == TAG_INT {
+                    let k = key.payload.cast_signed();
+                    return Ok(k
+                        .checked_sub(df.base)
+                        .and_then(|d| usize::try_from(d).ok())
+                        .and_then(|off| df.vals.get(off).copied()));
+                }
+                if matches!(key.tag(), TAG_ATOM | TAG_REAL_BOX | TAG_INFINITY) {
+                    return Ok(None);
+                }
+                Self::check_mismatched_lazy_key(key, true, shapes, span)?;
+                Err(err_type_static(
+                    "Attempted to compare values of incompatible types in \\in.",
+                    span,
+                ))
+            }
+            TAG_RECORD => {
+                if self.as_aval_slice().is_empty() {
+                    return Ok(None);
+                }
+                if key.tag() == TAG_STR {
+                    return Ok(self.try_field_fast(StrId(key.aux()), shapes));
+                }
+                if key.tag() == TAG_ATOM {
+                    return Ok(None);
+                }
+                Self::check_mismatched_lazy_key(key, true, shapes, span)?;
+                Err(err_type_static(
+                    "Attempted to compare values of incompatible types in \\in.",
+                    span,
+                ))
+            }
+            TAG_FUNC => {
+                let entries = self.as_func_entries();
+                if entries.is_empty() {
+                    return Ok(None);
+                }
+                if !self.has_lazy_set() {
+                    Self::ensure_sorted_func_keys_expr_comparable(entries, shapes, span)?;
+                }
+                if key.tag() == TAG_ATOM && !self.has_lazy_set() {
+                    if entries.len() <= 6 {
+                        return Ok(func_linear_find(entries, key, shapes));
+                    }
+                    return Ok(entries
+                        .binary_search_by(|(k, _)| k.cmp_val(key, shapes))
+                        .ok()
+                        .map(|pos| entries[pos].1));
+                }
+                if key.tag() == TAG_SEQ && Self::func_entries_have_str_and_seq(entries) {
+                    for &(k, _) in entries {
+                        let matched = if k.tag() == TAG_STR {
+                            key.tla_expr_eq(k, shapes, span)?
+                        } else {
+                            k.tla_expr_eq(key, shapes, span)?
+                        };
+                        if matched {
+                            return Err(err_type_static(
+                                "Attempted to check equality of string with non-string.",
+                                span,
+                            ));
+                        }
+                    }
+                    return Ok(None);
+                }
+                if entries.len() <= 16 || key.has_lazy_set() || self.has_lazy_set() {
+                    for &(k, v) in entries {
+                        if k.tla_expr_eq(key, shapes, span)? {
+                            return Ok(Some(v));
+                        }
+                    }
+                    return Ok(None);
+                }
+                if let Ok(pos) = entries.binary_search_by(|(k, _)| k.cmp_val(key, shapes)) {
+                    return Ok(Some(entries[pos].1));
+                }
+                if Self::is_uniform_flat_scalar_func_keys(entries) {
+                    let _ = entries[0].0.tla_expr_eq(key, shapes, span)?;
+                } else {
+                    for &(k, _) in entries {
+                        let _ = k.tla_expr_eq(key, shapes, span)?;
+                    }
+                }
+                Ok(None)
+            }
+            TAG_LAZY_FUNC => {
+                let lf = self.as_lazy_func();
+                if lf.overrides.is_empty()
+                    && let Some(mat) = lf.cache.get_materialized()
+                {
+                    return Self::from_value(mat, shapes, bump)?
+                        .get_opt_expr(key, shapes, bump, span);
+                }
+                let kv = key.to_value(shapes);
+                if !lf.eval.domain().contains_expr(&kv, span)? {
+                    return Ok(None);
+                }
+                let val = self.to_value(shapes).apply(&kv, span)?;
+                Self::from_value(&val, shapes, bump).map(Some)
+            }
+            _ => Err(err_type_static(
+                "DOMAIN applied to non-function value",
+                span,
+            )),
+        }
+    }
+
+    /// Checks that `self` is a function, record, or sequence (`DOMAIN`-valid).
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    fn apply_other(
+        self,
+        key: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
         match self.tag() {
             TAG_RECORD => {
                 if key.tag() != TAG_STR {
@@ -2410,45 +5464,88 @@ impl<'a> AVal<'a> {
                         shapes,
                         span,
                     )?;
-                    return Err(err_eval_failure("Key not in record domain", span));
+                    return Err(
+                        err_eval_failure("Key not in record domain", span).with_next_spec_eval()
+                    );
                 }
                 self.field_fast(StrId(key.aux()), shapes, span)
             }
             TAG_FUNC => {
                 let entries = self.as_func_entries();
                 if !key.has_lazy_set() && !self.has_lazy_set() {
+                    if key.tag() == TAG_SEQ && entries.iter().any(|(k, _)| k.tag() == TAG_STR) {
+                        return Err(err_type_static(
+                            "Attempted to check equality of string with non-string.",
+                            span,
+                        )
+                        .with_next_spec_eval());
+                    }
                     if entries.len() <= 6 {
-                        func_linear_find(entries, key, shapes)
-                            .ok_or_else(|| err_eval_failure("Key not in function domain", span))
+                        if let Some(val) = func_linear_find(entries, key, shapes) {
+                            return Ok(val);
+                        }
                     } else if let Ok(pos) =
                         entries.binary_search_by(|(k, _)| k.cmp_val(key, shapes))
                     {
-                        Ok(entries[pos].1)
-                    } else {
-                        Err(err_eval_failure("Key not in function domain", span))
+                        return Ok(entries[pos].1);
                     }
+                    if key.tag() == TAG_STR {
+                        for &(k, v) in entries {
+                            if k.tag() == TAG_SEQ
+                                && k.tla_expr_eq(key, shapes, span)
+                                    .map_err(EvalError::with_next_spec_eval)?
+                            {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                    Err(err_eval_failure("Key not in function domain", span).with_next_spec_eval())
                 } else if let Some(pos) = func_find_lazy_idx(entries, key, shapes, span)? {
                     Ok(entries[pos].1)
                 } else {
-                    Err(err_eval_failure("Key not in function domain", span))
+                    if key.tag() == TAG_STR {
+                        for &(k, v) in entries {
+                            if k.tag() == TAG_SEQ
+                                && k.tla_expr_eq(key, shapes, span)
+                                    .map_err(EvalError::with_next_spec_eval)?
+                            {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                    if key.tag() == TAG_SEQ && entries.iter().any(|(k, _)| k.tag() == TAG_STR) {
+                        return Err(err_type_static(
+                            "Attempted to check equality of string with non-string.",
+                            span,
+                        )
+                        .with_next_spec_eval());
+                    }
+                    Err(err_eval_failure("Key not in function domain", span).with_next_spec_eval())
                 }
             }
             TAG_SPARSE_ATOM_FUNC => {
                 let entries = self.as_sparse_atom_entries();
                 if key.tag() != TAG_ATOM {
                     Self::check_mismatched_lazy_key(key, !entries.is_empty(), shapes, span)?;
-                    return Err(err_eval_failure("Key not in function domain", span));
+                    return Err(
+                        err_eval_failure("Key not in function domain", span).with_next_spec_eval()
+                    );
                 }
                 let aid = AtomId(key.aux());
                 match entries.binary_search_by_key(&aid, |(k, _)| *k) {
                     Ok(pos) => Ok(entries[pos].1),
-                    Err(_) => Err(err_eval_failure("Atom key not in function domain", span)),
+                    Err(_) => Err(err_eval_failure("Atom key not in function domain", span)
+                        .with_next_spec_eval()),
                 }
             }
-            _ => Err(err_type_static(
-                "Attempted to index a non-function value",
-                span,
-            )),
+            TAG_LAZY_FUNC => {
+                let val = self.to_value(shapes).apply(&key.to_value(shapes), span)?;
+                Self::from_value(&val, shapes, bump)
+            }
+            _ => Err(
+                err_type_static("Attempted to index a non-function value", span)
+                    .with_next_spec_eval(),
+            ),
         }
     }
 
@@ -2486,7 +5583,11 @@ impl<'a> AVal<'a> {
         match self.tag() {
             TAG_LAZY_SET => {
                 let l = self.as_lazy_set();
-                !lazy_is_finite(l, shapes) && !lazy_is_empty_cross(l, shapes)
+                if let ALazySet::Unnorm { items, .. } = *l {
+                    return items.iter().any(|v| v.contains_infinite_lazy_set(shapes));
+                }
+                !self.allows_empty_cross_enum(shapes, Span::default())
+                    && !lazy_is_empty_cross(l, shapes)
             }
             TAG_SET | TAG_SEQ | TAG_RECORD | TAG_DENSE_ATOM_FUNC => self
                 .as_aval_slice()
@@ -2504,6 +5605,11 @@ impl<'a> AVal<'a> {
             TAG_FUNC => self.as_func_entries().iter().any(|(k, v)| {
                 k.contains_infinite_lazy_set(shapes) || v.contains_infinite_lazy_set(shapes)
             }),
+            TAG_LAZY_FUNC => !self
+                .as_lazy_func()
+                .eval
+                .domain()
+                .allows_empty_cross_enum(Span::default()),
             _ => false,
         }
     }
@@ -2617,6 +5723,143 @@ impl<'a> AVal<'a> {
         }
     }
 
+    /// TLA+ expression `self \in {str_0, ...}` check enforcing type comparability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on incompatible types or infinite lazy sets when non-empty.
+    #[inline]
+    pub fn in_str_set_mask_expr(
+        self,
+        mask: u64,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<bool> {
+        if mask == 0 {
+            if self.has_lazy_set() {
+                self.check_set_preds_in_val(shapes, span)?;
+            }
+            return Ok(false);
+        }
+        if self.tag() == TAG_STR {
+            return Ok(self.in_str_set_mask(mask));
+        }
+        if self.tag() == TAG_ATOM {
+            return Ok(false);
+        }
+        if self.has_lazy_set() {
+            self.reject_infinite_lazy_elem(shapes, span)?;
+        }
+        Err(err_type_static(
+            "Attempted to compare values of incompatible types in \\in.",
+            span,
+        ))
+    }
+
+    /// TLA+ expression `self \in normalized_str_set` check permitting `Seq` matching any
+    /// string in `mask`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on incompatible types or infinite lazy sets when non-empty.
+    #[inline]
+    pub fn in_str_set_mask_expr_norm(
+        self,
+        mask: u64,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<bool> {
+        if mask == 0 {
+            if self.has_lazy_set() {
+                self.check_set_preds_in_val(shapes, span)?;
+            }
+            return Ok(false);
+        }
+        if self.tag() == TAG_STR {
+            return Ok(self.in_str_set_mask(mask));
+        }
+        if self.tag() == TAG_SEQ {
+            if let Some(str_equiv) = aval_seq_as_utf16_str(self) {
+                return Ok(str_equiv.in_str_set_mask(mask));
+            }
+            let first = Self::str_id(StrId(u16::try_from(mask.trailing_zeros()).unwrap_or(0)));
+            let _ = first.tla_expr_cmp(self, shapes, span)?;
+            return Ok(false);
+        }
+        if self.tag() == TAG_ATOM {
+            return Ok(false);
+        }
+        if self.has_lazy_set() {
+            self.reject_infinite_lazy_elem(shapes, span)?;
+        }
+        Err(err_type_static(
+            "Attempted to compare values of incompatible types in \\in.",
+            span,
+        ))
+    }
+
+    /// TLA+ expression `self \in {int_0, ...}` check enforcing type comparability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on incompatible types or infinite lazy sets when non-empty.
+    #[inline]
+    pub fn in_int_set_mask_expr(
+        self,
+        mask: u64,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<bool> {
+        if mask == 0 {
+            if self.has_lazy_set() {
+                self.check_set_preds_in_val(shapes, span)?;
+            }
+            return Ok(false);
+        }
+        if self.tag() == TAG_INT {
+            return Ok(self.in_int_set_mask(mask));
+        }
+        if matches!(self.tag(), TAG_ATOM | TAG_REAL_BOX | TAG_INFINITY) {
+            return Ok(false);
+        }
+        if self.has_lazy_set() {
+            self.reject_infinite_lazy_elem(shapes, span)?;
+        }
+        Err(err_type_static(
+            "Attempted to compare values of incompatible types in \\in.",
+            span,
+        ))
+    }
+
+    /// TLA+ expression `self \in {atom_0, ...}` check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::InfiniteSet`] if non-empty and `self` is infinite lazy set,
+    /// or if `self` contains unenumerable `SetPred`s.
+    #[inline]
+    pub fn in_atom_set_mask_expr(
+        self,
+        mask: u64,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<bool> {
+        if mask == 0 {
+            if self.has_lazy_set() {
+                self.check_set_preds_in_val(shapes, span)?;
+            }
+            return Ok(false);
+        }
+        if self.tag() == TAG_ATOM {
+            return Ok(self.in_atom_set_mask(mask));
+        }
+        if self.has_lazy_set() {
+            self.reject_infinite_lazy_elem(shapes, span)?;
+            self.check_atom_eq_lazy(shapes, span)?;
+        }
+        Ok(false)
+    }
+
     /// Direct `self \in Nat` check without allocating an [`ALazySet`].
     ///
     /// # Errors
@@ -2626,6 +5869,8 @@ impl<'a> AVal<'a> {
     pub fn in_nat_fast(self, span: Span) -> EvalResult<bool> {
         if self.tag() == TAG_INT {
             Ok(self.payload.cast_signed() >= 0)
+        } else if self.tag() == TAG_ATOM {
+            Ok(false)
         } else {
             Err(err_type_static(
                 "Attempted to check if a non-integer value is an element of Nat.",
@@ -2643,6 +5888,8 @@ impl<'a> AVal<'a> {
     pub fn in_int_fast(self, span: Span) -> EvalResult<bool> {
         if self.tag() == TAG_INT {
             Ok(true)
+        } else if self.tag() == TAG_ATOM {
+            Ok(false)
         } else {
             Err(err_type_static(
                 "Attempted to check if a non-integer value is an element of Int.",
@@ -2660,12 +5907,38 @@ impl<'a> AVal<'a> {
     pub fn in_str_fast(self, span: Span) -> EvalResult<bool> {
         if self.tag() == TAG_STR {
             Ok(true)
+        } else if self.tag() == TAG_ATOM {
+            Ok(false)
         } else {
             Err(err_type_static(
                 "Attempted to check if a non-string value is an element of STRING.",
                 span,
             ))
         }
+    }
+
+    /// Direct `self \in Real` check without allocating an [`ALazySet`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::TypeError`] if `self` is not numeric (`Int`, `Real`, or `Infinity`).
+    #[inline]
+    pub fn in_real_fast(self, span: Span) -> EvalResult<bool> {
+        match self.tag() {
+            TAG_INT | TAG_REAL_BOX => Ok(true),
+            TAG_INFINITY | TAG_ATOM => Ok(false),
+            _ => Err(err_type_static(
+                "Attempted to check if a non-real value is an element of Real.",
+                span,
+            )),
+        }
+    }
+
+    /// Direct `self \in Any` check (`TRUE` for any value).
+    #[inline]
+    #[must_use]
+    pub const fn in_any_fast(self) -> bool {
+        true
     }
 
     /// Direct `self \in [domain -> codomain]` check without allocating an [`ALazySet`].
@@ -2685,6 +5958,25 @@ impl<'a> AVal<'a> {
         domain.ensure_is_set(span)?;
         codomain.ensure_is_set(span)?;
         func_set_contains(domain, codomain, self, shapes, bump, span)
+    }
+
+    /// TLA+ expression `self \in [domain -> codomain]` check enforcing comparability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `domain`/`codomain` are not sets or membership checks fail.
+    #[inline]
+    pub fn in_func_set_expr(
+        self,
+        domain: Self,
+        codomain: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<bool> {
+        domain.ensure_is_set(span)?;
+        codomain.ensure_is_set(span)?;
+        func_set_contains_expr(domain, codomain, self, shapes, bump, span)
     }
 
     /// Direct `self \in [f1 : S1, ...]` check with pre-resolved `ShapeId` and sorted `field_sets`.
@@ -2707,8 +5999,16 @@ impl<'a> AVal<'a> {
         for &fs in field_sets {
             fs.ensure_is_set(span)?;
         }
+        if self.tag() == TAG_ATOM {
+            return Ok(false);
+        }
+        if self.tag() == TAG_LAZY_FUNC {
+            let canon = self.to_value(shapes).to_canonical_func(span)?;
+            let av = Self::from_value(&canon, shapes, bump)?;
+            return av.in_record_set_shape(shape, field_sets, shapes, bump, span);
+        }
         if field_sets.is_empty() {
-            return if self.tag() == TAG_SEQ && self.len() == 0 {
+            return if self.is_empty_seq_or_func() {
                 Ok(true)
             } else if self.tag() == TAG_RECORD {
                 Ok(self.as_aval_slice().is_empty())
@@ -2719,7 +6019,7 @@ impl<'a> AVal<'a> {
                 ))
             };
         }
-        if self.tag() == TAG_SEQ && self.len() == 0 {
+        if self.is_empty_seq_or_func() {
             return Ok(false);
         }
         if self.tag() != TAG_RECORD {
@@ -2737,6 +6037,67 @@ impl<'a> AVal<'a> {
         }
         for (&fv, &fs) in vals.iter().zip(field_sets.iter()) {
             if !fs.contains_fast(fv, shapes, bump, span)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// TLA+ expression `self \in [f1 : S1, ...]` check enforcing comparability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if any field set is not a set or element checks fail.
+    #[inline]
+    pub fn in_record_set_shape_expr(
+        self,
+        shape: ShapeId,
+        field_sets: &[Self],
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<bool> {
+        for &fs in field_sets {
+            fs.ensure_is_set(span)?;
+        }
+        if self.tag() == TAG_ATOM {
+            return Ok(false);
+        }
+        if self.tag() == TAG_LAZY_FUNC {
+            let canon = self.to_value(shapes).to_canonical_func(span)?;
+            let av = Self::from_value(&canon, shapes, bump)?;
+            return av.in_record_set_shape_expr(shape, field_sets, shapes, bump, span);
+        }
+        if field_sets.is_empty() {
+            return if self.is_empty_seq_or_func() {
+                Ok(true)
+            } else if self.tag() == TAG_RECORD {
+                Ok(self.as_aval_slice().is_empty())
+            } else {
+                Err(err_type_static(
+                    "Attempted to check if non-record is in set of records",
+                    span,
+                ))
+            };
+        }
+        if self.is_empty_seq_or_func() {
+            return Ok(false);
+        }
+        if self.tag() != TAG_RECORD {
+            return Err(err_type_static(
+                "Attempted to check if non-record is in set of records",
+                span,
+            ));
+        }
+        if self.aux() != shape.0 {
+            return Ok(false);
+        }
+        let vals = self.as_aval_slice();
+        if vals.len() != field_sets.len() {
+            return Ok(false);
+        }
+        for (&fv, &fs) in vals.iter().zip(field_sets.iter()) {
+            if !fs.contains_expr(fv, shapes, bump, span)? {
                 return Ok(false);
             }
         }
@@ -2825,6 +6186,8 @@ impl<'a> AVal<'a> {
             ALazySet::Builtin(BuiltinSet::Nat) => elem.in_nat_fast(span),
             ALazySet::Builtin(BuiltinSet::Int) => elem.in_int_fast(span),
             ALazySet::Builtin(BuiltinSet::Str) => elem.in_str_fast(span),
+            ALazySet::Builtin(BuiltinSet::Real) => elem.in_real_fast(span),
+            ALazySet::Builtin(BuiltinSet::Any) => Ok(true),
             ALazySet::FuncSet { domain, codomain } => {
                 func_set_contains(domain, codomain, elem, shapes, bump, span)
             }
@@ -2833,6 +6196,31 @@ impl<'a> AVal<'a> {
             }
             ALazySet::Subset(base) => elem.is_subset_of(base, shapes, bump, span),
             ALazySet::Seq(base) => {
+                if elem.tag() == TAG_ATOM {
+                    return Ok(false);
+                }
+                if elem.tag() == TAG_STR {
+                    let sid = StrId(elem.aux());
+                    return with_active_intern(|intern| {
+                        let units = intern.get_str_utf16(sid);
+                        for unit in units {
+                            let ch = Self::str_id(intern.intern_utf16_raw(&[unit]));
+                            if !base.contains_fast(ch, shapes, bump, span)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    })
+                    .unwrap_or_else(|| {
+                        Err(err_type_static(
+                            "Attempted to check if non-sequence is in Seq(...)",
+                            span,
+                        ))
+                    });
+                }
+                if elem.is_empty_seq_or_func() {
+                    return Ok(true);
+                }
                 if elem.tag() != TAG_SEQ {
                     return Err(err_type_static(
                         "Attempted to check if non-sequence is in Seq(...)",
@@ -2847,23 +6235,20 @@ impl<'a> AVal<'a> {
                 Ok(true)
             }
             ALazySet::Union(parts) => {
-                let mut first_err: Option<EvalError> = None;
-                for &p in parts {
-                    match p.contains_fast(elem, shapes, bump, span) {
-                        Ok(true) => return Ok(true),
-                        Ok(false) => {}
-                        Err(err) => {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
+                let is_concrete_or_unnorm = |p: AVal<'a>| {
+                    p.tag() != TAG_LAZY_SET || matches!(*p.as_lazy_set(), ALazySet::Unnorm { .. })
+                };
+                for &p in parts.iter().filter(|&&p| is_concrete_or_unnorm(p)) {
+                    if p.contains_fast(elem, shapes, bump, span)? {
+                        return Ok(true);
                     }
                 }
-                if let Some(err) = first_err {
-                    Err(err)
-                } else {
-                    Ok(false)
+                for &p in parts.iter().filter(|&&p| !is_concrete_or_unnorm(p)) {
+                    if p.contains_fast(elem, shapes, bump, span)? {
+                        return Ok(true);
+                    }
                 }
+                Ok(false)
             }
             ALazySet::Intersect(parts) => {
                 for &p in parts {
@@ -2876,11 +6261,40 @@ impl<'a> AVal<'a> {
             ALazySet::Diff(lhs, rhs) => Ok(lhs.contains_fast(elem, shapes, bump, span)?
                 && !rhs.contains_fast(elem, shapes, bump, span)?),
             ALazySet::Cross(sets) => {
+                if elem.is_empty_seq_or_func() {
+                    return Ok(sets.is_empty());
+                }
                 if matches!(
                     elem.tag(),
-                    TAG_DENSE_ATOM_FUNC | TAG_SPARSE_ATOM_FUNC | TAG_DENSE_INT_FUNC | TAG_FUNC
+                    TAG_ATOM
+                        | TAG_DENSE_ATOM_FUNC
+                        | TAG_SPARSE_ATOM_FUNC
+                        | TAG_DENSE_INT_FUNC
+                        | TAG_FUNC
                 ) {
                     return Ok(false);
+                }
+                if elem.tag() == TAG_STR {
+                    let sid = StrId(elem.aux());
+                    return with_active_intern(|intern| {
+                        let units = intern.get_str_utf16(sid);
+                        if units.len() != sets.len() {
+                            return Ok(false);
+                        }
+                        for (unit, &s) in units.into_iter().zip(sets.iter()) {
+                            let ch = Self::str_id(intern.intern_utf16_raw(&[unit]));
+                            if !s.contains_fast(ch, shapes, bump, span)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    })
+                    .unwrap_or_else(|| {
+                        Err(err_type_static(
+                            "Attempted to check if non-tuple is in Cartesian product",
+                            span,
+                        ))
+                    });
                 }
                 if elem.tag() != TAG_SEQ {
                     return Err(err_type_static(
@@ -2898,6 +6312,381 @@ impl<'a> AVal<'a> {
                     }
                 }
                 Ok(true)
+            }
+            ALazySet::SetPred { base, pred } => {
+                if !base.contains_fast(elem, shapes, bump, span)? {
+                    return Ok(false);
+                }
+                // SAFETY: `pred` is an `Arc::into_raw` alive for `'a` (`self`'s arena lifetime).
+                let pred_ref = unsafe { &*pred };
+                let ev = elem.to_value(shapes);
+                pred_ref.pred_holds(&ev, span)
+            }
+            ALazySet::Unnorm { items, .. } => {
+                for &it in items {
+                    if it.tla_eq(elem, shapes, span)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Evaluates TLA+ membership `elem \in self` with TLC type-comparability enforcement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on type errors, incompatible operand types, or infinite sets.
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    pub fn contains_expr(
+        self,
+        elem: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<bool> {
+        match self.tag() {
+            TAG_ATOM_SET => elem.in_atom_set_mask_expr(self.payload, shapes, span),
+            TAG_INT_SET => elem.in_int_set_mask_expr(self.payload, shapes, span),
+            TAG_STR_SET => {
+                if (self.flags() & FLAG_UNNORM) != 0 {
+                    elem.in_str_set_mask_expr(self.payload, shapes, span)
+                } else {
+                    elem.in_str_set_mask_expr_norm(self.payload, shapes, span)
+                }
+            }
+            TAG_INT_RANGE | TAG_INT_RANGE_BOX => {
+                let (lo, hi) = if self.tag() == TAG_INT_RANGE {
+                    self.as_int_range_inline()
+                } else {
+                    self.as_int_range_box()
+                };
+                if elem.tag() == TAG_INT {
+                    let n = elem.payload.cast_signed();
+                    return Ok(n >= lo && n <= hi);
+                }
+                if matches!(elem.tag(), TAG_ATOM | TAG_REAL_BOX | TAG_INFINITY) {
+                    return Ok(false);
+                }
+                if lo > hi {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    return Ok(false);
+                }
+                if elem.has_lazy_set() {
+                    elem.reject_infinite_lazy_elem(shapes, span)?;
+                }
+                Err(err_type_static(
+                    "Attempted to compare values of incompatible types in \\in.",
+                    span,
+                ))
+            }
+            TAG_SET => {
+                let items = self.as_aval_slice();
+                if items.is_empty() {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    return Ok(false);
+                }
+                if elem.has_lazy_set() || self.has_lazy_set() {
+                    for (i, &it) in items.iter().enumerate() {
+                        if it.tla_expr_eq(elem, shapes, span)? {
+                            for &it_j in &items[i + 1..] {
+                                if !it_j.aval_pair_needs_defer(elem, shapes, span) {
+                                    it_j.check_set_preds_in_val(shapes, span)?;
+                                }
+                            }
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                if elem.tag() == TAG_ATOM {
+                    return Ok(items
+                        .binary_search_by(|it| it.cmp_val(elem, shapes))
+                        .is_ok());
+                }
+                if Self::is_uniform_flat_scalar_slice(items)
+                    && items.first().is_some_and(|it| it.tag() != TAG_STR)
+                {
+                    if items
+                        .binary_search_by(|it| it.cmp_val(elem, shapes))
+                        .is_ok()
+                    {
+                        return Ok(true);
+                    }
+                    let _ = items[0].tla_expr_eq(elem, shapes, span)?;
+                    return Ok(false);
+                }
+                if !matches!(elem.tag(), TAG_STR | TAG_SEQ)
+                    && items
+                        .binary_search_by(|it| it.cmp_val(elem, shapes))
+                        .is_ok()
+                {
+                    return Ok(true);
+                }
+                if items.iter().any(|it| matches!(it.tag(), TAG_STR | TAG_SEQ)) {
+                    let has_seq_items = items.iter().any(|it| it.tag() == TAG_SEQ);
+                    let mut lo = 0usize;
+                    let mut hi = items.len();
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let mid_item = items[mid];
+                        let ord = match (elem.tag(), mid_item.tag()) {
+                            (TAG_STR, TAG_STR) => elem.cmp_val(mid_item, shapes),
+                            (TAG_SEQ, TAG_STR) => {
+                                if has_seq_items {
+                                    let ord = elem.tla_expr_cmp(mid_item, shapes, span)?;
+                                    if ord == Ordering::Equal {
+                                        Ordering::Equal
+                                    } else {
+                                        elem.cmp_val(mid_item, shapes)
+                                    }
+                                } else if let Some(elem_str) = aval_seq_as_utf16_str(elem) {
+                                    elem_str.cmp_val(mid_item, shapes)
+                                } else {
+                                    mid_item.tla_expr_cmp(elem, shapes, span)?
+                                }
+                            }
+                            _ => {
+                                let ord = elem.tla_expr_cmp(mid_item, shapes, span)?;
+                                if ord == Ordering::Equal {
+                                    Ordering::Equal
+                                } else {
+                                    elem.cmp_val(mid_item, shapes)
+                                }
+                            }
+                        };
+                        match ord {
+                            Ordering::Equal => return Ok(true),
+                            Ordering::Less => hi = mid,
+                            Ordering::Greater => lo = mid + 1,
+                        }
+                    }
+                    if has_seq_items
+                        && elem.tag() == TAG_SEQ
+                        && let Some(str_equiv) = aval_seq_as_utf16_str(elem)
+                    {
+                        return Ok(items
+                            .binary_search_by(|it| it.cmp_val(str_equiv, shapes))
+                            .is_ok());
+                    }
+                    return Ok(false);
+                }
+                if items.len() <= 16 {
+                    for &it in items {
+                        if it.tla_expr_eq(elem, shapes, span)? {
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                for (i, &it) in items.iter().enumerate() {
+                    if it.tla_expr_eq(elem, shapes, span)? {
+                        for &it_j in &items[i + 1..] {
+                            if !it_j.aval_pair_needs_defer(elem, shapes, span) {
+                                it_j.check_set_preds_in_val(shapes, span)?;
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            TAG_LAZY_SET => self.lazy_contains_expr(elem, shapes, bump, span),
+            _ => Err(err_type_static(
+                "Right-hand side of \\in must be a set",
+                span,
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lazy_contains_expr(
+        self,
+        elem: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<bool> {
+        match *self.as_lazy_set() {
+            ALazySet::Builtin(BuiltinSet::Nat) => elem.in_nat_fast(span),
+            ALazySet::Builtin(BuiltinSet::Int) => elem.in_int_fast(span),
+            ALazySet::Builtin(BuiltinSet::Str) => elem.in_str_fast(span),
+            ALazySet::Builtin(BuiltinSet::Real) => elem.in_real_fast(span),
+            ALazySet::Builtin(BuiltinSet::Any) => Ok(true),
+            ALazySet::FuncSet { domain, codomain } => {
+                func_set_contains_expr(domain, codomain, elem, shapes, bump, span)
+            }
+            ALazySet::RecordSet { shape, fields } => {
+                record_set_contains_expr(shape, fields, elem, shapes, bump, span)
+            }
+            ALazySet::Subset(base) => elem.is_subset_of_expr(base, shapes, bump, span),
+            ALazySet::Seq(base) => {
+                if elem.tag() == TAG_ATOM {
+                    return Ok(false);
+                }
+                if elem.tag() == TAG_STR {
+                    let sid = StrId(elem.aux());
+                    return with_active_intern(|intern| {
+                        let units = intern.get_str_utf16(sid);
+                        for unit in units {
+                            let ch = Self::str_id(intern.intern_utf16_raw(&[unit]));
+                            if !base.contains_expr(ch, shapes, bump, span)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    })
+                    .unwrap_or_else(|| {
+                        Err(err_type_static(
+                            "Attempted to check if non-sequence is in Seq(...)",
+                            span,
+                        ))
+                    });
+                }
+                if elem.is_empty_seq_or_func() {
+                    return Ok(true);
+                }
+                if elem.tag() != TAG_SEQ {
+                    return Err(err_type_static(
+                        "Attempted to check if non-sequence is in Seq(...)",
+                        span,
+                    ));
+                }
+                for &x in elem.as_aval_slice() {
+                    if !base.contains_expr(x, shapes, bump, span)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            ALazySet::Union(parts) => {
+                let is_concrete_or_unnorm = |p: AVal<'a>| {
+                    p.tag() != TAG_LAZY_SET || matches!(*p.as_lazy_set(), ALazySet::Unnorm { .. })
+                };
+                for &p in parts.iter().filter(|&&p| is_concrete_or_unnorm(p)) {
+                    if p.contains_expr(elem, shapes, bump, span)? {
+                        return Ok(true);
+                    }
+                }
+                for &p in parts.iter().filter(|&&p| !is_concrete_or_unnorm(p)) {
+                    if p.contains_expr(elem, shapes, bump, span)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            ALazySet::Intersect(parts) => {
+                for &p in parts {
+                    if !p.contains_expr(elem, shapes, bump, span)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            ALazySet::Diff(lhs, rhs) => Ok(lhs.contains_expr(elem, shapes, bump, span)?
+                && !rhs.contains_expr(elem, shapes, bump, span)?),
+            ALazySet::Cross(sets) => {
+                if elem.is_empty_seq_or_func() {
+                    check_dropped_cross_set_preds(sets, shapes, span)?;
+                    return Ok(sets.is_empty());
+                }
+                if matches!(
+                    elem.tag(),
+                    TAG_ATOM
+                        | TAG_DENSE_ATOM_FUNC
+                        | TAG_SPARSE_ATOM_FUNC
+                        | TAG_DENSE_INT_FUNC
+                        | TAG_FUNC
+                ) {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_cross_set_preds(sets, shapes, span)?;
+                    return Ok(false);
+                }
+                if elem.tag() == TAG_STR {
+                    let sid = StrId(elem.aux());
+                    return with_active_intern(|intern| {
+                        let units = intern.get_str_utf16(sid);
+                        if units.len() != sets.len() {
+                            check_dropped_cross_set_preds(sets, shapes, span)?;
+                            return Ok(false);
+                        }
+                        for (unit, &s) in units.into_iter().zip(sets.iter()) {
+                            let ch = Self::str_id(intern.intern_utf16_raw(&[unit]));
+                            if !s.contains_expr(ch, shapes, bump, span)? {
+                                check_dropped_cross_set_preds(sets, shapes, span)?;
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    })
+                    .unwrap_or_else(|| {
+                        Err(err_type_static(
+                            "Attempted to check if non-tuple is in Cartesian product",
+                            span,
+                        ))
+                    });
+                }
+                if elem.tag() != TAG_SEQ {
+                    return Err(err_type_static(
+                        "Attempted to check if non-tuple is in Cartesian product",
+                        span,
+                    ));
+                }
+                let items = elem.as_aval_slice();
+                if items.len() != sets.len() {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_cross_set_preds(sets, shapes, span)?;
+                    return Ok(false);
+                }
+                for (i, (&it, &s)) in items.iter().zip(sets.iter()).enumerate() {
+                    if !s.contains_expr(it, shapes, bump, span)? {
+                        for &rem in &items[i + 1..] {
+                            rem.check_set_preds_in_val(shapes, span)?;
+                        }
+                        check_dropped_cross_set_preds(sets, shapes, span)?;
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            ALazySet::SetPred { base, pred } => {
+                if !base.contains_expr(elem, shapes, bump, span)? {
+                    return Ok(false);
+                }
+                // SAFETY: `pred` is an `Arc::into_raw` alive for `'a` (`self`'s arena lifetime).
+                let pred_ref = unsafe { &*pred };
+                let ev = elem.to_value(shapes);
+                pred_ref.pred_holds(&ev, span)
+            }
+            ALazySet::Unnorm { items, norm } => {
+                // SAFETY: `norm` was produced by `Bump::alloc_unnorm_flag` and lives for `'a`.
+                let is_norm = unsafe { (&*norm).is_normalized() };
+                if is_norm {
+                    let canon = Self::normalize_unnorm_slice(items, shapes, bump, span)?;
+                    return Self::set_raw(canon, bump.is_immortal())
+                        .contains_expr(elem, shapes, bump, span);
+                }
+                for (i, &it) in items.iter().enumerate() {
+                    if it.tla_expr_eq(elem, shapes, span)? {
+                        for &it_j in &items[i + 1..] {
+                            if !it_j.aval_pair_needs_defer(elem, shapes, span) {
+                                it_j.check_set_preds_in_val(shapes, span)?;
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
         }
     }
@@ -2935,6 +6724,7 @@ impl<'a> AVal<'a> {
                 | TAG_SPARSE_ATOM_FUNC
                 | TAG_DENSE_INT_FUNC
                 | TAG_FUNC
+                | TAG_LAZY_FUNC
         ) {
             Ok(())
         } else {
@@ -3007,10 +6797,87 @@ impl<'a> AVal<'a> {
                         span,
                     ));
                 }
+                ALazySet::SetPred { base, .. } => {
+                    if base.is_finite_set(shapes, span)? {
+                        return Ok(true);
+                    }
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: "Attempted to check if infinite set filter is finite"
+                                .to_owned(),
+                        },
+                        span,
+                    ));
+                }
                 _ => {}
             }
         }
         Ok(self.is_finite())
+    }
+
+    fn has_any_set_pred(self) -> bool {
+        if !self.has_lazy_set() {
+            return false;
+        }
+        match self.tag() {
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::SetPred { .. } => true,
+                ALazySet::Union(parts)
+                | ALazySet::Intersect(parts)
+                | ALazySet::Cross(parts)
+                | ALazySet::Unnorm { items: parts, .. } => {
+                    parts.iter().any(|p| p.has_any_set_pred())
+                }
+                ALazySet::RecordSet { fields, .. } => {
+                    fields.iter().any(|(_, s)| s.has_any_set_pred())
+                }
+                ALazySet::Diff(l, r) => l.has_any_set_pred() || r.has_any_set_pred(),
+                ALazySet::Subset(b) | ALazySet::Seq(b) => b.has_any_set_pred(),
+                ALazySet::FuncSet { domain, codomain } => {
+                    domain.has_any_set_pred() || codomain.has_any_set_pred()
+                }
+                ALazySet::Builtin(_) => false,
+            },
+            TAG_LAZY_FUNC => {
+                let lf = self.as_lazy_func();
+                lf.eval.domain().has_any_set_pred()
+                    || lf
+                        .overrides
+                        .iter()
+                        .any(|(k, v)| k.has_any_set_pred() || v.has_any_set_pred())
+            }
+            TAG_SET | TAG_SEQ | TAG_RECORD | TAG_DENSE_ATOM_FUNC => {
+                self.as_aval_slice().iter().any(|x| x.has_any_set_pred())
+            }
+            TAG_DENSE_INT_FUNC => self
+                .as_dense_int_func()
+                .vals
+                .iter()
+                .any(|x| x.has_any_set_pred()),
+            TAG_SPARSE_ATOM_FUNC => self
+                .as_sparse_atom_entries()
+                .iter()
+                .any(|(_, v)| v.has_any_set_pred()),
+            TAG_FUNC => self
+                .as_func_entries()
+                .iter()
+                .any(|(k, v)| k.has_any_set_pred() || v.has_any_set_pred()),
+            _ => false,
+        }
+    }
+
+    fn is_nonempty_for_funcset_empty_check(self, shapes: &ShapeTable) -> bool {
+        if self.is_known_nonempty_fast(shapes) {
+            return true;
+        }
+        if self.has_any_set_pred() {
+            return false;
+        }
+        let scratch = Bump::with_capacity_bytes(1024);
+        !self
+            .exceeds_enum_limit(shapes, &scratch, Span::default())
+            .unwrap_or(true)
+            && !self.is_empty_set(shapes)
     }
 
     /// Returns `true` if `self` represents the empty set `{}`.
@@ -3018,28 +6885,81 @@ impl<'a> AVal<'a> {
     #[must_use]
     pub fn is_empty_set(self, shapes: &ShapeTable) -> bool {
         match self.tag() {
-            TAG_ATOM_SET => self.payload == 0,
-            TAG_LAZY_SET if self.is_finite() => match self.as_lazy_set() {
+            TAG_ATOM_SET | TAG_INT_SET | TAG_STR_SET => self.payload == 0,
+            TAG_INT_RANGE => {
+                let (lo, hi) = self.as_int_range_inline();
+                hi < lo
+            }
+            TAG_INT_RANGE_BOX => {
+                let (lo, hi) = self.as_int_range_box();
+                hi < lo
+            }
+            TAG_SET => self.as_aval_slice().is_empty(),
+            TAG_LAZY_SET => match self.as_lazy_set() {
                 ALazySet::RecordSet { fields, .. } => {
-                    fields.iter().any(|(_, s)| s.is_empty_set(shapes))
+                    for &(_, s) in *fields {
+                        if s.is_empty_set(shapes) {
+                            return true;
+                        }
+                        if !s.is_finite() {
+                            return false;
+                        }
+                    }
+                    false
                 }
                 ALazySet::FuncSet { domain, codomain } => {
-                    !domain.is_empty_set(shapes) && codomain.is_empty_set(shapes)
+                    domain.is_finite()
+                        && codomain.is_empty_set(shapes)
+                        && domain.is_nonempty_for_funcset_empty_check(shapes)
                 }
                 ALazySet::Union(parts) => parts.iter().all(|p| p.is_empty_set(shapes)),
-                ALazySet::Cross(parts) => parts.iter().any(|p| p.is_empty_set(shapes)),
-                ALazySet::Intersect(_) | ALazySet::Diff(_, _) => {
-                    let bump = Bump::with_capacity_bytes(2048);
-                    let mut empty = true;
-                    match self.for_each_elem(shapes, &bump, Span::default(), |_| {
-                        empty = false;
-                        Ok(false)
-                    }) {
-                        Ok(_) => empty,
-                        Err(_) => false,
+                ALazySet::Unnorm { items, .. } => items.is_empty(),
+                ALazySet::Cross(parts) => {
+                    for &p in *parts {
+                        if p.is_empty_set(shapes) {
+                            return true;
+                        }
+                        if !p.is_finite() {
+                            return false;
+                        }
                     }
+                    false
                 }
-                ALazySet::Subset(_) | ALazySet::Seq(_) | ALazySet::Builtin(_) => false,
+                ALazySet::Intersect(parts) => {
+                    parts.iter().any(|p| p.is_empty_set(shapes))
+                        || (self.is_finite() && {
+                            let bump = Bump::with_capacity_bytes(2048);
+                            let mut empty = true;
+                            match self.for_each_elem(shapes, &bump, Span::default(), |_| {
+                                empty = false;
+                                Ok(false)
+                            }) {
+                                Ok(_) => empty,
+                                Err(_) => false,
+                            }
+                        })
+                }
+                ALazySet::Diff(lhs, rhs) => {
+                    lhs.is_empty_set(shapes)
+                        || (self.is_finite() && {
+                            let bump = Bump::with_capacity_bytes(2048);
+                            if is_known_empty_diff_fast(*lhs, *rhs, shapes, &bump) {
+                                return true;
+                            }
+                            let mut empty = true;
+                            match self.for_each_elem(shapes, &bump, Span::default(), |_| {
+                                empty = false;
+                                Ok(false)
+                            }) {
+                                Ok(_) => empty,
+                                Err(_) => false,
+                            }
+                        })
+                }
+                ALazySet::Subset(_)
+                | ALazySet::Seq(_)
+                | ALazySet::Builtin(_)
+                | ALazySet::SetPred { .. } => false,
             },
             _ => false,
         }
@@ -3074,9 +6994,22 @@ impl<'a> AVal<'a> {
     #[inline]
     #[must_use]
     pub fn make_int_range(lo: i64, hi: i64, bump: &'a Bump) -> Self {
+        Self::make_int_range_with_origin(lo, hi, bump, true)
+    }
+
+    #[inline]
+    #[must_use]
+    fn make_explicit_int_range(lo: i64, hi: i64, bump: &'a Bump) -> Self {
+        Self::make_int_range_with_origin(lo, hi, bump, false)
+    }
+
+    #[inline]
+    #[must_use]
+    fn make_int_range_with_origin(lo: i64, hi: i64, bump: &'a Bump, range_origin: bool) -> Self {
         if lo > hi {
             return Self::empty_set();
         }
+        let origin_flag = if range_origin { FLAG_RANGE_ORIGIN } else { 0 };
         if lo >= 0 && hi < 64 {
             let count = u32::try_from(hi - lo + 1).expect("0..64 count <= 64");
             let unshifted = if count == 64 {
@@ -3085,7 +7018,7 @@ impl<'a> AVal<'a> {
                 (1u64 << count) - 1
             };
             let mask = unshifted << u32::try_from(lo).expect("lo in 0..64");
-            return Self::int_set(mask);
+            return Self::int_set_with_flags(mask, FLAG_IMMORTAL | FLAG_NO_ATOMS | origin_flag);
         }
         if lo == hi {
             let slice = bump.alloc_slice_copy(&[Self::int(lo)]);
@@ -3093,10 +7026,17 @@ impl<'a> AVal<'a> {
         }
         if let (Ok(lo32), Ok(hi32)) = (i32::try_from(lo), i32::try_from(hi)) {
             let packed = (u64::from(hi32.cast_unsigned()) << 32) | u64::from(lo32.cast_unsigned());
-            return Self::from_parts(TAG_INT_RANGE, FLAG_IMMORTAL | FLAG_NO_ATOMS, 0, 0, packed);
+            return Self::from_parts(
+                TAG_INT_RANGE,
+                FLAG_IMMORTAL | FLAG_NO_ATOMS | origin_flag,
+                0,
+                0,
+                packed,
+            );
         }
         let boxed = bump.alloc_one((lo, hi));
-        let flags = (if bump.is_immortal() { FLAG_IMMORTAL } else { 0 }) | FLAG_NO_ATOMS;
+        let flags =
+            (if bump.is_immortal() { FLAG_IMMORTAL } else { 0 }) | FLAG_NO_ATOMS | origin_flag;
         Self::from_parts(
             TAG_INT_RANGE_BOX,
             flags,
@@ -3124,6 +7064,209 @@ impl<'a> AVal<'a> {
         Self::normalize_set_in_place(work, shapes, bump, span)
     }
 
+    fn has_set_enum_str_after_seq(items: &[Self]) -> bool {
+        let mut seen_seq = false;
+        for &item in items {
+            match item.tag() {
+                TAG_SEQ => seen_seq = true,
+                TAG_STR if seen_seq => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn normalize_unnorm_slice(
+        items: &'a [Self],
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<&'a [Self]> {
+        if Self::has_set_enum_str_after_seq(items) {
+            return Err(err_type_static(
+                "Attempted to compare string with non-string.",
+                span,
+            ));
+        }
+        let canon = Self::make_set(items, shapes, bump, span)?;
+        if canon.tag() == TAG_SET {
+            Self::ensure_sorted_slice_expr_comparable(canon.as_aval_slice(), shapes, span)?;
+        }
+        canon.enumerate_slice(shapes, bump, span)
+    }
+
+    /// Normalizes a `ALazySet::Unnorm` value if needed, raising `TypeError` if it contains
+    /// incomparable elements or `Str`-after-`Seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::TypeError`] if the set cannot be normalized.
+    pub fn ensure_set_normalized(
+        self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<()> {
+        if self.tag() == TAG_LAZY_SET
+            && let ALazySet::Unnorm { items, norm } = *self.as_lazy_set()
+        {
+            let _ = Self::normalize_unnorm_slice(items, shapes, bump, span)?;
+            // SAFETY: `norm` was produced by `Bump::alloc_unnorm_flag` and lives for `'a`.
+            unsafe { (&*norm).mark_normalized() };
+        }
+        Ok(())
+    }
+
+    /// Constructs a set from literal `{e1, e2, ...}` elements, deferring normalization
+    /// errors (`Str`-after-`Seq` or incomparable pairs) into `ALazySet::Unnorm` to match
+    /// TLC's lazy `SetEnumValue` semantics for `\in`, `\subseteq`, `\cap`, etc.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] only on non-`TypeError` failures.
+    pub fn make_set_enum(
+        items: &[Self],
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        let mut vec = BumpVec::with_capacity(bump, items.len());
+        for &item in items {
+            vec.push(item);
+        }
+        Self::normalize_set_enum_vec(vec, shapes, span)
+    }
+
+    /// Consumes a [`BumpVec`] from literal `{e1, e2, ...}` elements, preserving TLC's
+    /// unnormalized set semantics (`ALazySet::Unnorm`) when `Str`-after-`Seq` or incomparable
+    /// pairs exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] only on non-`TypeError` failures.
+    #[inline]
+    pub fn normalize_set_enum_vec(
+        mut work: BumpVec<'a, Self>,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        let bump = work.arena();
+        if work.is_empty() {
+            return Ok(Self::empty_set());
+        }
+        if work.len() == 1 {
+            let first = work.as_mut_slice()[0];
+            if first.tag() == TAG_LAZY_SET
+                && matches!(*first.as_lazy_set(), ALazySet::Unnorm { .. })
+            {
+                return Ok(Self::set_raw(work.into_slice(), bump.is_immortal()));
+            }
+            if matches!(first.tag(), TAG_STR | TAG_SEQ) {
+                let raw = work.into_slice();
+                let norm = bump.alloc_unnorm_flag(new_unnorm_flag());
+                let lazy = bump.alloc_one(ALazySet::Unnorm { items: raw, norm });
+                return Ok(Self::lazy_set_ptr_with_shapes(
+                    lazy,
+                    shapes,
+                    bump.is_immortal(),
+                ));
+            }
+            return Self::normalize_set_vec(work, shapes, span);
+        }
+        if Self::has_set_enum_str_after_seq(work.as_mut_slice()) {
+            let raw = work.into_slice();
+            let norm = bump.alloc_unnorm_flag(new_unnorm_flag());
+            let lazy = bump.alloc_one(ALazySet::Unnorm { items: raw, norm });
+            return Ok(Self::lazy_set_ptr_with_shapes(
+                lazy,
+                shapes,
+                bump.is_immortal(),
+            ));
+        }
+        let any_str_or_seq = work
+            .as_mut_slice()
+            .iter()
+            .any(|it| matches!(it.tag(), TAG_STR | TAG_SEQ));
+        if Self::is_uniform_flat_scalar_slice(work.as_mut_slice()) && !any_str_or_seq {
+            return Self::normalize_set_vec(work, shapes, span);
+        }
+        if any_str_or_seq {
+            let raw = work.into_slice();
+            let norm = bump.alloc_unnorm_flag(new_unnorm_flag());
+            let lazy = bump.alloc_one(ALazySet::Unnorm { items: raw, norm });
+            return Ok(Self::lazy_set_ptr_with_shapes(
+                lazy,
+                shapes,
+                bump.is_immortal(),
+            ));
+        }
+        let raw = bump.alloc_slice_copy(work.as_mut_slice());
+        match Self::normalize_set_vec(work, shapes, span) {
+            Ok(set) if set.tag() == TAG_SET => {
+                match Self::ensure_sorted_slice_expr_comparable(set.as_aval_slice(), shapes, span) {
+                    Ok(()) => Ok(set),
+                    Err(err) if matches!(err.kind, EvalErrorKind::TypeError { .. }) => {
+                        let norm = bump.alloc_unnorm_flag(new_unnorm_flag());
+                        let lazy = bump.alloc_one(ALazySet::Unnorm { items: raw, norm });
+                        Ok(Self::lazy_set_ptr_with_shapes(
+                            lazy,
+                            shapes,
+                            bump.is_immortal(),
+                        ))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Ok(other) => Ok(other),
+            Err(err) if matches!(err.kind, EvalErrorKind::TypeError { .. }) => {
+                let norm = bump.alloc_unnorm_flag(new_unnorm_flag());
+                let lazy = bump.alloc_one(ALazySet::Unnorm { items: raw, norm });
+                Ok(Self::lazy_set_ptr_with_shapes(
+                    lazy,
+                    shapes,
+                    bump.is_immortal(),
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn dedup_sorted_seq_matching_str(slice: &mut [Self]) -> usize {
+        if !Self::slice_has_str_and_seq(slice) {
+            return slice.len();
+        }
+        let str_start = slice.iter().position(|it| it.tag() == TAG_STR).unwrap_or(0);
+        let str_end = slice
+            .iter()
+            .rposition(|it| it.tag() == TAG_STR)
+            .map_or(str_start, |i| i + 1);
+        let strs = &slice[str_start..str_end];
+        let mut str_ids = [StrId(0); 32];
+        let mut heap_ids: Option<Vec<StrId>> = None;
+        let ids_slice: &[StrId] = if strs.len() <= 32 {
+            for (slot, s) in str_ids.iter_mut().zip(strs.iter()) {
+                *slot = StrId(s.aux());
+            }
+            &str_ids[..strs.len()]
+        } else {
+            let v: Vec<StrId> = strs.iter().map(|s| StrId(s.aux())).collect();
+            heap_ids.insert(v).as_slice()
+        };
+        let mut write = 0usize;
+        for read in 0..slice.len() {
+            let item = slice[read];
+            if item.tag() == TAG_SEQ
+                && let Some(str_equiv) = aval_seq_as_utf16_str(item)
+                && ids_slice.binary_search(&StrId(str_equiv.aux())).is_ok()
+            {
+                continue;
+            }
+            slice[write] = item;
+            write += 1;
+        }
+        write
+    }
+
     /// Normalizes an already bump-allocated mutable slice into the canonical set `AVal`.
     ///
     /// # Errors
@@ -3140,7 +7283,8 @@ impl<'a> AVal<'a> {
         }
         for item in work.iter_mut() {
             if item.has_lazy_set() {
-                *item = item.canonicalize_finite_lazy_sets(bump, shapes, span)?;
+                *item =
+                    item.canonicalize_finite_lazy_sets_preserving_unenum_funcs(bump, shapes, span)?;
             }
         }
         if work.len() >= 2 && work.iter().any(|it| it.has_lazy_set()) {
@@ -3202,7 +7346,8 @@ impl<'a> AVal<'a> {
             .windows(2)
             .all(|w| w[0].cmp_val(w[1], shapes) == Ordering::Less)
         {
-            return Ok(Self::canonicalize_sorted_unique_set(work, bump));
+            let uniq = Self::dedup_sorted_seq_matching_str(work);
+            return Ok(Self::canonicalize_sorted_unique_set(&work[..uniq], bump));
         }
         if work.len() <= 12 {
             for i in 1..work.len() {
@@ -3222,6 +7367,7 @@ impl<'a> AVal<'a> {
                 uniq += 1;
             }
         }
+        let uniq = Self::dedup_sorted_seq_matching_str(&mut work[..uniq]);
         let slice = &work[..uniq];
         Ok(Self::canonicalize_sorted_unique_set(slice, bump))
     }
@@ -3309,7 +7455,7 @@ impl<'a> AVal<'a> {
                     && let Some(span_len) = last.checked_sub(first).and_then(|d| d.checked_add(1))
                     && usize::try_from(span_len).ok() == Some(slice.len())
                 {
-                    return Self::make_int_range(first, last, bump);
+                    return Self::make_explicit_int_range(first, last, bump);
                 }
                 Self::set_raw(slice, bump.is_immortal())
             }
@@ -3339,7 +7485,7 @@ impl<'a> AVal<'a> {
         span: Span,
     ) -> EvalResult<Self> {
         if pairs.is_empty() {
-            return Ok(Self::empty_seq());
+            return Ok(Self::empty_func());
         }
         let work = bump.alloc_mut_slice_copy(pairs);
         Self::normalize_func_in_place(work, shapes, bump, span)
@@ -3351,7 +7497,7 @@ impl<'a> AVal<'a> {
         bump: &'a Bump,
     ) -> Self {
         if pairs.is_empty() {
-            return Self::empty_seq();
+            return Self::empty_func();
         }
         let k0 = pairs[0].0.tag();
         let k_last = pairs[pairs.len() - 1].0.tag();
@@ -3413,11 +7559,11 @@ impl<'a> AVal<'a> {
         span: Span,
     ) -> EvalResult<Self> {
         if work.is_empty() {
-            return Ok(Self::empty_seq());
+            return Ok(Self::empty_func());
         }
         for (k, _) in work.iter_mut() {
             if k.has_lazy_set() {
-                *k = k.canonicalize_finite_lazy_sets(bump, shapes, span)?;
+                *k = k.canonicalize_finite_lazy_sets_preserving_unenum_funcs(bump, shapes, span)?;
             }
         }
         if work.len() >= 2 && work.iter().any(|(k, _)| k.has_lazy_set()) {
@@ -3511,7 +7657,7 @@ impl<'a> AVal<'a> {
         span: Span,
     ) -> EvalResult<Self> {
         if work.is_empty() {
-            return Ok(Self::empty_seq());
+            return Ok(Self::empty_func());
         }
         match domain_hint.tag() {
             TAG_ATOM_SET => {
@@ -3576,6 +7722,75 @@ impl<'a> AVal<'a> {
     ) -> EvalResult<Self> {
         let bump = work.arena();
         Self::finish_func_from_ordered_pairs(work.into_mut_slice(), domain_hint, shapes, bump, span)
+    }
+
+    fn wrap_lambda_func(
+        domain_opt: Option<Self>,
+        materialized: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        if materialized.tag() == TAG_FUNC
+            && materialized
+                .as_func_entries()
+                .iter()
+                .any(|(k, _)| k.tag() == TAG_SEQ)
+        {
+            let entries_slice = materialized.as_func_entries();
+            let dom_val = if let Some(d) = domain_opt {
+                d.to_value(shapes)
+            } else {
+                let mut keys = BumpVec::with_capacity(bump, entries_slice.len());
+                for &(k, _) in entries_slice {
+                    keys.push(k);
+                }
+                Self::normalize_set_vec(keys, shapes, span)?.to_value(shapes)
+            };
+            let mat_val = materialized.to_value(shapes);
+            if let Value::Func(entries) = mat_val {
+                let eval = Arc::new(LambdaFuncEval::new(dom_val, entries));
+                let lf = Arc::new(LazyFunc::new(eval));
+                return Ok(Self::make_lazy_func(lf, bump));
+            }
+        }
+        Ok(materialized)
+    }
+
+    /// Consumes a [`BumpVec`] allocated in `work.arena()`, constructing a `[x \in S |-> e]`
+    /// comprehension retaining `LambdaFuncEval` (`TAG_LAZY_FUNC`) when keys include `Seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if key canonicalization fails.
+    #[inline]
+    pub fn normalize_lambda_func_vec(
+        work: BumpVec<'a, (Self, Self)>,
+        domain_opt: Option<Self>,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        let bump = work.arena();
+        let mat = Self::normalize_func_vec(work, shapes, span)?;
+        Self::wrap_lambda_func(domain_opt, mat, shapes, bump, span)
+    }
+
+    /// Consumes a [`BumpVec`] allocated in `work.arena()`, finishing `[x \in domain |-> val(x)]`
+    /// as a `LambdaFuncEval` (`TAG_LAZY_FUNC`) when keys include `Seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if key canonicalization fails.
+    #[inline]
+    pub fn finish_lambda_func_from_ordered_vec(
+        work: BumpVec<'a, (Self, Self)>,
+        domain_hint: Self,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        let bump = work.arena();
+        let mat = Self::finish_func_from_ordered_vec(work, domain_hint, shapes, span)?;
+        Self::wrap_lambda_func(Some(domain_hint), mat, shapes, bump, span)
     }
 
     /// Lazy `[domain -> codomain]` constructor.
@@ -3654,6 +7869,169 @@ impl<'a> AVal<'a> {
         Self::lazy_set_ptr(lazy, bump.is_immortal())
     }
 
+    /// Lazy `{x \in S : P(x)}` constructor.
+    #[inline]
+    #[must_use]
+    pub fn make_set_pred(base: Self, pred: Arc<dyn SetPredEval>, bump: &'a Bump) -> Self {
+        let raw = bump.alloc_set_pred(pred);
+        let lazy = bump.alloc_one(ALazySet::SetPred { base, pred: raw });
+        Self::lazy_set_ptr_with_finite(lazy, base.is_finite(), bump.is_immortal())
+    }
+
+    /// Returns `true` if `self` is infinite or exceeds `MAX_ENUM_SET_CARD`, while
+    /// returning `Ok(false)` for empty sets / empty crosses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is not a set.
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    pub fn exceeds_enum_limit(
+        self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<bool> {
+        self.ensure_is_set(span)?;
+        if self.is_empty_set(shapes)
+            || (self.tag() == TAG_LAZY_SET && lazy_is_empty_cross(self.as_lazy_set(), shapes))
+        {
+            return Ok(false);
+        }
+        if !self.is_finite_or_empty_cross(shapes)
+            && !(self.tag() == TAG_LAZY_SET
+                && (matches!(
+                    *self.as_lazy_set(),
+                    ALazySet::Subset(b) if b.allows_empty_cross_enum(shapes, span)
+                ) || matches!(
+                    *self.as_lazy_set(),
+                    ALazySet::FuncSet { domain, codomain }
+                        if domain.is_finite_or_empty_cross(shapes)
+                            && codomain.is_finite_or_empty_cross(shapes)
+                )))
+        {
+            return Ok(true);
+        }
+        let max_card = MAX_LAZY_ENUM_GUARD;
+        match self.tag() {
+            TAG_INT_RANGE | TAG_INT_RANGE_BOX => {
+                let (lo, hi) = if self.tag() == TAG_INT_RANGE {
+                    self.as_int_range_inline()
+                } else {
+                    self.as_int_range_box()
+                };
+                Ok((i128::from(hi) - i128::from(lo) + 1)
+                    > i128::try_from(max_card).unwrap_or(i128::MAX))
+            }
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::Subset(base) => subset_base_exceeds_enum_limit(base, shapes, bump, span),
+                ALazySet::FuncSet { domain, codomain } => {
+                    funcset_exceeds_enum_limit(domain, codomain, shapes, bump, span)
+                }
+                ALazySet::RecordSet { fields, .. } => {
+                    for &(_, fset) in fields {
+                        if fset.is_empty_set_or_empty_cross(shapes) {
+                            return Ok(false);
+                        }
+                        if !fset.is_finite_or_empty_cross(shapes) {
+                            return Ok(true);
+                        }
+                        if !fset.exceeds_enum_limit(shapes, bump, span)?
+                            && fset.exact_cardinality_u128(shapes, bump, span)? == 0
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    let max_card_usize = usize::try_from(max_card).unwrap_or(usize::MAX);
+                    let mut acc = 1u128;
+                    for &(_, fset) in fields {
+                        if fset.definitely_exceeds_limit(max_card_usize, shapes)
+                            || fset.exceeds_enum_limit(shapes, bump, span)?
+                        {
+                            return Ok(true);
+                        }
+                        let fc = fset.exact_cardinality_u128(shapes, bump, span)?;
+                        let Some(next) = acc.checked_mul(fc) else {
+                            return Ok(true);
+                        };
+                        if next > max_card {
+                            return Ok(true);
+                        }
+                        acc = next;
+                    }
+                    Ok(false)
+                }
+                ALazySet::Cross(parts) => {
+                    for &p in parts {
+                        if p.is_empty_set_or_empty_cross(shapes) {
+                            return Ok(false);
+                        }
+                        if !p.is_finite_or_empty_cross(shapes) {
+                            return Ok(true);
+                        }
+                        if !p.exceeds_enum_limit(shapes, bump, span)?
+                            && p.exact_cardinality_u128(shapes, bump, span)? == 0
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    let max_card_usize = usize::try_from(max_card).unwrap_or(usize::MAX);
+                    let mut acc = 1u128;
+                    for &p in parts {
+                        if p.definitely_exceeds_limit(max_card_usize, shapes)
+                            || p.exceeds_enum_limit(shapes, bump, span)?
+                        {
+                            return Ok(true);
+                        }
+                        let pc = p.exact_cardinality_u128(shapes, bump, span)?;
+                        let Some(next) = acc.checked_mul(pc) else {
+                            return Ok(true);
+                        };
+                        if next > max_card {
+                            return Ok(true);
+                        }
+                        acc = next;
+                    }
+                    Ok(false)
+                }
+                ALazySet::Union(parts) => {
+                    for &p in parts {
+                        if p.exceeds_enum_limit(shapes, bump, span)? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                ALazySet::Intersect(parts) => {
+                    if parts.iter().any(|p| p.is_empty_set_or_empty_cross(shapes)) {
+                        return Ok(false);
+                    }
+                    for &p in parts {
+                        if p.is_finite() && !p.exceeds_enum_limit(shapes, bump, span)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                ALazySet::Diff(lhs, rhs) => {
+                    if lhs.is_empty_set_or_empty_cross(shapes)
+                        || is_known_empty_diff_fast(lhs, rhs, shapes, bump)
+                    {
+                        Ok(false)
+                    } else {
+                        lhs.exceeds_enum_limit(shapes, bump, span)
+                    }
+                }
+                ALazySet::SetPred { base, .. } => base.exceeds_enum_limit(shapes, bump, span),
+                ALazySet::Unnorm { items, .. } => {
+                    Ok(items.len() > usize::try_from(max_card).unwrap_or(usize::MAX))
+                }
+                ALazySet::Builtin(_) | ALazySet::Seq(_) => Ok(true),
+            },
+            _ => Ok(false),
+        }
+    }
+
     /// Built-in infinite set (`Nat`, `Int`, `STRING`) constructor.
     #[inline]
     #[must_use]
@@ -3682,6 +8060,7 @@ impl<'a> AVal<'a> {
     ///
     /// Returns [`EvalError`] if operands are not sets.
     #[inline]
+    #[allow(clippy::too_many_lines)]
     pub fn union(
         self,
         other: Self,
@@ -3691,25 +8070,49 @@ impl<'a> AVal<'a> {
     ) -> EvalResult<Self> {
         self.ensure_is_set(span)?;
         other.ensure_is_set(span)?;
-        if self.tag() == TAG_ATOM_SET && self.payload == 0 {
-            return Ok(other);
-        }
-        if other.tag() == TAG_ATOM_SET && other.payload == 0 {
-            return Ok(self);
-        }
-        if self.bitwise_eq(other) && !self.has_lazy_set() {
-            return Ok(self);
-        }
         let ta = self.tag();
         let tb = other.tag();
+        if ta == TAG_ATOM_SET && self.payload == 0 {
+            if tb == TAG_LAZY_SET {
+                return Ok(other);
+            }
+            if let Some(n) = other.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return Ok(other.without_range_origin());
+        }
+        if tb == TAG_ATOM_SET && other.payload == 0 {
+            if ta == TAG_LAZY_SET {
+                return Ok(self);
+            }
+            if let Some(n) = self.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return Ok(self.without_range_origin());
+        }
+        if self.bitwise_eq(other) && !self.has_lazy_set() {
+            if ta == TAG_LAZY_SET {
+                return Ok(self);
+            }
+            if let Some(n) = self.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return Ok(self.without_range_origin());
+        }
         if ta == TAG_ATOM_SET && tb == TAG_ATOM_SET {
-            return Ok(Self::atom_set(self.payload | other.payload));
+            let mask = self.payload | other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::atom_set(mask));
         }
         if ta == TAG_INT_SET && tb == TAG_INT_SET {
-            return Ok(Self::int_set(self.payload | other.payload));
+            let mask = self.payload | other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::int_set(mask));
         }
         if ta == TAG_STR_SET && tb == TAG_STR_SET {
-            return Ok(Self::str_set(self.payload | other.payload));
+            let mask = self.payload | other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::str_set(mask));
         }
         if matches!(ta, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
             && matches!(tb, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
@@ -3725,13 +8128,22 @@ impl<'a> AVal<'a> {
                 other.as_int_range_box()
             };
             if a1.saturating_add(1) >= b0 && b1.saturating_add(1) >= a0 {
-                return Ok(Self::make_int_range(a0.min(b0), a1.max(b1), bump));
+                let lo = a0.min(b0);
+                let hi = a1.max(b1);
+                let len =
+                    usize::try_from(i128::from(hi) - i128::from(lo) + 1).unwrap_or(usize::MAX);
+                check_max_set_size_tlc(len, span)?;
+                return Ok(Self::make_explicit_int_range(lo, hi, bump));
             }
         }
         if ta == TAG_SET && tb == TAG_SET && !self.has_lazy_set() && !other.has_lazy_set() {
-            return Ok(self.union_sorted_sets(other, shapes, bump));
+            let res = self.union_sorted_sets(other, shapes, bump);
+            if let Some(n) = res.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return Ok(res);
         }
-        if !self.is_finite() || !other.is_finite() {
+        if ta == TAG_LAZY_SET || tb == TAG_LAZY_SET || !self.is_finite() || !other.is_finite() {
             let parts = bump.alloc_slice_copy(&[self, other]);
             let lazy = bump.alloc_one(ALazySet::Union(parts));
             return Ok(Self::lazy_set_ptr_with_shapes(
@@ -3739,6 +8151,12 @@ impl<'a> AVal<'a> {
                 shapes,
                 bump.is_immortal(),
             ));
+        }
+        if let Some(n) = self.set_exact_len() {
+            check_max_set_size_tlc(n, span)?;
+        }
+        if let Some(n) = other.set_exact_len() {
+            check_max_set_size_tlc(n, span)?;
         }
         let mut items = BumpVec::with_capacity(
             bump,
@@ -3755,14 +8173,195 @@ impl<'a> AVal<'a> {
             Ok(true)
         })?;
         let slice = items.into_slice();
-        Self::make_set(slice, shapes, bump, span)
+        let res = Self::make_set(slice, shapes, bump, span)?;
+        if let Some(n) = res.set_exact_len() {
+            check_max_set_size_tlc(n, span)?;
+        }
+        Ok(res)
     }
 
-    /// Evaluates `self \cup {elem}` with O(1) bitset/range paths and O(log N) insertion for `TAG_SET`.
+    /// Verifies that a materialized finite `TAG_SET` has mutually comparable adjacent elements.
     ///
     /// # Errors
     ///
-    /// Returns [`EvalError`] if `self` is not a set or if `elem` contains an infinite `LazySet`.
+    /// Returns [`EvalErrorKind::TypeError`] if adjacent elements in a non-scalar set are
+    /// incomparable under TLC expression comparison.
+    #[inline]
+    pub fn ensure_set_expr_comparable(self, shapes: &ShapeTable, span: Span) -> EvalResult<Self> {
+        if self.tag() == TAG_SET && !self.has_lazy_set() {
+            Self::ensure_sorted_slice_expr_comparable(self.as_aval_slice(), shapes, span)?;
+        }
+        Ok(self)
+    }
+
+    /// Expression-level `self \cup other` enforcing TLC asymmetric comparability and
+    /// literal-order `(Str, Seq)` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if operands are not sets, exceed `-maxSetSize`, or fail TLC's
+    /// asymmetric `existing = new` comparability check.
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    pub fn union_expr(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        self.ensure_is_set(span)?;
+        other.ensure_is_set(span)?;
+        let ta = self.tag();
+        let tb = other.tag();
+        let self_lazy = (ta == TAG_LAZY_SET
+            && !matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. }))
+            || !self.is_finite();
+        let other_lazy = (tb == TAG_LAZY_SET
+            && !matches!(*other.as_lazy_set(), ALazySet::Unnorm { .. }))
+            || !other.is_finite();
+        let has_top_str = |v: Self| match v.tag() {
+            TAG_STR_SET => true,
+            TAG_SET => v.as_aval_slice().iter().any(|it| it.tag() == TAG_STR),
+            TAG_LAZY_SET => matches!(
+                *v.as_lazy_set(),
+                ALazySet::Unnorm { items, .. } if items.iter().any(|it| it.tag() == TAG_STR)
+            ),
+            _ => false,
+        };
+        let has_top_seq = |v: Self| match v.tag() {
+            TAG_SET => v.as_aval_slice().iter().any(|it| it.tag() == TAG_SEQ),
+            TAG_LAZY_SET => matches!(
+                *v.as_lazy_set(),
+                ALazySet::Unnorm { items, .. } if items.iter().any(|it| it.tag() == TAG_SEQ)
+            ),
+            _ => false,
+        };
+        let cross_str_seq = has_top_seq(self) && has_top_str(other);
+        let both_str_unnorm = (ta == TAG_LAZY_SET
+            && matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. }))
+            && (tb == TAG_LAZY_SET && matches!(*other.as_lazy_set(), ALazySet::Unnorm { .. }))
+            && (has_top_str(self) || has_top_str(other))
+            && !has_top_seq(other);
+        if self_lazy
+            || other_lazy
+            || (!self.is_empty_set(shapes)
+                && !other.is_empty_set(shapes)
+                && (cross_str_seq || both_str_unnorm))
+        {
+            let parts = bump.alloc_slice_copy(&[self, other]);
+            let lazy = bump.alloc_one(ALazySet::Union(parts));
+            return Ok(Self::lazy_set_ptr_with_shapes(
+                lazy,
+                shapes,
+                bump.is_immortal(),
+            ));
+        }
+        self.union_expr_eager(other, shapes, bump, span)
+    }
+
+    fn union_expr_eager(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        self.ensure_is_set(span)?;
+        other.ensure_is_set(span)?;
+        let ta = self.tag();
+        let tb = other.tag();
+        let self_lazy = (ta == TAG_LAZY_SET
+            && !matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. }))
+            || !self.is_finite();
+        let other_lazy = (tb == TAG_LAZY_SET
+            && !matches!(*other.as_lazy_set(), ALazySet::Unnorm { .. }))
+            || !other.is_finite();
+        if self_lazy || other_lazy {
+            let parts = bump.alloc_slice_copy(&[self, other]);
+            let lazy = bump.alloc_one(ALazySet::Union(parts));
+            return Ok(Self::lazy_set_ptr_with_shapes(
+                lazy,
+                shapes,
+                bump.is_immortal(),
+            ));
+        }
+        if self.is_empty_set(shapes) {
+            if let Some(n) = other.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return Ok(other.without_range_origin());
+        }
+        if other.is_empty_set(shapes) {
+            if let Some(n) = self.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return Ok(self.without_range_origin());
+        }
+        if ta == TAG_ATOM_SET && tb == TAG_ATOM_SET
+            || ta == TAG_INT_SET && tb == TAG_INT_SET
+            || ta == TAG_STR_SET && tb == TAG_STR_SET
+            || matches!(ta, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
+                && matches!(tb, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
+            || ta == TAG_INT_SET && matches!(tb, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
+            || tb == TAG_INT_SET && matches!(ta, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
+        {
+            return self.union(other, shapes, bump, span);
+        }
+        if !self.has_lazy_set()
+            && !other.has_lazy_set()
+            && ta == TAG_SET
+            && tb == TAG_SET
+            && Self::is_uniform_flat_scalar_slice(self.as_aval_slice())
+            && Self::is_uniform_flat_scalar_slice(other.as_aval_slice())
+            && self.as_aval_slice().first().map(|x| x.tag())
+                == other.as_aval_slice().first().map(|x| x.tag())
+        {
+            return self.union(other, shapes, bump, span);
+        }
+        let s_items = match ta {
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::Unnorm { items, .. } => items,
+                _ => unreachable!(),
+            },
+            _ => self.enumerate_slice(shapes, bump, span)?,
+        };
+        let t_items = match tb {
+            TAG_LAZY_SET => match *other.as_lazy_set() {
+                ALazySet::Unnorm { items, .. } => items,
+                _ => unreachable!(),
+            },
+            _ => other.enumerate_slice(shapes, bump, span)?,
+        };
+        check_max_set_size_tlc(s_items.len(), span)?;
+        check_max_set_size_tlc(t_items.len(), span)?;
+        let mut merged = BumpVec::with_capacity(bump, s_items.len() + t_items.len());
+        for &item in s_items {
+            merged.push(item);
+        }
+        for &elem in t_items {
+            let mut dup = false;
+            for &existing in merged.as_mut_slice().iter() {
+                if existing.tla_expr_eq(elem, shapes, span)? {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                merged.push(elem);
+                check_max_set_size_tlc(merged.len(), span)?;
+            }
+        }
+        Self::normalize_set_enum_vec(merged, shapes, span)
+    }
+
+    /// Evaluates `self \cup {elem}` with O(1) bitset/range paths and TLC asymmetric
+    /// `(Str, Seq)` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is not a set, exceeds `-maxSetSize`, or fails
+    /// TLC element comparability.
     #[inline]
     pub fn union_singleton(
         self,
@@ -3773,19 +8372,29 @@ impl<'a> AVal<'a> {
     ) -> EvalResult<Self> {
         self.ensure_is_set(span)?;
         if elem.has_lazy_set() {
-            let singleton = Self::make_set(&[elem], shapes, bump, span)?;
-            return self.union(singleton, shapes, bump, span);
+            let singleton = Self::make_set_enum(&[elem], shapes, bump, span)?;
+            return self.union_expr(singleton, shapes, bump, span);
+        }
+        if self.tag() == TAG_LAZY_SET {
+            let singleton = Self::make_set_enum(&[elem], shapes, bump, span)?;
+            return self.union_expr(singleton, shapes, bump, span);
         }
         match self.tag() {
             TAG_ATOM_SET if self.payload == 0 => Self::make_set(&[elem], shapes, bump, span),
             TAG_ATOM_SET if elem.tag() == TAG_ATOM && elem.aux() < 64 => {
-                Ok(Self::atom_set(self.payload | (1u64 << elem.aux())))
+                let mask = self.payload | (1u64 << elem.aux());
+                check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+                Ok(Self::atom_set(mask))
             }
             TAG_INT_SET if elem.tag() == TAG_INT && elem.payload < 64 => {
-                Ok(Self::int_set(self.payload | (1u64 << elem.payload)))
+                let mask = self.payload | (1u64 << elem.payload);
+                check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+                Ok(Self::int_set(mask))
             }
             TAG_STR_SET if elem.tag() == TAG_STR && elem.aux() < 64 => {
-                Ok(Self::str_set(self.payload | (1u64 << elem.aux())))
+                let mask = self.payload | (1u64 << elem.aux());
+                check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+                Ok(Self::str_set(mask))
             }
             TAG_INT_RANGE | TAG_INT_RANGE_BOX if elem.tag() == TAG_INT => {
                 let n = elem.payload.cast_signed();
@@ -3795,11 +8404,20 @@ impl<'a> AVal<'a> {
                     self.as_int_range_box()
                 };
                 if n >= lo && n <= hi {
-                    Ok(self)
+                    let len =
+                        usize::try_from(i128::from(hi) - i128::from(lo) + 1).unwrap_or(usize::MAX);
+                    check_max_set_size_tlc(len, span)?;
+                    Ok(Self::make_explicit_int_range(lo, hi, bump))
                 } else if lo.checked_sub(1) == Some(n) {
-                    Ok(Self::make_int_range(n, hi, bump))
+                    let len =
+                        usize::try_from(i128::from(hi) - i128::from(n) + 1).unwrap_or(usize::MAX);
+                    check_max_set_size_tlc(len, span)?;
+                    Ok(Self::make_explicit_int_range(n, hi, bump))
                 } else if hi.checked_add(1) == Some(n) {
-                    Ok(Self::make_int_range(lo, n, bump))
+                    let len =
+                        usize::try_from(i128::from(n) - i128::from(lo) + 1).unwrap_or(usize::MAX);
+                    check_max_set_size_tlc(len, span)?;
+                    Ok(Self::make_explicit_int_range(lo, n, bump))
                 } else {
                     let singleton = Self::make_set(&[elem], shapes, bump, span)?;
                     self.union(singleton, shapes, bump, span)
@@ -3807,13 +8425,30 @@ impl<'a> AVal<'a> {
             }
             TAG_SET => {
                 let items = self.as_aval_slice();
-                if self.has_lazy_set() {
-                    let singleton = Self::make_set(&[elem], shapes, bump, span)?;
-                    return self.union(singleton, shapes, bump, span);
+                if !self.has_lazy_set()
+                    && !elem.has_lazy_set()
+                    && elem.tag() != TAG_STR
+                    && elem.tag() != TAG_SEQ
+                    && !Self::slice_has_str_and_seq(items)
+                    && items
+                        .binary_search_by(|it| it.cmp_val(elem, shapes))
+                        .is_ok()
+                {
+                    check_max_set_size_tlc(items.len(), span)?;
+                    return Ok(self);
+                }
+                if self.has_lazy_set()
+                    || !Self::is_uniform_flat_scalar_slice(items)
+                    || items.first().is_none_or(|x| x.tag() != elem.tag())
+                {
+                    let singleton = Self::make_set_enum(&[elem], shapes, bump, span)?;
+                    return self.union_expr(singleton, shapes, bump, span);
                 }
                 let Err(pos) = items.binary_search_by(|it| it.cmp_val(elem, shapes)) else {
+                    check_max_set_size_tlc(items.len(), span)?;
                     return Ok(self);
                 };
+                check_max_set_size_tlc(items.len() + 1, span)?;
                 let merged = bump.alloc_from_iter_len(
                     items.len() + 1,
                     items[..pos]
@@ -3825,10 +8460,30 @@ impl<'a> AVal<'a> {
                 Ok(Self::canonicalize_sorted_unique_set(merged, bump))
             }
             _ => {
-                let singleton = Self::make_set(&[elem], shapes, bump, span)?;
-                self.union(singleton, shapes, bump, span)
+                let singleton = Self::make_set_enum(&[elem], shapes, bump, span)?;
+                self.union_expr(singleton, shapes, bump, span)
             }
         }
+    }
+
+    /// Evaluates `{self} \cup rhs` preserving LHS-singleton operand order for TLC's
+    /// asymmetric `(Str, Seq)` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `rhs` is not a set, exceeds `-maxSetSize`, or fails TLC
+    /// element comparability.
+    #[inline]
+    pub fn union_singleton_lhs(
+        self,
+        rhs: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        rhs.ensure_is_set(span)?;
+        let singleton = Self::make_set_enum(&[self], shapes, bump, span)?;
+        singleton.union_expr(rhs, shapes, bump, span)
     }
 
     fn union_sorted_sets(self, other: Self, shapes: &ShapeTable, bump: &'a Bump) -> Self {
@@ -3896,6 +8551,7 @@ impl<'a> AVal<'a> {
     ///
     /// Returns [`EvalError`] if operands are not sets.
     #[inline]
+    #[allow(clippy::too_many_lines)]
     pub fn intersect(
         self,
         other: Self,
@@ -3903,24 +8559,44 @@ impl<'a> AVal<'a> {
         bump: &'a Bump,
         span: Span,
     ) -> EvalResult<Self> {
-        self.ensure_is_set(span)?;
-        other.ensure_is_set(span)?;
-        let ta = self.tag();
-        let tb = other.tag();
-        if (ta == TAG_ATOM_SET && self.payload == 0) || (tb == TAG_ATOM_SET && other.payload == 0) {
+        if self.is_empty_set(shapes) || other.is_empty_set(shapes) {
             return Ok(Self::empty_set());
         }
-        if self.bitwise_eq(other) && !self.has_lazy_set() {
+        let ta = self.tag();
+        let tb = other.tag();
+        if ta == TAG_LAZY_SET && matches!(*self.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any)) {
+            other.ensure_is_set(span)?;
+            return Ok(other);
+        }
+        if tb == TAG_LAZY_SET && matches!(*other.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any))
+        {
+            self.ensure_is_set(span)?;
             return Ok(self);
         }
+        if self.bitwise_eq(other) && !self.has_lazy_set() {
+            self.ensure_is_set(span)?;
+            if ta == TAG_LAZY_SET {
+                return Ok(self);
+            }
+            if let Some(n) = self.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return Ok(self.without_range_origin());
+        }
         if ta == TAG_ATOM_SET && tb == TAG_ATOM_SET {
-            return Ok(Self::atom_set(self.payload & other.payload));
+            let mask = self.payload & other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::atom_set(mask));
         }
         if ta == TAG_INT_SET && tb == TAG_INT_SET {
-            return Ok(Self::int_set(self.payload & other.payload));
+            let mask = self.payload & other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::int_set(mask));
         }
         if ta == TAG_STR_SET && tb == TAG_STR_SET {
-            return Ok(Self::str_set(self.payload & other.payload));
+            let mask = self.payload & other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::str_set(mask));
         }
         if matches!(ta, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
             && matches!(tb, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
@@ -3935,14 +8611,23 @@ impl<'a> AVal<'a> {
             } else {
                 other.as_int_range_box()
             };
-            return Ok(Self::make_int_range(a0.max(b0), a1.min(b1), bump));
+            let lo = a0.max(b0);
+            let hi = a1.min(b1);
+            let len = if hi >= lo {
+                usize::try_from(i128::from(hi) - i128::from(lo) + 1).unwrap_or(usize::MAX)
+            } else {
+                0
+            };
+            check_max_set_size_tlc(len, span)?;
+            return Ok(Self::make_explicit_int_range(lo, hi, bump));
         }
-        if (ta == TAG_LAZY_SET && lazy_is_empty_cross(self.as_lazy_set(), shapes))
-            || (tb == TAG_LAZY_SET && lazy_is_empty_cross(other.as_lazy_set(), shapes))
-        {
-            return Ok(Self::empty_set());
-        }
-        if !self.is_finite() && !other.is_finite() {
+        let self_lazy =
+            ta == TAG_LAZY_SET && !matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. });
+        let other_lazy =
+            tb == TAG_LAZY_SET && !matches!(*other.as_lazy_set(), ALazySet::Unnorm { .. });
+        if (self_lazy && other_lazy) || (!self.is_finite() && !other.is_finite()) {
+            self.ensure_is_set(span)?;
+            other.ensure_is_set(span)?;
             let parts = bump.alloc_slice_copy(&[self, other]);
             let lazy = bump.alloc_one(ALazySet::Intersect(parts));
             return Ok(Self::lazy_set_ptr_with_shapes(
@@ -3950,6 +8635,9 @@ impl<'a> AVal<'a> {
                 shapes,
                 bump.is_immortal(),
             ));
+        }
+        if ta == TAG_LAZY_SET && matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. }) {
+            self.ensure_set_normalized(shapes, bump, span)?;
         }
         if ta == TAG_SET && tb == TAG_SET && !self.has_lazy_set() && !other.has_lazy_set() {
             let a = self.as_aval_slice();
@@ -3968,6 +8656,7 @@ impl<'a> AVal<'a> {
                 }
             }
             let slice = out.into_slice();
+            check_max_set_size_tlc(slice.len(), span)?;
             if slice.len() == a.len() {
                 return Ok(self);
             }
@@ -3976,19 +8665,33 @@ impl<'a> AVal<'a> {
             }
             return Ok(Self::canonicalize_sorted_unique_set(slice, bump));
         }
-        let (finite_side, check_side) = if self.is_finite() {
+        let (finite_side, check_side) = if self.is_finite() && (!self_lazy || !other.is_finite()) {
             (self, other)
         } else {
             (other, self)
         };
+        finite_side.ensure_is_set(span)?;
+        if finite_side.tag() == TAG_LAZY_SET
+            && let ALazySet::Diff(lhs, rhs) = *finite_side.as_lazy_set()
+            && is_known_empty_diff(lhs, rhs, shapes, bump, span, false)?
+        {
+            return Ok(Self::empty_set());
+        }
+        let mut checked_other = false;
         let mut out = BumpVec::with_capacity(bump, finite_side.set_len_hint().unwrap_or(8));
         finite_side.for_each_elem(shapes, bump, span, |e| {
+            if !checked_other {
+                check_side.ensure_is_set(span)?;
+                checked_other = true;
+            }
             if check_side.contains_fast(e, shapes, bump, span)? {
                 out.push(e);
+                check_max_set_size_tlc(out.len(), span)?;
             }
             Ok(true)
         })?;
         let slice = out.into_slice();
+        check_max_set_size_tlc(slice.len(), span)?;
         if finite_side.tag() == TAG_SET {
             if slice.len() == finite_side.len() {
                 return Ok(finite_side);
@@ -3996,6 +8699,175 @@ impl<'a> AVal<'a> {
             return Ok(Self::canonicalize_sorted_unique_set(slice, bump));
         }
         Self::make_set(slice, shapes, bump, span)
+    }
+
+    /// Expression-level `self \cap other` enforcing TLC element comparability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if operands are not sets, exceed `-maxSetSize`, or contain
+    /// incomparable elements.
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    pub fn intersect_expr(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        if self.is_empty_set(shapes) || other.is_empty_set(shapes) {
+            self.check_dropped_set_preds_after_canon(shapes, span)?;
+            other.check_dropped_set_preds_after_canon(shapes, span)?;
+            return Ok(Self::empty_set());
+        }
+        let ta = self.tag();
+        let tb = other.tag();
+        if ta == TAG_LAZY_SET && matches!(*self.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any)) {
+            other.ensure_is_set(span)?;
+            return Ok(other);
+        }
+        if tb == TAG_LAZY_SET && matches!(*other.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any))
+        {
+            self.ensure_is_set(span)?;
+            return Ok(self);
+        }
+        if self.bitwise_eq(other) && !self.has_lazy_set() {
+            self.ensure_is_set(span)?;
+            if ta == TAG_LAZY_SET {
+                return Ok(self);
+            }
+            if let Some(n) = self.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return self
+                .without_range_origin()
+                .ensure_set_expr_comparable(shapes, span);
+        }
+        if ta == TAG_ATOM_SET && tb == TAG_ATOM_SET {
+            let mask = self.payload & other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::atom_set(mask));
+        }
+        if ta == TAG_INT_SET && tb == TAG_INT_SET {
+            let mask = self.payload & other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::int_set(mask));
+        }
+        if ta == TAG_STR_SET && tb == TAG_STR_SET {
+            let mask = self.payload & other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::str_set(mask));
+        }
+        if matches!(ta, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
+            && matches!(tb, TAG_INT_RANGE | TAG_INT_RANGE_BOX)
+        {
+            let (a0, a1) = if ta == TAG_INT_RANGE {
+                self.as_int_range_inline()
+            } else {
+                self.as_int_range_box()
+            };
+            let (b0, b1) = if tb == TAG_INT_RANGE {
+                other.as_int_range_inline()
+            } else {
+                other.as_int_range_box()
+            };
+            let lo = a0.max(b0);
+            let hi = a1.min(b1);
+            let len = if hi >= lo {
+                usize::try_from(i128::from(hi) - i128::from(lo) + 1).unwrap_or(usize::MAX)
+            } else {
+                0
+            };
+            check_max_set_size_tlc(len, span)?;
+            return Ok(Self::make_explicit_int_range(lo, hi, bump));
+        }
+        let self_lazy =
+            ta == TAG_LAZY_SET && !matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. });
+        let other_lazy =
+            tb == TAG_LAZY_SET && !matches!(*other.as_lazy_set(), ALazySet::Unnorm { .. });
+        if (self_lazy && other_lazy) || (!self.is_finite() && !other.is_finite()) {
+            self.ensure_is_set(span)?;
+            other.ensure_is_set(span)?;
+            let parts = bump.alloc_slice_copy(&[self, other]);
+            let lazy = bump.alloc_one(ALazySet::Intersect(parts));
+            return Ok(Self::lazy_set_ptr_with_shapes(
+                lazy,
+                shapes,
+                bump.is_immortal(),
+            ));
+        }
+        if ta == TAG_LAZY_SET && matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. }) {
+            self.ensure_set_normalized(shapes, bump, span)?;
+        }
+        if ta == TAG_SET && tb == TAG_SET && !self.has_lazy_set() && !other.has_lazy_set() {
+            let a = self.as_aval_slice();
+            let b = other.as_aval_slice();
+            if Self::is_uniform_flat_scalar_slice(a)
+                && Self::is_uniform_flat_scalar_slice(b)
+                && (a.is_empty() || b.is_empty() || a[0].tag() == b[0].tag())
+            {
+                let mut out = BumpVec::with_capacity(bump, a.len().min(b.len()));
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp_val(b[j], shapes) {
+                        Ordering::Less => i += 1,
+                        Ordering::Greater => j += 1,
+                        Ordering::Equal => {
+                            out.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                let slice = out.into_slice();
+                check_max_set_size_tlc(slice.len(), span)?;
+                if slice.len() == a.len() {
+                    return Ok(self);
+                }
+                if slice.len() == b.len() {
+                    return Ok(other);
+                }
+                return Ok(Self::canonicalize_sorted_unique_set(slice, bump));
+            }
+        }
+        let (finite_side, check_side) = if self.is_finite() && (!self_lazy || !other.is_finite()) {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        finite_side.ensure_is_set(span)?;
+        if finite_side.tag() == TAG_LAZY_SET
+            && let ALazySet::Diff(lhs, rhs) = *finite_side.as_lazy_set()
+            && is_known_empty_diff(lhs, rhs, shapes, bump, span, true)?
+        {
+            finite_side.check_dropped_set_preds_after_canon(shapes, span)?;
+            check_side.check_dropped_set_preds_after_canon(shapes, span)?;
+            return Ok(Self::empty_set());
+        }
+        let mut checked_other = false;
+        let mut out = BumpVec::with_capacity(bump, finite_side.set_len_hint().unwrap_or(8));
+        finite_side.for_each_elem(shapes, bump, span, |e| {
+            if !checked_other {
+                check_side.ensure_is_set(span)?;
+                checked_other = true;
+            }
+            if check_side.contains_expr(e, shapes, bump, span)? {
+                out.push(e);
+                check_max_set_size_tlc(out.len(), span)?;
+            }
+            Ok(true)
+        })?;
+        let slice = out.into_slice();
+        check_max_set_size_tlc(slice.len(), span)?;
+        if finite_side.tag() == TAG_SET {
+            if slice.len() == finite_side.len() {
+                return finite_side.ensure_set_expr_comparable(shapes, span);
+            }
+            return Self::canonicalize_sorted_unique_set(slice, bump)
+                .ensure_set_expr_comparable(shapes, span);
+        }
+        Self::make_set(slice, shapes, bump, span)?.ensure_set_expr_comparable(shapes, span)
     }
 
     /// Set difference `self \ other`.
@@ -4012,34 +8884,56 @@ impl<'a> AVal<'a> {
         span: Span,
     ) -> EvalResult<Self> {
         self.ensure_is_set(span)?;
-        other.ensure_is_set(span)?;
+        if self.is_empty_set(shapes) {
+            return Ok(Self::empty_set());
+        }
         let ta = self.tag();
         let tb = other.tag();
-        if ta == TAG_ATOM_SET && self.payload == 0 {
+        if tb == TAG_LAZY_SET && matches!(*other.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any))
+        {
             return Ok(Self::empty_set());
-        }
-        if tb == TAG_ATOM_SET && other.payload == 0 {
-            return Ok(self);
-        }
-        if self.bitwise_eq(other) && !self.has_lazy_set() {
-            return Ok(Self::empty_set());
-        }
-        if ta == TAG_ATOM_SET && tb == TAG_ATOM_SET {
-            return Ok(Self::atom_set(self.payload & !other.payload));
-        }
-        if ta == TAG_INT_SET && tb == TAG_INT_SET {
-            return Ok(Self::int_set(self.payload & !other.payload));
-        }
-        if ta == TAG_STR_SET && tb == TAG_STR_SET {
-            return Ok(Self::str_set(self.payload & !other.payload));
         }
         if !self.is_finite() {
+            other.ensure_is_set(span)?;
             let lazy = bump.alloc_one(ALazySet::Diff(self, other));
             return Ok(Self::lazy_set_ptr_with_shapes(
                 lazy,
                 shapes,
                 bump.is_immortal(),
             ));
+        }
+        if ta == TAG_LAZY_SET && !matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. }) {
+            let lazy = bump.alloc_one(ALazySet::Diff(self, other));
+            return Ok(Self::lazy_set_ptr_with_shapes(
+                lazy,
+                shapes,
+                bump.is_immortal(),
+            ));
+        }
+        other.ensure_is_set(span)?;
+        if other.is_empty_set(shapes) {
+            if let Some(n) = self.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return Ok(self.without_range_origin());
+        }
+        if self.bitwise_eq(other) && !self.has_lazy_set() {
+            return Ok(Self::empty_set());
+        }
+        if ta == TAG_ATOM_SET && tb == TAG_ATOM_SET {
+            let mask = self.payload & !other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::atom_set(mask));
+        }
+        if ta == TAG_INT_SET && tb == TAG_INT_SET {
+            let mask = self.payload & !other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::int_set(mask));
+        }
+        if ta == TAG_STR_SET && tb == TAG_STR_SET {
+            let mask = self.payload & !other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::str_set(mask));
         }
         if ta == TAG_SET && tb == TAG_SET && !self.has_lazy_set() && !other.has_lazy_set() {
             let a = self.as_aval_slice();
@@ -4066,6 +8960,7 @@ impl<'a> AVal<'a> {
                 i += 1;
             }
             let slice = out.into_slice();
+            check_max_set_size_tlc(slice.len(), span)?;
             if slice.len() == a.len() {
                 return Ok(self);
             }
@@ -4075,10 +8970,12 @@ impl<'a> AVal<'a> {
         self.for_each_elem(shapes, bump, span, |e| {
             if !other.contains_fast(e, shapes, bump, span)? {
                 out.push(e);
+                check_max_set_size_tlc(out.len(), span)?;
             }
             Ok(true)
         })?;
         let slice = out.into_slice();
+        check_max_set_size_tlc(slice.len(), span)?;
         if ta == TAG_SET {
             if slice.len() == self.len() {
                 return Ok(self);
@@ -4088,12 +8985,145 @@ impl<'a> AVal<'a> {
         Self::make_set(slice, shapes, bump, span)
     }
 
+    /// Expression-level `self \ other` enforcing TLC element comparability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if operands are not sets, exceed `-maxSetSize`, or contain
+    /// incomparable elements.
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    pub fn set_diff_expr(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        self.ensure_is_set(span)?;
+        if self.is_empty_set(shapes) {
+            self.check_dropped_set_preds_after_canon(shapes, span)?;
+            other.check_dropped_set_preds_after_canon(shapes, span)?;
+            return Ok(Self::empty_set());
+        }
+        let ta = self.tag();
+        let tb = other.tag();
+        if tb == TAG_LAZY_SET && matches!(*other.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any))
+        {
+            self.check_dropped_set_preds_after_canon(shapes, span)?;
+            return Ok(Self::empty_set());
+        }
+        if !self.is_finite() {
+            other.ensure_is_set(span)?;
+            let lazy = bump.alloc_one(ALazySet::Diff(self, other));
+            return Ok(Self::lazy_set_ptr_with_shapes(
+                lazy,
+                shapes,
+                bump.is_immortal(),
+            ));
+        }
+        if ta == TAG_LAZY_SET && !matches!(*self.as_lazy_set(), ALazySet::Unnorm { .. }) {
+            let lazy = bump.alloc_one(ALazySet::Diff(self, other));
+            return Ok(Self::lazy_set_ptr_with_shapes(
+                lazy,
+                shapes,
+                bump.is_immortal(),
+            ));
+        }
+        other.ensure_is_set(span)?;
+        if other.is_empty_set(shapes) {
+            other.check_dropped_set_preds_after_canon(shapes, span)?;
+            if let Some(n) = self.set_exact_len() {
+                check_max_set_size_tlc(n, span)?;
+            }
+            return self
+                .without_range_origin()
+                .ensure_set_expr_comparable(shapes, span);
+        }
+        if self.bitwise_eq(other) && !self.has_lazy_set() {
+            if ta == TAG_SET {
+                self.ensure_set_expr_comparable(shapes, span)?;
+            }
+            return Ok(Self::empty_set());
+        }
+        if ta == TAG_ATOM_SET && tb == TAG_ATOM_SET {
+            let mask = self.payload & !other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::atom_set(mask));
+        }
+        if ta == TAG_INT_SET && tb == TAG_INT_SET {
+            let mask = self.payload & !other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::int_set(mask));
+        }
+        if ta == TAG_STR_SET && tb == TAG_STR_SET {
+            let mask = self.payload & !other.payload;
+            check_max_set_size_tlc(mask.count_ones() as usize, span)?;
+            return Ok(Self::str_set(mask));
+        }
+        if ta == TAG_SET && tb == TAG_SET && !self.has_lazy_set() && !other.has_lazy_set() {
+            let a = self.as_aval_slice();
+            let b = other.as_aval_slice();
+            if Self::is_uniform_flat_scalar_slice(a)
+                && Self::is_uniform_flat_scalar_slice(b)
+                && (a.is_empty() || b.is_empty() || a[0].tag() == b[0].tag())
+            {
+                let mut out = BumpVec::with_capacity(bump, a.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp_val(b[j], shapes) {
+                        Ordering::Less => {
+                            out.push(a[i]);
+                            i += 1;
+                        }
+                        Ordering::Greater => {
+                            j += 1;
+                        }
+                        Ordering::Equal => {
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                while i < a.len() {
+                    out.push(a[i]);
+                    i += 1;
+                }
+                let slice = out.into_slice();
+                check_max_set_size_tlc(slice.len(), span)?;
+                if slice.len() == a.len() {
+                    return Ok(self);
+                }
+                return Ok(Self::canonicalize_sorted_unique_set(slice, bump));
+            }
+        }
+        let mut out = BumpVec::with_capacity(bump, self.set_len_hint().unwrap_or(8));
+        self.for_each_elem(shapes, bump, span, |e| {
+            if !other.contains_expr(e, shapes, bump, span)? {
+                out.push(e);
+                check_max_set_size_tlc(out.len(), span)?;
+            }
+            Ok(true)
+        })?;
+        let slice = out.into_slice();
+        check_max_set_size_tlc(slice.len(), span)?;
+        if ta == TAG_SET {
+            if slice.len() == self.len() {
+                return self.ensure_set_expr_comparable(shapes, span);
+            }
+            return Self::canonicalize_sorted_unique_set(slice, bump)
+                .ensure_set_expr_comparable(shapes, span);
+        }
+        Self::make_set(slice, shapes, bump, span)?.ensure_set_expr_comparable(shapes, span)
+    }
+
     /// Evaluates `self \subseteq other`.
     ///
     /// # Errors
     ///
     /// Returns [`EvalError`] if operands are not sets or `self` is infinite.
     #[inline]
+    #[allow(clippy::too_many_lines)]
     pub fn is_subset_of(
         self,
         other: Self,
@@ -4102,13 +9132,65 @@ impl<'a> AVal<'a> {
         span: Span,
     ) -> EvalResult<bool> {
         self.ensure_is_set(span)?;
-        other.ensure_is_set(span)?;
+        if self.is_empty_set(shapes) {
+            return Ok(true);
+        }
         let ta = self.tag();
         let tb = other.tag();
+        if ta == TAG_LAZY_SET && matches!(*self.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any)) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate ANY".to_owned(),
+                },
+                span,
+            ));
+        }
+        if ta == TAG_LAZY_SET
+            && tb == TAG_LAZY_SET
+            && let (ALazySet::Subset(a), ALazySet::Subset(b)) =
+                (self.as_lazy_set(), other.as_lazy_set())
+        {
+            if !a.allows_empty_cross_enum(shapes, span) && !a.is_empty_set(shapes) {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
+                    },
+                    span,
+                ));
+            }
+            return a.is_subset_of(*b, shapes, bump, span);
+        }
+        if ta == TAG_LAZY_SET
+            && let ALazySet::Subset(a) = *self.as_lazy_set()
+            && !a.allows_empty_cross_enum(shapes, span)
+        {
+            if a.is_empty_set(shapes) {
+                return other.contains_fast(Self::empty_set(), shapes, bump, span);
+            }
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        if !self.allows_empty_cross_enum(shapes, span) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate infinite set in \\subseteq".to_owned(),
+                },
+                span,
+            ));
+        }
+        if tb == TAG_LAZY_SET && matches!(*other.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any))
+        {
+            return Ok(true);
+        }
         if ta == TAG_ATOM_SET && self.payload == 0 {
             return Ok(true);
         }
         if self.bitwise_eq(other) && !self.has_lazy_set() {
+            other.ensure_is_set(span)?;
             return Ok(true);
         }
         if (ta == TAG_ATOM_SET && tb == TAG_ATOM_SET)
@@ -4146,9 +9228,37 @@ impl<'a> AVal<'a> {
         {
             return Ok(decided);
         }
+        if ta == TAG_LAZY_SET
+            && let ALazySet::SetPred { base, pred } = *self.as_lazy_set()
+        {
+            if !base.is_finite_or_empty_cross(shapes) {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Attempted to enumerate infinite set in \\subseteq".to_owned(),
+                    },
+                    span,
+                ));
+            }
+            if base.is_empty_set_or_empty_cross(shapes) {
+                return Ok(true);
+            }
+            // SAFETY: `pred` lives for `'a` (`self`'s arena lifetime).
+            let pred_ref = unsafe { &*pred };
+            if let Some(res) = pred_ref.const_pred_result(span) {
+                if !res? {
+                    return Ok(true);
+                }
+                return base.is_subset_of(other, shapes, bump, span);
+            }
+        }
         let has_lazy = self.has_lazy_set();
+        let mut checked_other = false;
         let mut ok = true;
         self.for_each_elem(shapes, bump, span, |elem| {
+            if !checked_other {
+                other.ensure_is_set(span)?;
+                checked_other = true;
+            }
             if !other.contains_fast(elem, shapes, bump, span)? {
                 ok = false;
                 if !has_lazy {
@@ -4174,7 +9284,7 @@ impl<'a> AVal<'a> {
             && let (ALazySet::Subset(a), ALazySet::Subset(b)) =
                 (self.as_lazy_set(), other.as_lazy_set())
         {
-            if !a.is_finite() {
+            if !a.allows_empty_cross_enum(shapes, span) && !a.is_empty_set(shapes) {
                 return Err(EvalError::new(
                     EvalErrorKind::InfiniteSet {
                         message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
@@ -4196,16 +9306,19 @@ impl<'a> AVal<'a> {
                     codomain: r2,
                 },
             ) = (self.as_lazy_set(), other.as_lazy_set())
-            && d1.is_finite()
-            && r1.is_finite()
-            && d2.is_finite()
-            && r2.is_finite()
+            && d1.allows_empty_cross_enum(shapes, span)
+            && r1.allows_empty_cross_enum(shapes, span)
+            && d2.allows_empty_cross_enum(shapes, span)
+            && r2.allows_empty_cross_enum(shapes, span)
         {
             if !d1.is_empty_set(shapes) && r1.is_empty_set(shapes) {
                 return Ok(Some(true));
             }
+            let scratch = Bump::with_capacity_bytes(1024);
             let res = if d1.tla_eq(*d2, shapes, span)? {
-                if d1.is_empty_set(shapes) {
+                if d1.is_empty_set(shapes)
+                    || d1.cardinality(shapes, &scratch, span).is_ok_and(|c| c == 0)
+                {
                     true
                 } else {
                     r1.is_subset_of(*r2, shapes, bump, span)?
@@ -4234,12 +9347,318 @@ impl<'a> AVal<'a> {
         if ta == TAG_LAZY_SET
             && let ALazySet::FuncSet { domain, codomain } = *self.as_lazy_set()
             && funcset_exceeds_enum_limit(domain, codomain, shapes, bump, span)?
-            && other.is_finite()
-            && let Ok(fs_len) = funcset_cardinality(domain, codomain, shapes, bump, span)
-            && let Ok(other_len) = other.cardinality(shapes, bump, span)
-            && other_len < fs_len
         {
-            return Ok(Some(false));
+            other.ensure_is_set(span)?;
+            if other.is_finite()
+                && let Ok(fs_len) = funcset_cardinality(domain, codomain, shapes, bump, span)
+                && let Ok(other_len) = other.cardinality(shapes, bump, span)
+                && other_len < fs_len
+            {
+                return Ok(Some(false));
+            }
+        }
+        if ta == TAG_LAZY_SET
+            && let ALazySet::Diff(lhs, rhs) = *self.as_lazy_set()
+            && is_known_empty_diff(lhs, rhs, shapes, bump, span, false)?
+        {
+            return Ok(Some(true));
+        }
+        Ok(None)
+    }
+
+    /// Evaluates TLA+ `self \subseteq other` with expression comparability (`contains_expr`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] on type errors, incompatible operand types, or infinite sets.
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    pub fn is_subset_of_expr(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<bool> {
+        self.ensure_is_set(span)?;
+        if self.is_empty_set(shapes) {
+            self.check_dropped_set_preds_after_canon(shapes, span)?;
+            if other.tag() == TAG_LAZY_SET
+                && let ALazySet::FuncSet { domain, codomain } = *other.as_lazy_set()
+            {
+                domain.check_set_preds_in_val(shapes, span)?;
+                codomain.check_set_preds_in_val(shapes, span)?;
+            } else {
+                other.check_dropped_set_preds_after_canon(shapes, span)?;
+            }
+            return Ok(true);
+        }
+        let ta = self.tag();
+        let tb = other.tag();
+        if ta == TAG_LAZY_SET && matches!(*self.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any)) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate ANY".to_owned(),
+                },
+                span,
+            ));
+        }
+        if ta == TAG_LAZY_SET
+            && tb == TAG_LAZY_SET
+            && let (ALazySet::Subset(a), ALazySet::Subset(b)) =
+                (self.as_lazy_set(), other.as_lazy_set())
+        {
+            if !a.allows_empty_cross_enum(shapes, span) && !a.is_empty_set(shapes) {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
+                    },
+                    span,
+                ));
+            }
+            return a.is_subset_of_expr(*b, shapes, bump, span);
+        }
+        if ta == TAG_LAZY_SET
+            && let ALazySet::Subset(a) = *self.as_lazy_set()
+            && !a.allows_empty_cross_enum(shapes, span)
+        {
+            if a.is_empty_set(shapes) {
+                return other.contains_expr(Self::empty_set(), shapes, bump, span);
+            }
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        if !self.allows_empty_cross_enum(shapes, span) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate infinite set in \\subseteq".to_owned(),
+                },
+                span,
+            ));
+        }
+        if tb == TAG_LAZY_SET && matches!(*other.as_lazy_set(), ALazySet::Builtin(BuiltinSet::Any))
+        {
+            return Ok(true);
+        }
+        if ta == TAG_ATOM_SET && self.payload == 0 {
+            return Ok(true);
+        }
+        if self.bitwise_eq(other) && !self.has_lazy_set() {
+            other.ensure_is_set(span)?;
+            return Ok(true);
+        }
+        if (ta == TAG_ATOM_SET && tb == TAG_ATOM_SET)
+            || (ta == TAG_INT_SET && tb == TAG_INT_SET)
+            || (ta == TAG_STR_SET && tb == TAG_STR_SET)
+        {
+            return Ok((self.payload & !other.payload) == 0);
+        }
+        if let (Some((a0, a1)), Some((b0, b1))) =
+            (self.try_as_int_range(), other.try_as_int_range())
+        {
+            return Ok(a0 > a1 || (a0 >= b0 && a1 <= b1));
+        }
+        if ta == TAG_SET && tb == TAG_SET && !self.has_lazy_set() && !other.has_lazy_set() {
+            let a = self.as_aval_slice();
+            let b = other.as_aval_slice();
+            if a.is_empty() {
+                return Ok(true);
+            }
+            if !b.is_empty()
+                && a[0].tag() == a[a.len() - 1].tag()
+                && b[0].tag() == b[b.len() - 1].tag()
+                && matches!(a[0].tag(), TAG_INT | TAG_STR | TAG_BOOL | TAG_ATOM)
+                && matches!(b[0].tag(), TAG_INT | TAG_STR | TAG_BOOL | TAG_ATOM)
+            {
+                if a[0].tag() == TAG_ATOM || b[0].tag() == TAG_ATOM {
+                    if a[0].tag() != b[0].tag() {
+                        return Ok(false);
+                    }
+                } else if a[0].tag() != b[0].tag() {
+                    return Err(err_type_static(
+                        "Attempted to compare sets of incompatible types.",
+                        span,
+                    ));
+                }
+                if a.len() > b.len() {
+                    return Ok(false);
+                }
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp_val(b[j], shapes) {
+                        Ordering::Less => return Ok(false),
+                        Ordering::Greater => j += 1,
+                        Ordering::Equal => {
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                return Ok(i == a.len());
+            }
+        }
+        if (ta == TAG_LAZY_SET || tb == TAG_LAZY_SET)
+            && let Some(decided) = self.try_lazy_is_subset_of_expr(other, shapes, bump, span)?
+        {
+            return Ok(decided);
+        }
+        if ta == TAG_LAZY_SET
+            && let ALazySet::SetPred { base, pred } = *self.as_lazy_set()
+        {
+            if !base.is_finite_or_empty_cross(shapes) {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Attempted to enumerate infinite set in \\subseteq".to_owned(),
+                    },
+                    span,
+                ));
+            }
+            if base.is_empty_set_or_empty_cross(shapes) {
+                return Ok(true);
+            }
+            // SAFETY: `pred` lives for `'a` (`self`'s arena lifetime).
+            let pred_ref = unsafe { &*pred };
+            if let Some(res) = pred_ref.const_pred_result(span) {
+                if !res? {
+                    return Ok(true);
+                }
+                return base.is_subset_of_expr(other, shapes, bump, span);
+            }
+        }
+        let has_lazy = self.has_lazy_set();
+        let mut checked_other = false;
+        let mut ok = true;
+        self.for_each_elem(shapes, bump, span, |elem| {
+            if !checked_other {
+                other.ensure_is_set(span)?;
+                checked_other = true;
+            }
+            if !other.contains_expr(elem, shapes, bump, span)? {
+                ok = false;
+                if !has_lazy {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(ok)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn try_lazy_is_subset_of_expr(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Option<bool>> {
+        let ta = self.tag();
+        let tb = other.tag();
+        if ta == TAG_LAZY_SET
+            && tb == TAG_LAZY_SET
+            && let (ALazySet::Subset(a), ALazySet::Subset(b)) =
+                (self.as_lazy_set(), other.as_lazy_set())
+        {
+            if !a.allows_empty_cross_enum(shapes, span) && !a.is_empty_set(shapes) {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
+                    },
+                    span,
+                ));
+            }
+            return Ok(Some(a.is_subset_of_expr(*b, shapes, bump, span)?));
+        }
+        if ta == TAG_LAZY_SET
+            && tb == TAG_LAZY_SET
+            && let (
+                ALazySet::FuncSet {
+                    domain: d1,
+                    codomain: r1,
+                },
+                ALazySet::FuncSet {
+                    domain: d2,
+                    codomain: r2,
+                },
+            ) = (self.as_lazy_set(), other.as_lazy_set())
+            && d1.allows_empty_cross_enum(shapes, span)
+            && r1.allows_empty_cross_enum(shapes, span)
+            && d2.allows_empty_cross_enum(shapes, span)
+            && r2.allows_empty_cross_enum(shapes, span)
+        {
+            if !d1.is_empty_set(shapes)
+                && r1.is_empty_set(shapes)
+                && !aval_is_empty_stream(*d1, shapes, span)?
+            {
+                d1.check_set_preds_in_val(shapes, span)?;
+                r1.check_set_preds_in_val(shapes, span)?;
+                d2.check_set_preds_in_val(shapes, span)?;
+                r2.check_set_preds_in_val(shapes, span)?;
+                return Ok(Some(true));
+            }
+            let scratch = Bump::with_capacity_bytes(1024);
+            let res = if d1.tla_expr_eq(*d2, shapes, span)? {
+                if d1.is_empty_set(shapes)
+                    || d1.cardinality(shapes, &scratch, span).is_ok_and(|c| c == 0)
+                {
+                    r1.check_set_preds_in_val(shapes, span)?;
+                    r2.check_set_preds_in_val(shapes, span)?;
+                    true
+                } else {
+                    r1.is_subset_of_expr(*r2, shapes, bump, span)?
+                }
+            } else {
+                r1.check_set_preds_in_val(shapes, span)?;
+                r2.check_set_preds_in_val(shapes, span)?;
+                false
+            };
+            return Ok(Some(res));
+        }
+        if ta == TAG_LAZY_SET
+            && let ALazySet::Subset(base) = *self.as_lazy_set()
+            && subset_base_exceeds_enum_limit(base, shapes, bump, span)?
+        {
+            if !other.contains_expr(Self::empty_set(), shapes, bump, span)? {
+                base.check_set_preds_in_val(shapes, span)?;
+                other.check_set_preds_in_val(shapes, span)?;
+                return Ok(Some(false));
+            }
+            if other.is_finite() {
+                let base_len = base.cardinality(shapes, bump, span)?;
+                if let Ok(other_len) = other.cardinality(shapes, bump, span)
+                    && (!(0..63).contains(&base_len) || other_len < (1i64 << base_len))
+                {
+                    base.check_set_preds_in_val(shapes, span)?;
+                    other.check_set_preds_in_val(shapes, span)?;
+                    return Ok(Some(false));
+                }
+            }
+        }
+        if ta == TAG_LAZY_SET
+            && let ALazySet::FuncSet { domain, codomain } = *self.as_lazy_set()
+            && funcset_exceeds_enum_limit(domain, codomain, shapes, bump, span)?
+        {
+            other.ensure_is_set(span)?;
+            if other.is_finite()
+                && let Ok(fs_len) = funcset_cardinality(domain, codomain, shapes, bump, span)
+                && let Ok(other_len) = other.cardinality(shapes, bump, span)
+                && other_len < fs_len
+            {
+                domain.check_set_preds_in_val(shapes, span)?;
+                codomain.check_set_preds_in_val(shapes, span)?;
+                other.check_set_preds_in_val(shapes, span)?;
+                return Ok(Some(false));
+            }
+        }
+        if ta == TAG_LAZY_SET
+            && let ALazySet::Diff(lhs, rhs) = *self.as_lazy_set()
+            && is_known_empty_diff(lhs, rhs, shapes, bump, span, true)?
+        {
+            return Ok(Some(true));
         }
         Ok(None)
     }
@@ -4261,7 +9680,7 @@ impl<'a> AVal<'a> {
         match self.tag() {
             TAG_ATOM_SET => {
                 let mask = self.payload;
-                if mask.count_ones() > 24 {
+                if mask.count_ones() > 63 {
                     return self.for_each_subset_slow(shapes, bump, span, f);
                 }
                 let mut sub = mask;
@@ -4278,7 +9697,7 @@ impl<'a> AVal<'a> {
             }
             TAG_INT_SET => {
                 let mask = self.payload;
-                if mask.count_ones() > 24 {
+                if mask.count_ones() > 63 {
                     return self.for_each_subset_slow(shapes, bump, span, f);
                 }
                 let mut sub = mask;
@@ -4295,7 +9714,7 @@ impl<'a> AVal<'a> {
             }
             TAG_STR_SET => {
                 let mask = self.payload;
-                if mask.count_ones() > 24 {
+                if mask.count_ones() > 63 {
                     return self.for_each_subset_slow(shapes, bump, span, f);
                 }
                 let mut sub = mask;
@@ -4361,12 +9780,7 @@ impl<'a> AVal<'a> {
                 if let ALazySet::FuncSet { domain, codomain } = *self.as_lazy_set() {
                     return funcset_cardinality(domain, codomain, shapes, bump, span);
                 }
-                let is_infinite_func_set = matches!(
-                    *self.as_lazy_set(),
-                    ALazySet::FuncSet { domain, codomain }
-                        if !domain.is_finite() || !codomain.is_finite()
-                );
-                if !self.is_finite() || is_infinite_func_set {
+                if !self.allows_empty_cross_enum(shapes, span) {
                     return Err(EvalError::new(
                         EvalErrorKind::InfiniteSet {
                             message: "Attempted to compute Cardinality of infinite set".to_owned(),
@@ -4377,6 +9791,7 @@ impl<'a> AVal<'a> {
                 let mut cnt = 0usize;
                 self.for_each_elem(shapes, bump, span, |_| {
                     cnt += 1;
+                    check_max_set_size_tlc(cnt, span)?;
                     Ok(true)
                 })?;
                 cnt
@@ -4400,6 +9815,30 @@ impl<'a> AVal<'a> {
         })
     }
 
+    /// Computes TLA+ `Cardinality(self)` with TLC's 32-bit signed integer range check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is not a finite set or its cardinality
+    /// exceeds `i32::MAX`.
+    pub fn cardinality_tla(
+        self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<i64> {
+        let n = self.cardinality(shapes, bump, span)?;
+        if i32::try_from(n).is_err() {
+            return Err(EvalError::new(
+                EvalErrorKind::EvalFailure {
+                    message: format!("Cardinality overflow: {n} exceeds 32-bit integer range"),
+                },
+                span,
+            ));
+        }
+        Ok(n)
+    }
+
     /// Materializes a finite `LazySet` into its canonical set tag.
     ///
     /// # Errors
@@ -4407,6 +9846,33 @@ impl<'a> AVal<'a> {
     /// Returns [`EvalErrorKind::InfiniteSet`] if `self` is infinite.
     /// Materializes any nested finite `TAG_LAZY_SET` sub-values into canonical sets/containers,
     /// leaving infinite lazy sets intact.
+    ///
+    /// # Errors
+    ///
+    /// Materializes finite non-single-`Cross` `TAG_LAZY_FUNC` values inside a constant
+    /// operator value, matching TLC 2.19 constant-operator pre-evaluation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if materializing a constant lazy function fails.
+    pub fn canonicalize_const_op_funcs(
+        self,
+        bump: &'a Bump,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        if !self.has_lazy_set() {
+            return Ok(self);
+        }
+        let val = self.to_value(shapes);
+        if !val.has_lazy_func_or_unnorm() {
+            return Ok(self);
+        }
+        let canon = val.canonicalize_const_op_funcs(span)?;
+        Self::from_value(&canon, shapes, bump)
+    }
+
+    /// Materializes nested finite lazy sets while leaving large `SUBSET`/`FuncSet` values lazy.
     ///
     /// # Errors
     ///
@@ -4418,36 +9884,236 @@ impl<'a> AVal<'a> {
         shapes: &ShapeTable,
         span: Span,
     ) -> EvalResult<Self> {
+        self.canonicalize_finite_lazy_sets_inner(false, bump, shapes, span)
+    }
+
+    fn canonicalize_finite_lazy_sets_preserving_unenum_funcs(
+        self,
+        bump: &'a Bump,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        self.canonicalize_finite_lazy_sets_inner(true, bump, shapes, span)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn canonicalize_finite_lazy_sets_inner(
+        self,
+        preserve_unenum_funcs: bool,
+        bump: &'a Bump,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<Self> {
         if !self.has_lazy_set() {
             return Ok(self);
         }
         match self.tag() {
             TAG_LAZY_SET => {
-                if let ALazySet::Subset(base) = *self.as_lazy_set()
-                    && subset_base_exceeds_enum_limit(base, shapes, bump, span)?
-                {
-                    let canon_base = base.canonicalize_finite_lazy_sets(bump, shapes, span)?;
-                    return Ok(if canon_base.bitwise_eq(base) {
-                        self
-                    } else {
-                        Self::make_subset(canon_base, bump)
-                    });
+                if lazy_is_empty_cross(self.as_lazy_set(), shapes) {
+                    return Ok(Self::empty_set());
                 }
-                if let ALazySet::FuncSet { domain, codomain } = *self.as_lazy_set()
-                    && funcset_exceeds_enum_limit(domain, codomain, shapes, bump, span)?
-                {
-                    let canon_dom = domain.canonicalize_finite_lazy_sets(bump, shapes, span)?;
-                    let canon_cod = codomain.canonicalize_finite_lazy_sets(bump, shapes, span)?;
-                    return Ok(
-                        if canon_dom.bitwise_eq(domain) && canon_cod.bitwise_eq(codomain) {
-                            self
-                        } else {
-                            Self::make_func_set(canon_dom, canon_cod, shapes, bump)
-                        },
-                    );
+                if self.exceeds_enum_limit(shapes, bump, span)? {
+                    return match *self.as_lazy_set() {
+                        ALazySet::Builtin(_) => Ok(self),
+                        ALazySet::Subset(base) => {
+                            let canon_base = base.canonicalize_finite_lazy_sets_inner(
+                                preserve_unenum_funcs,
+                                bump,
+                                shapes,
+                                span,
+                            )?;
+                            Ok(if canon_base.bitwise_eq(base) {
+                                self
+                            } else {
+                                Self::make_subset(canon_base, bump)
+                            })
+                        }
+                        ALazySet::Seq(base) => {
+                            let canon_base = base.canonicalize_finite_lazy_sets_inner(
+                                preserve_unenum_funcs,
+                                bump,
+                                shapes,
+                                span,
+                            )?;
+                            Ok(if canon_base.bitwise_eq(base) {
+                                self
+                            } else {
+                                Self::make_seq_set(canon_base, bump)
+                            })
+                        }
+                        ALazySet::FuncSet { domain, codomain } => {
+                            let canon_dom = domain.canonicalize_finite_lazy_sets_inner(
+                                preserve_unenum_funcs,
+                                bump,
+                                shapes,
+                                span,
+                            )?;
+                            let canon_cod = codomain.canonicalize_finite_lazy_sets_inner(
+                                preserve_unenum_funcs,
+                                bump,
+                                shapes,
+                                span,
+                            )?;
+                            Ok(
+                                if canon_dom.bitwise_eq(domain) && canon_cod.bitwise_eq(codomain) {
+                                    self
+                                } else {
+                                    Self::make_func_set(canon_dom, canon_cod, shapes, bump)
+                                },
+                            )
+                        }
+                        ALazySet::RecordSet { fields, .. } => {
+                            let mut changed = false;
+                            let mut buf = BumpVec::with_capacity(bump, fields.len());
+                            for &(k, v) in fields {
+                                let cv = v.canonicalize_finite_lazy_sets_inner(
+                                    preserve_unenum_funcs,
+                                    bump,
+                                    shapes,
+                                    span,
+                                )?;
+                                changed |= !cv.bitwise_eq(v);
+                                buf.push((k, cv));
+                            }
+                            Ok(if changed {
+                                Self::make_record_set(buf.into_slice(), bump)
+                            } else {
+                                self
+                            })
+                        }
+                        ALazySet::Cross(parts) => {
+                            let mut changed = false;
+                            let mut buf = BumpVec::with_capacity(bump, parts.len());
+                            for &p in parts {
+                                let cp = p.canonicalize_finite_lazy_sets_inner(
+                                    preserve_unenum_funcs,
+                                    bump,
+                                    shapes,
+                                    span,
+                                )?;
+                                changed |= !cp.bitwise_eq(p);
+                                buf.push(cp);
+                            }
+                            if changed {
+                                Self::make_cross(buf.into_slice(), bump, span)
+                            } else {
+                                Ok(self)
+                            }
+                        }
+                        ALazySet::Union(parts) => {
+                            let mut changed = false;
+                            let mut buf = BumpVec::with_capacity(bump, parts.len());
+                            for &p in parts {
+                                let cp = p.canonicalize_finite_lazy_sets_inner(
+                                    preserve_unenum_funcs,
+                                    bump,
+                                    shapes,
+                                    span,
+                                )?;
+                                changed |= !cp.bitwise_eq(p);
+                                buf.push(cp);
+                            }
+                            Ok(if changed {
+                                Self::lazy_set_ptr(
+                                    bump.alloc_one(ALazySet::Union(buf.into_slice())),
+                                    bump.is_immortal(),
+                                )
+                            } else {
+                                self
+                            })
+                        }
+                        ALazySet::Intersect(parts) => {
+                            let mut changed = false;
+                            let mut buf = BumpVec::with_capacity(bump, parts.len());
+                            for &p in parts {
+                                let cp = p.canonicalize_finite_lazy_sets_inner(
+                                    preserve_unenum_funcs,
+                                    bump,
+                                    shapes,
+                                    span,
+                                )?;
+                                changed |= !cp.bitwise_eq(p);
+                                buf.push(cp);
+                            }
+                            Ok(if changed {
+                                Self::lazy_set_ptr(
+                                    bump.alloc_one(ALazySet::Intersect(buf.into_slice())),
+                                    bump.is_immortal(),
+                                )
+                            } else {
+                                self
+                            })
+                        }
+                        ALazySet::Diff(lhs, rhs) => {
+                            let cl = lhs.canonicalize_finite_lazy_sets_inner(
+                                preserve_unenum_funcs,
+                                bump,
+                                shapes,
+                                span,
+                            )?;
+                            let cr = rhs.canonicalize_finite_lazy_sets_inner(
+                                preserve_unenum_funcs,
+                                bump,
+                                shapes,
+                                span,
+                            )?;
+                            Ok(if cl.bitwise_eq(lhs) && cr.bitwise_eq(rhs) {
+                                self
+                            } else {
+                                Self::lazy_set_ptr(
+                                    bump.alloc_one(ALazySet::Diff(cl, cr)),
+                                    bump.is_immortal(),
+                                )
+                            })
+                        }
+                        ALazySet::SetPred { base, pred } => {
+                            let canon_base = base.canonicalize_finite_lazy_sets_inner(
+                                preserve_unenum_funcs,
+                                bump,
+                                shapes,
+                                span,
+                            )?;
+                            if canon_base.bitwise_eq(base) {
+                                Ok(self)
+                            } else {
+                                let lazy = bump.alloc_one(ALazySet::SetPred {
+                                    base: canon_base,
+                                    pred,
+                                });
+                                Ok(Self::lazy_set_ptr_with_finite(
+                                    lazy,
+                                    canon_base.is_finite(),
+                                    bump.is_immortal(),
+                                ))
+                            }
+                        }
+                        ALazySet::Unnorm { items, .. } => {
+                            let mut buf = BumpVec::with_capacity(bump, items.len());
+                            for &it in items {
+                                buf.push(it.canonicalize_finite_lazy_sets_inner(
+                                    preserve_unenum_funcs,
+                                    bump,
+                                    shapes,
+                                    span,
+                                )?);
+                            }
+                            Self::make_set(buf.into_slice(), shapes, bump, span)
+                        }
+                    };
                 }
-                if self.is_finite() || lazy_is_empty_cross(self.as_lazy_set(), shapes) {
-                    self.to_canonical(bump, shapes, span)
+                if self.allows_empty_cross_enum(shapes, span)
+                    || lazy_is_empty_cross(self.as_lazy_set(), shapes)
+                {
+                    let canon = self.to_canonical(bump, shapes, span)?;
+                    if canon.has_lazy_set() {
+                        return canon.canonicalize_finite_lazy_sets_inner(
+                            preserve_unenum_funcs,
+                            bump,
+                            shapes,
+                            span,
+                        );
+                    }
+                    Ok(canon)
                 } else {
                     Ok(self)
                 }
@@ -4456,7 +10122,12 @@ impl<'a> AVal<'a> {
                 let items = self.as_aval_slice();
                 let mut buf = BumpVec::with_capacity(bump, items.len());
                 for &it in items {
-                    buf.push(it.canonicalize_finite_lazy_sets(bump, shapes, span)?);
+                    buf.push(it.canonicalize_finite_lazy_sets_inner(
+                        preserve_unenum_funcs,
+                        bump,
+                        shapes,
+                        span,
+                    )?);
                 }
                 Self::normalize_set_in_place(buf.into_mut_slice(), shapes, bump, span)
             }
@@ -4464,7 +10135,12 @@ impl<'a> AVal<'a> {
                 let items = self.as_aval_slice();
                 let mut buf = BumpVec::with_capacity(bump, items.len());
                 for &it in items {
-                    buf.push(it.canonicalize_finite_lazy_sets(bump, shapes, span)?);
+                    buf.push(it.canonicalize_finite_lazy_sets_inner(
+                        preserve_unenum_funcs,
+                        bump,
+                        shapes,
+                        span,
+                    )?);
                 }
                 Ok(Self::from_seq_slice(buf.into_slice(), bump.is_immortal()))
             }
@@ -4472,7 +10148,12 @@ impl<'a> AVal<'a> {
                 let vals = self.as_aval_slice();
                 let mut buf = BumpVec::with_capacity(bump, vals.len());
                 for &v in vals {
-                    buf.push(v.canonicalize_finite_lazy_sets(bump, shapes, span)?);
+                    buf.push(v.canonicalize_finite_lazy_sets_inner(
+                        preserve_unenum_funcs,
+                        bump,
+                        shapes,
+                        span,
+                    )?);
                 }
                 Ok(Self::from_record_slice(
                     ShapeId(self.aux()),
@@ -4484,7 +10165,12 @@ impl<'a> AVal<'a> {
                 let vals = self.as_aval_slice();
                 let mut buf = BumpVec::with_capacity(bump, vals.len());
                 for &v in vals {
-                    buf.push(v.canonicalize_finite_lazy_sets(bump, shapes, span)?);
+                    buf.push(v.canonicalize_finite_lazy_sets_inner(
+                        preserve_unenum_funcs,
+                        bump,
+                        shapes,
+                        span,
+                    )?);
                 }
                 Ok(Self::dense_atom_func(
                     AtomId(self.aux()),
@@ -4496,7 +10182,15 @@ impl<'a> AVal<'a> {
                 let entries = self.as_sparse_atom_entries();
                 let mut buf = BumpVec::with_capacity(bump, entries.len());
                 for &(k, v) in entries {
-                    buf.push((k, v.canonicalize_finite_lazy_sets(bump, shapes, span)?));
+                    buf.push((
+                        k,
+                        v.canonicalize_finite_lazy_sets_inner(
+                            preserve_unenum_funcs,
+                            bump,
+                            shapes,
+                            span,
+                        )?,
+                    ));
                 }
                 Ok(Self::sparse_atom_func(buf.into_slice(), bump.is_immortal()))
             }
@@ -4504,7 +10198,12 @@ impl<'a> AVal<'a> {
                 let df = self.as_dense_int_func();
                 let mut buf = BumpVec::with_capacity(bump, df.vals.len());
                 for &v in df.vals {
-                    buf.push(v.canonicalize_finite_lazy_sets(bump, shapes, span)?);
+                    buf.push(v.canonicalize_finite_lazy_sets_inner(
+                        preserve_unenum_funcs,
+                        bump,
+                        shapes,
+                        span,
+                    )?);
                 }
                 Ok(Self::dense_int_func(df.base, buf.into_slice(), bump))
             }
@@ -4512,11 +10211,40 @@ impl<'a> AVal<'a> {
                 let entries = self.as_func_entries();
                 let mut buf = BumpVec::with_capacity(bump, entries.len());
                 for &(k, v) in entries {
-                    let nk = k.canonicalize_finite_lazy_sets(bump, shapes, span)?;
-                    let nv = v.canonicalize_finite_lazy_sets(bump, shapes, span)?;
+                    let nk = k.canonicalize_finite_lazy_sets_inner(
+                        preserve_unenum_funcs,
+                        bump,
+                        shapes,
+                        span,
+                    )?;
+                    let nv = v.canonicalize_finite_lazy_sets_inner(
+                        preserve_unenum_funcs,
+                        bump,
+                        shapes,
+                        span,
+                    )?;
                     buf.push((nk, nv));
                 }
                 Self::normalize_func_in_place(buf.into_mut_slice(), shapes, bump, span)
+            }
+            TAG_LAZY_FUNC => {
+                let dom = self.as_lazy_func().eval.domain();
+                if dom.allows_empty_cross_enum(span) {
+                    if !dom.exceeds_enum_limit(span)? {
+                        let canon = self.to_value(shapes).to_canonical_func(span)?;
+                        Self::from_value(&canon, shapes, bump)
+                    } else if let Some(canon) =
+                        self.to_value(shapes).lazy_func_as_canonical_for_cmp()
+                    {
+                        Self::from_value(&canon, shapes, bump)
+                    } else {
+                        let _ = preserve_unenum_funcs;
+                        Ok(self)
+                    }
+                } else {
+                    let _ = preserve_unenum_funcs;
+                    Ok(self)
+                }
             }
             _ => Ok(self),
         }
@@ -4528,12 +10256,23 @@ impl<'a> AVal<'a> {
     ///
     /// Returns [`EvalError`] (such as `InfiniteSet`) if enumeration fails.
     pub fn to_canonical(self, bump: &'a Bump, shapes: &ShapeTable, span: Span) -> EvalResult<Self> {
+        if self.tag() == TAG_STR_SET {
+            return Ok(Self::str_set(self.payload));
+        }
         if self.tag() != TAG_LAZY_SET {
             return Ok(self);
+        }
+        if matches!(
+            *self.as_lazy_set(),
+            ALazySet::FuncSet { .. } | ALazySet::Subset(_)
+        ) {
+            let slice = enumerate_lazy_slice(self.as_lazy_set(), shapes, bump, span)?;
+            return Self::make_set(slice, shapes, bump, span);
         }
         let mut buf = BumpVec::new(bump);
         self.for_each_elem(shapes, bump, span, |e| {
             buf.push(e);
+            check_max_set_size_tlc(buf.len(), span)?;
             Ok(true)
         })?;
         let slice = buf.into_slice();
@@ -4554,12 +10293,463 @@ impl<'a> AVal<'a> {
         if self.tag() == TAG_SET {
             return Ok(self.as_aval_slice());
         }
+        if self.tag() == TAG_LAZY_SET
+            && matches!(
+                *self.as_lazy_set(),
+                ALazySet::FuncSet { .. } | ALazySet::Subset(_)
+            )
+        {
+            return enumerate_lazy_slice(self.as_lazy_set(), shapes, bump, span);
+        }
         let mut out = BumpVec::with_capacity(bump, self.set_len_hint().unwrap_or(8));
         self.for_each_elem(shapes, bump, span, |e| {
             out.push(e);
+            check_max_set_size_tlc(out.len(), span)?;
             Ok(true)
         })?;
         Ok(out.into_slice())
+    }
+
+    /// Scoped streaming iteration over finite set elements using a resettable scratch arena
+    /// so tight loops (`\E`, `\A`, `CHOOSE`, `ActionSolver`) hold O(1) memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if infinite, not a set, or callback errors.
+    pub fn for_each_elem_scoped(
+        self,
+        shapes: &ShapeTable,
+        outer_bump: &'a Bump,
+        span: Span,
+        mut f: impl FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        self.for_each_elem_scoped_dyn(shapes, outer_bump, span, &mut f)
+    }
+
+    fn for_each_elem_scoped_dyn(
+        self,
+        shapes: &ShapeTable,
+        outer_bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        if let Some(mut iter) = AValSetIter::from_non_lazy(self) {
+            let mut iter_bump = Bump::with_capacity_bytes(2048);
+            while let Some(item) = iter.next() {
+                if iter_bump.used_bytes() > 16 * 1024 {
+                    iter_bump.reset();
+                }
+                if !f(&iter_bump, item)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        self.for_each_elem_scoped_slow(shapes, outer_bump, span, f)
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_lines)]
+    fn for_each_elem_scoped_slow(
+        self,
+        shapes: &ShapeTable,
+        outer_bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        if self.tag() != TAG_LAZY_SET {
+            return Err(EvalError::new(
+                EvalErrorKind::TypeError {
+                    message: "Cannot enumerate non-set value".to_owned(),
+                },
+                span,
+            ));
+        }
+        let lazy = self.as_lazy_set();
+        match *lazy {
+            ALazySet::RecordSet { shape, fields } => {
+                for &(_, fset) in fields {
+                    fset.ensure_is_set(span)?;
+                }
+                if fields.is_empty() {
+                    let iter_bump = Bump::with_capacity_bytes(2048);
+                    return f(&iter_bump, Self::empty_seq());
+                }
+                for &(_, fset) in fields {
+                    if fset.is_empty_set_or_empty_cross(shapes) {
+                        return Ok(true);
+                    }
+                    if !fset.is_finite_or_empty_cross(shapes) {
+                        break;
+                    }
+                }
+                if fields
+                    .iter()
+                    .all(|&(_, s)| s.is_finite_or_empty_cross(shapes))
+                    && fields
+                        .iter()
+                        .any(|&(_, s)| s.is_empty_set_or_empty_cross(shapes))
+                {
+                    return Ok(true);
+                }
+                if fields.len() <= 16
+                    && fields
+                        .iter()
+                        .all(|&(_, s)| AValSetIter::from_non_lazy(s).is_some())
+                {
+                    let mut field_sets = [Self::bool_val(false); 16];
+                    let mut perm = [0u8; 16];
+                    let sid = shape.unwrap_or_else(|| resolve_record_shape(fields, shapes));
+                    let target = prepare_record_target_16(fields, sid, &mut field_sets, &mut perm);
+                    return stream_cartesian_odometer_scoped(
+                        &field_sets[..fields.len()],
+                        target,
+                        shapes,
+                        outer_bump,
+                        span,
+                        f,
+                    );
+                }
+                let sid = shape.unwrap_or_else(|| resolve_record_shape(fields, shapes));
+                let sorted_indices = if record_fields_sorted(fields) {
+                    None
+                } else {
+                    let mut indices: Vec<usize> = (0..fields.len()).collect();
+                    indices.sort_unstable_by_key(|&idx| fields[idx].0);
+                    Some(indices)
+                };
+                let mut row = vec![Self::bool_val(false); fields.len()];
+                let mut leaf_bump = Bump::with_capacity_bytes(2048);
+                return stream_record_set_rec_scoped(
+                    fields,
+                    sorted_indices.as_deref(),
+                    sid,
+                    0,
+                    &mut row,
+                    shapes,
+                    outer_bump,
+                    &mut leaf_bump,
+                    span,
+                    f,
+                );
+            }
+            ALazySet::Cross(sets) => {
+                for &s in sets {
+                    s.ensure_is_set(span)?;
+                }
+                if sets.is_empty() {
+                    let iter_bump = Bump::with_capacity_bytes(2048);
+                    return f(&iter_bump, Self::empty_seq());
+                }
+                for &s in sets {
+                    if s.is_empty_set_or_empty_cross(shapes) {
+                        return Ok(true);
+                    }
+                    if !s.is_finite_or_empty_cross(shapes) {
+                        break;
+                    }
+                }
+                if sets.iter().all(|s| s.is_finite_or_empty_cross(shapes))
+                    && sets.iter().any(|s| s.is_empty_set_or_empty_cross(shapes))
+                {
+                    return Ok(true);
+                }
+                if sets.len() <= 16
+                    && sets
+                        .iter()
+                        .all(|&s| AValSetIter::from_non_lazy(s).is_some())
+                {
+                    return stream_cartesian_odometer_scoped(
+                        sets,
+                        CartesianTarget::Tuple,
+                        shapes,
+                        outer_bump,
+                        span,
+                        f,
+                    );
+                }
+                let mut row = Vec::with_capacity(sets.len());
+                let mut leaf_bump = Bump::with_capacity_bytes(2048);
+                return stream_cross_rec_scoped(
+                    sets,
+                    0,
+                    &mut row,
+                    shapes,
+                    outer_bump,
+                    &mut leaf_bump,
+                    span,
+                    f,
+                );
+            }
+            ALazySet::Subset(base) => {
+                let mut iter_bump = Bump::with_capacity_bytes(4096);
+                return Self::for_each_subset_elems_scoped(
+                    base,
+                    usize::MAX,
+                    shapes,
+                    outer_bump,
+                    &mut iter_bump,
+                    span,
+                    f,
+                );
+            }
+            ALazySet::SetPred { base, pred } => {
+                if !base.is_finite_or_empty_cross(shapes) {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: "Attempted to enumerate infinite set filter".to_owned(),
+                        },
+                        span,
+                    ));
+                }
+                if base.is_empty_set_or_empty_cross(shapes) {
+                    return Ok(true);
+                }
+                // SAFETY: `pred` is alive for `'a` (`self`'s arena lifetime).
+                let pred_ref = unsafe { &*pred };
+                if let Some(res) = pred_ref.const_pred_result(span) {
+                    if !res? {
+                        return Ok(true);
+                    }
+                    return base.for_each_elem_scoped_dyn(shapes, outer_bump, span, f);
+                }
+                return base.for_each_elem_scoped_dyn(
+                    shapes,
+                    outer_bump,
+                    span,
+                    &mut |iter_bump, cand| {
+                        let cv = cand.to_value(shapes);
+                        if pred_ref.pred_holds(&cv, span)? {
+                            f(iter_bump, cand)
+                        } else {
+                            Ok(true)
+                        }
+                    },
+                );
+            }
+            ALazySet::Diff(lhs, rhs) => {
+                if is_known_empty_diff(lhs, rhs, shapes, outer_bump, span, true)? {
+                    return Ok(true);
+                }
+                return lhs.for_each_elem_scoped_dyn(
+                    shapes,
+                    outer_bump,
+                    span,
+                    &mut |iter_bump, cand| {
+                        if rhs.contains_expr(cand, shapes, iter_bump, span)? {
+                            Ok(true)
+                        } else {
+                            f(iter_bump, cand)
+                        }
+                    },
+                );
+            }
+            ALazySet::Intersect(parts) => {
+                if parts.iter().any(|p| {
+                    p.tag() == TAG_LAZY_SET && lazy_is_empty_cross(p.as_lazy_set(), shapes)
+                }) {
+                    return Ok(true);
+                }
+                let Some(idx) = parts
+                    .iter()
+                    .position(|p| {
+                        p.is_finite()
+                            && !p
+                                .exceeds_enum_limit(shapes, outer_bump, span)
+                                .unwrap_or(true)
+                    })
+                    .or_else(|| parts.iter().position(|p| p.is_finite()))
+                else {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: "Cannot enumerate intersection of infinite sets".to_owned(),
+                        },
+                        span,
+                    ));
+                };
+                return parts[idx].for_each_elem_scoped_dyn(
+                    shapes,
+                    outer_bump,
+                    span,
+                    &mut |iter_bump, cand| {
+                        for (j, &p) in parts.iter().enumerate() {
+                            if j != idx && !p.contains_expr(cand, shapes, iter_bump, span)? {
+                                return Ok(true);
+                            }
+                        }
+                        f(iter_bump, cand)
+                    },
+                );
+            }
+            ALazySet::Union(parts) => {
+                for &p in parts {
+                    p.ensure_is_set(span)?;
+                }
+                if !self.allows_empty_cross_enum(shapes, span) {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: "Attempted to enumerate infinite set".to_owned(),
+                        },
+                        span,
+                    ));
+                }
+                let small_str_seq = parts.iter().any(|p| p.contains_str_or_seq())
+                    && !parts.iter().any(|p| {
+                        p.exceeds_enum_limit(shapes, outer_bump, span)
+                            .unwrap_or(true)
+                    });
+                if !small_str_seq {
+                    return Self::for_each_union_parts_scoped(parts, shapes, outer_bump, span, f);
+                }
+            }
+            _ => {}
+        }
+        self.for_each_elem_slow(shapes, outer_bump, span, &mut |item| {
+            let iter_bump = Bump::with_capacity_bytes(1024);
+            f(&iter_bump, item)
+        })
+    }
+
+    /// Validates TLC `CHOOSE` domain rules on `self` (e.g. `Cross`/`RecordSet`/`FuncSet` > 1M
+    /// rejected while `IntRange`/`Subset` allowed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is not a set or exceeds TLC's `CHOOSE` domain limit.
+    pub fn ensure_choose_domain_allowed(
+        self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<()> {
+        self.ensure_is_set(span)?;
+        if self.tag() != TAG_LAZY_SET {
+            return Ok(());
+        }
+        match *self.as_lazy_set() {
+            ALazySet::Subset(base) => {
+                base.ensure_is_set(span)?;
+                if !base.allows_empty_cross_enum(shapes, span) {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
+                        },
+                        span,
+                    ));
+                }
+                let base_streamable = matches!(
+                    base.tag(),
+                    TAG_ATOM_SET
+                        | TAG_INT_SET
+                        | TAG_STR_SET
+                        | TAG_INT_RANGE
+                        | TAG_INT_RANGE_BOX
+                        | TAG_SET
+                ) || !base.exceeds_enum_limit(shapes, bump, span)?;
+                if !base_streamable {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: format!(
+                                "Attempted to construct a set with too many elements (>{MAX_LAZY_ENUM_GUARD})."
+                            ),
+                        },
+                        span,
+                    ));
+                }
+                Ok(())
+            }
+            ALazySet::SetPred { .. } => Ok(()),
+            _ => {
+                if self.is_empty_set_or_empty_cross(shapes) {
+                    return Ok(());
+                }
+                if !self.allows_empty_cross_enum(shapes, span) {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: "Attempted to enumerate infinite set in CHOOSE".to_owned(),
+                        },
+                        span,
+                    ));
+                }
+                if self.exceeds_enum_limit(shapes, bump, span)? {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: format!(
+                                "Attempted to construct a set with too many elements (>{MAX_LAZY_ENUM_GUARD})."
+                            ),
+                        },
+                        span,
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Streams elements of `self` for `CHOOSE x \in S : P(x)` matching TLC's domain rules
+    /// using the caller-provided arena `bump`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is not a set, violates TLC's `CHOOSE` domain limit, or `f` errors.
+    pub fn for_each_choose_elem(
+        self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+        mut f: impl FnMut(Self) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        self.ensure_choose_domain_allowed(shapes, bump, span)?;
+        if self.tag() == TAG_LAZY_SET
+            && let ALazySet::SetPred { .. } = *self.as_lazy_set()
+        {
+            let elems = self.enumerate_slice(shapes, bump, span)?;
+            for &el in elems {
+                if !f(el)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        if self.tag() == TAG_LAZY_SET && self.is_empty_set_or_empty_cross(shapes) {
+            return Ok(true);
+        }
+        self.for_each_elem(shapes, bump, span, f)
+    }
+
+    /// Streams elements of `self` for `CHOOSE x \in S : P(x)` matching TLC's domain rules
+    /// and using a scoped scratch arena so rejected elements hold O(1) memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is not a set, violates TLC's `CHOOSE` domain limit, or `f` errors.
+    pub fn for_each_choose_elem_scoped(
+        self,
+        shapes: &ShapeTable,
+        outer_bump: &'a Bump,
+        span: Span,
+        mut f: impl FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        self.ensure_choose_domain_allowed(shapes, outer_bump, span)?;
+        if self.tag() == TAG_LAZY_SET
+            && let ALazySet::SetPred { .. } = *self.as_lazy_set()
+        {
+            let elems = self.enumerate_slice(shapes, outer_bump, span)?;
+            let mut iter_bump = Bump::with_capacity_bytes(2048);
+            for &el in elems {
+                if iter_bump.used_bytes() > 16 * 1024 {
+                    iter_bump.reset();
+                }
+                if !f(&iter_bump, el)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        if self.tag() == TAG_LAZY_SET && self.is_empty_set_or_empty_cross(shapes) {
+            return Ok(true);
+        }
+        self.for_each_elem_scoped_dyn(shapes, outer_bump, span, &mut f)
     }
 
     /// Zero-allocation iteration over finite set elements. Stops early if `f` returns `Ok(false)`.
@@ -4588,6 +10778,7 @@ impl<'a> AVal<'a> {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_lines)]
     fn for_each_elem_slow(
         self,
         shapes: &ShapeTable,
@@ -4606,10 +10797,34 @@ impl<'a> AVal<'a> {
         let lazy = self.as_lazy_set();
         match *lazy {
             ALazySet::RecordSet { shape, fields } => {
+                for &(_, fset) in fields {
+                    fset.ensure_is_set(span)?;
+                }
                 if fields.is_empty() {
                     return f(Self::empty_seq());
                 }
-                if fields.len() <= 16 {
+                for &(_, fset) in fields {
+                    if fset.is_empty_set_or_empty_cross(shapes) {
+                        return Ok(true);
+                    }
+                    if !fset.is_finite_or_empty_cross(shapes) {
+                        break;
+                    }
+                }
+                if fields
+                    .iter()
+                    .all(|&(_, s)| s.is_finite_or_empty_cross(shapes))
+                    && fields
+                        .iter()
+                        .any(|&(_, s)| s.is_empty_set_or_empty_cross(shapes))
+                {
+                    return Ok(true);
+                }
+                if fields.len() <= 16
+                    && fields
+                        .iter()
+                        .all(|&(_, s)| AValSetIter::from_non_lazy(s).is_some())
+                {
                     let mut field_sets = [Self::bool_val(false); 16];
                     let mut perm = [0u8; 16];
                     let sid = shape.unwrap_or_else(|| resolve_record_shape(fields, shapes));
@@ -4623,19 +10838,52 @@ impl<'a> AVal<'a> {
                         &mut *f,
                     );
                 }
-                let items = enumerate_lazy_slice(lazy, shapes, bump, span)?;
-                for &item in items {
-                    if !f(item)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                let sid = shape.unwrap_or_else(|| resolve_record_shape(fields, shapes));
+                let sorted_indices = if record_fields_sorted(fields) {
+                    None
+                } else {
+                    let mut indices: Vec<usize> = (0..fields.len()).collect();
+                    indices.sort_unstable_by_key(|&idx| fields[idx].0);
+                    Some(indices)
+                };
+                let mut row = vec![Self::bool_val(false); fields.len()];
+                stream_record_set_rec(
+                    fields,
+                    sorted_indices.as_deref(),
+                    sid,
+                    0,
+                    &mut row,
+                    shapes,
+                    bump,
+                    span,
+                    f,
+                )
             }
             ALazySet::Cross(sets) => {
+                for &s in sets {
+                    s.ensure_is_set(span)?;
+                }
                 if sets.is_empty() {
                     return f(Self::empty_seq());
                 }
-                if sets.len() <= 16 {
+                for &s in sets {
+                    if s.is_empty_set_or_empty_cross(shapes) {
+                        return Ok(true);
+                    }
+                    if !s.is_finite_or_empty_cross(shapes) {
+                        break;
+                    }
+                }
+                if sets.iter().all(|s| s.is_finite_or_empty_cross(shapes))
+                    && sets.iter().any(|s| s.is_empty_set_or_empty_cross(shapes))
+                {
+                    return Ok(true);
+                }
+                if sets.len() <= 16
+                    && sets
+                        .iter()
+                        .all(|&s| AValSetIter::from_non_lazy(s).is_some())
+                {
                     return stream_cartesian_odometer(
                         sets,
                         CartesianTarget::Tuple,
@@ -4645,13 +10893,8 @@ impl<'a> AVal<'a> {
                         &mut *f,
                     );
                 }
-                let items = enumerate_lazy_slice(lazy, shapes, bump, span)?;
-                for &item in items {
-                    if !f(item)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                let mut row = Vec::with_capacity(sets.len());
+                stream_cross_rec(sets, 0, &mut row, shapes, bump, span, f)
             }
             ALazySet::Intersect(parts) => {
                 if parts.iter().any(|p| {
@@ -4659,7 +10902,13 @@ impl<'a> AVal<'a> {
                 }) {
                     return Ok(true);
                 }
-                let Some(idx) = parts.iter().position(|p| p.is_finite()) else {
+                let Some(idx) = parts
+                    .iter()
+                    .position(|p| {
+                        p.is_finite() && !p.exceeds_enum_limit(shapes, bump, span).unwrap_or(true)
+                    })
+                    .or_else(|| parts.iter().position(|p| p.is_finite()))
+                else {
                     return Err(EvalError::new(
                         EvalErrorKind::InfiniteSet {
                             message: "Cannot enumerate intersection of infinite sets".to_owned(),
@@ -4669,20 +10918,136 @@ impl<'a> AVal<'a> {
                 };
                 parts[idx].for_each_elem(shapes, bump, span, |cand| {
                     for (j, &p) in parts.iter().enumerate() {
-                        if j != idx && !p.contains_fast(cand, shapes, bump, span)? {
+                        if j != idx && !p.contains_expr(cand, shapes, bump, span)? {
                             return Ok(true);
                         }
                     }
                     f(cand)
                 })
             }
-            ALazySet::Diff(lhs, rhs) => lhs.for_each_elem(shapes, bump, span, |cand| {
-                if rhs.contains_fast(cand, shapes, bump, span)? {
-                    Ok(true)
-                } else {
-                    f(cand)
+            ALazySet::Diff(lhs, rhs) => {
+                if is_known_empty_diff(lhs, rhs, shapes, bump, span, true)? {
+                    return Ok(true);
                 }
-            }),
+                lhs.for_each_elem(shapes, bump, span, |cand| {
+                    if rhs.contains_expr(cand, shapes, bump, span)? {
+                        Ok(true)
+                    } else {
+                        f(cand)
+                    }
+                })
+            }
+            ALazySet::SetPred { base, pred } => {
+                if !base.is_finite_or_empty_cross(shapes) {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: "Attempted to enumerate infinite set filter".to_owned(),
+                        },
+                        span,
+                    ));
+                }
+                if base.is_empty_set_or_empty_cross(shapes) {
+                    return Ok(true);
+                }
+                // SAFETY: `pred` is alive for `'a` (`self`'s arena lifetime).
+                let pred_ref = unsafe { &*pred };
+                if let Some(res) = pred_ref.const_pred_result(span) {
+                    if !res? {
+                        return Ok(true);
+                    }
+                    return Self::for_each_set_pred_base_elem(base, shapes, bump, span, f);
+                }
+                Self::for_each_set_pred_base_elem(base, shapes, bump, span, &mut |cand| {
+                    let cv = cand.to_value(shapes);
+                    if pred_ref.pred_holds(&cv, span)? {
+                        f(cand)
+                    } else {
+                        Ok(true)
+                    }
+                })
+            }
+            ALazySet::FuncSet { domain, codomain } => {
+                domain.ensure_is_set(span)?;
+                codomain.ensure_is_set(span)?;
+                if !domain.is_finite_or_empty_cross(shapes)
+                    || !codomain.is_finite_or_empty_cross(shapes)
+                {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: "Attempted to enumerate function set over infinite set"
+                                .to_owned(),
+                        },
+                        span,
+                    ));
+                }
+                if domain.is_empty_set_or_empty_cross(shapes) {
+                    return f(Self::empty_func());
+                }
+                if codomain.is_empty_set(shapes) {
+                    return if Self::set_is_empty_stream(domain, shapes, bump, span)? {
+                        f(Self::empty_func())
+                    } else {
+                        Ok(true)
+                    };
+                }
+                if domain.exceeds_enum_limit(shapes, bump, span)?
+                    || codomain.exceeds_enum_limit(shapes, bump, span)?
+                {
+                    let (dom, cod) =
+                        match collect_funcset_dom_cod(domain, codomain, shapes, bump, span)? {
+                            AFuncSetDomCod::Empty => return Ok(true),
+                            AFuncSetDomCod::EmptyDom => return f(Self::empty_func()),
+                            AFuncSetDomCod::ConstSingleton(c0) => {
+                                let lf = Value::make_const_lazy_func(
+                                    domain.to_value(shapes),
+                                    c0.to_value(shapes),
+                                );
+                                return f(Self::from_value(&lf, shapes, bump)?);
+                            }
+                            AFuncSetDomCod::Pair(dom, cod) => (dom, cod),
+                        };
+                    return emit_funcset_from_slices(&dom, &cod, shapes, bump, span, f);
+                }
+                let dom = domain.enumerate_slice(shapes, bump, span)?;
+                let cod = codomain.enumerate_slice(shapes, bump, span)?;
+                if dom.is_empty() {
+                    return f(Self::empty_func());
+                }
+                if cod.is_empty() {
+                    return Ok(true);
+                }
+                emit_funcset_from_slices(dom, cod, shapes, bump, span, f)
+            }
+            ALazySet::Subset(base) => {
+                Self::for_each_subset_elems(base, usize::MAX, shapes, bump, span, f)
+            }
+            ALazySet::Union(parts) => {
+                for &p in parts {
+                    p.ensure_is_set(span)?;
+                }
+                if !self.allows_empty_cross_enum(shapes, span) {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: "Attempted to enumerate infinite set".to_owned(),
+                        },
+                        span,
+                    ));
+                }
+                let small_str_seq = parts.iter().any(|p| p.contains_str_or_seq())
+                    && !parts
+                        .iter()
+                        .any(|p| p.exceeds_enum_limit(shapes, bump, span).unwrap_or(true));
+                if small_str_seq {
+                    let items = enumerate_lazy_slice(lazy, shapes, bump, span)?;
+                    for &item in items {
+                        if !f(item)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                Self::for_each_union_parts(parts, shapes, bump, span, f)
+            }
             _ => {
                 let items = enumerate_lazy_slice(lazy, shapes, bump, span)?;
                 for &item in items {
@@ -4693,6 +11058,1160 @@ impl<'a> AVal<'a> {
                 Ok(true)
             }
         }
+    }
+
+    fn for_each_union_parts_scoped(
+        parts: &[Self],
+        shapes: &ShapeTable,
+        outer_bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        for (i, &part) in parts.iter().enumerate() {
+            if part.is_empty_set_or_empty_cross(shapes) {
+                continue;
+            }
+            let has_non_empty_prev = parts[..i]
+                .iter()
+                .any(|prev| !prev.is_empty_set_or_empty_cross(shapes));
+            let cont = if has_non_empty_prev {
+                Self::for_each_union_part_scoped(
+                    part,
+                    shapes,
+                    outer_bump,
+                    span,
+                    &mut |iter_bump, cand| {
+                        for &prev in &parts[..i] {
+                            if !prev.is_empty_set_or_empty_cross(shapes)
+                                && prev.contains_expr(cand, shapes, iter_bump, span)?
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        f(iter_bump, cand)
+                    },
+                )?
+            } else {
+                Self::for_each_union_part_scoped(part, shapes, outer_bump, span, f)?
+            };
+            if !cont {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn for_each_union_part_scoped(
+        part: Self,
+        shapes: &ShapeTable,
+        outer_bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        if part.tag() == TAG_LAZY_SET
+            && let ALazySet::Union(inner) = *part.as_lazy_set()
+        {
+            for &p in inner {
+                p.ensure_is_set(span)?;
+            }
+            if !inner.iter().all(|p| p.is_finite_or_empty_cross(shapes)) {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Attempted to enumerate infinite set".to_owned(),
+                    },
+                    span,
+                ));
+            }
+            return Self::for_each_union_parts_scoped(inner, shapes, outer_bump, span, f);
+        }
+        part.for_each_elem_scoped_dyn(shapes, outer_bump, span, f)
+    }
+
+    fn for_each_union_parts(
+        parts: &[Self],
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(Self) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        for (i, &part) in parts.iter().enumerate() {
+            if part.is_empty_set_or_empty_cross(shapes) {
+                continue;
+            }
+            let has_non_empty_prev = parts[..i]
+                .iter()
+                .any(|prev| !prev.is_empty_set_or_empty_cross(shapes));
+            let cont = if has_non_empty_prev {
+                Self::for_each_union_part(part, shapes, bump, span, &mut |cand| {
+                    for &prev in &parts[..i] {
+                        if !prev.is_empty_set_or_empty_cross(shapes)
+                            && prev.contains_expr(cand, shapes, bump, span)?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    f(cand)
+                })?
+            } else {
+                Self::for_each_union_part(part, shapes, bump, span, f)?
+            };
+            if !cont {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn for_each_union_part(
+        part: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(Self) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        if part.tag() == TAG_LAZY_SET
+            && let ALazySet::Union(inner) = *part.as_lazy_set()
+        {
+            for &p in inner {
+                p.ensure_is_set(span)?;
+            }
+            if !inner.iter().all(|p| p.is_finite_or_empty_cross(shapes)) {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Attempted to enumerate infinite set".to_owned(),
+                    },
+                    span,
+                ));
+            }
+            return Self::for_each_union_parts(inner, shapes, bump, span, f);
+        }
+        part.for_each_elem(shapes, bump, span, f)
+    }
+
+    /// Returns `true` if `self` is finite or permits enumeration despite empty Cartesian factors.
+    #[must_use]
+    fn count_empty_cross_parts(self, shapes: &ShapeTable) -> usize {
+        if self.tag() == TAG_LAZY_SET {
+            let l = self.as_lazy_set();
+            return match *l {
+                ALazySet::Union(parts) => parts
+                    .iter()
+                    .map(|p| p.count_empty_cross_parts(shapes))
+                    .sum(),
+                _ if lazy_is_empty_cross(l, shapes) => 1,
+                _ => 0,
+            };
+        }
+        0
+    }
+
+    pub fn allows_empty_cross_enum(self, shapes: &ShapeTable, span: Span) -> bool {
+        if self.is_finite() {
+            return true;
+        }
+        if self.tag() == TAG_LAZY_SET {
+            return match *self.as_lazy_set() {
+                ALazySet::SetPred { base, .. } => base.is_finite_or_empty_cross(shapes),
+                ALazySet::Union(parts) => {
+                    parts.iter().all(|p| p.is_finite_or_empty_cross(shapes))
+                        && (self.count_empty_cross_parts(shapes) >= 2
+                            || parts.iter().any(|p| {
+                                p.allows_empty_cross_enum(shapes, span)
+                                    && !aval_is_empty_stream(*p, shapes, span).unwrap_or(false)
+                            }))
+                }
+                ALazySet::Intersect(parts) => parts
+                    .iter()
+                    .any(|p| p.allows_empty_cross_enum(shapes, span)),
+                ALazySet::Diff(lhs, _) => lhs.allows_empty_cross_enum(shapes, span),
+                ALazySet::Subset(base) => base.allows_empty_cross_enum(shapes, span),
+                ALazySet::FuncSet { domain, codomain } => {
+                    domain.allows_empty_cross_enum(shapes, span)
+                        && codomain.allows_empty_cross_enum(shapes, span)
+                }
+                ALazySet::RecordSet { fields, .. } => fields
+                    .iter()
+                    .all(|&(_, s)| s.allows_empty_cross_enum(shapes, span)),
+                ALazySet::Cross(sets) => {
+                    sets.iter().all(|s| s.allows_empty_cross_enum(shapes, span))
+                }
+                _ => false,
+            };
+        }
+        false
+    }
+
+    fn is_finite_or_empty_cross(self, shapes: &ShapeTable) -> bool {
+        if self.is_finite() || self.is_empty_set_or_empty_cross(shapes) {
+            return true;
+        }
+        if self.tag() == TAG_LAZY_SET {
+            return match *self.as_lazy_set() {
+                ALazySet::Union(parts) => parts.iter().all(|p| p.is_finite_or_empty_cross(shapes)),
+                ALazySet::Intersect(parts) => {
+                    parts.iter().any(|p| p.is_finite_or_empty_cross(shapes))
+                }
+                ALazySet::Diff(lhs, _) | ALazySet::SetPred { base: lhs, .. } => {
+                    lhs.is_finite_or_empty_cross(shapes)
+                }
+                _ => false,
+            };
+        }
+        false
+    }
+
+    fn is_empty_set_or_empty_cross(self, shapes: &ShapeTable) -> bool {
+        self.is_empty_set(shapes)
+            || (self.tag() == TAG_LAZY_SET && lazy_is_empty_cross(self.as_lazy_set(), shapes))
+    }
+
+    fn is_known_nonempty_fast(self, shapes: &ShapeTable) -> bool {
+        match self.tag() {
+            TAG_ATOM_SET | TAG_INT_SET | TAG_STR_SET => self.payload != 0,
+            TAG_INT_RANGE => {
+                let (lo, hi) = self.as_int_range_inline();
+                hi >= lo
+            }
+            TAG_INT_RANGE_BOX => {
+                let (lo, hi) = self.as_int_range_box();
+                hi >= lo
+            }
+            TAG_SET => !self.as_aval_slice().is_empty(),
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::Builtin(_) | ALazySet::Seq(_) | ALazySet::Subset(_) => true,
+                ALazySet::Union(parts) => parts.iter().any(|p| p.is_known_nonempty_fast(shapes)),
+                ALazySet::Cross(parts) => parts.iter().all(|p| p.is_known_nonempty_fast(shapes)),
+                ALazySet::RecordSet { fields, .. } => {
+                    fields.iter().all(|(_, s)| s.is_known_nonempty_fast(shapes))
+                }
+                ALazySet::FuncSet { domain, codomain } => {
+                    domain.is_empty_set(shapes) || codomain.is_known_nonempty_fast(shapes)
+                }
+                ALazySet::Unnorm { items, .. } => !items.is_empty(),
+                ALazySet::SetPred { .. } | ALazySet::Diff(_, _) | ALazySet::Intersect(_) => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn definitely_exceeds_limit(self, limit: usize, shapes: &ShapeTable) -> bool {
+        match self.tag() {
+            TAG_ATOM_SET | TAG_INT_SET | TAG_STR_SET => {
+                (self.payload.count_ones() as usize) > limit
+            }
+            TAG_INT_RANGE => {
+                let (lo, hi) = self.as_int_range_inline();
+                hi >= lo
+                    && (i128::from(hi) - i128::from(lo) + 1)
+                        > i128::try_from(limit).unwrap_or(i128::MAX)
+            }
+            TAG_INT_RANGE_BOX => {
+                let (lo, hi) = self.as_int_range_box();
+                hi >= lo
+                    && (i128::from(hi) - i128::from(lo) + 1)
+                        > i128::try_from(limit).unwrap_or(i128::MAX)
+            }
+            TAG_SET => self.as_aval_slice().len() > limit,
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::Builtin(_) | ALazySet::Seq(_) => true,
+                ALazySet::Subset(base) => {
+                    if !base.is_finite() {
+                        return false;
+                    }
+                    if limit == 0 {
+                        return true;
+                    }
+                    let max_b = (limit as u128).ilog2() as usize;
+                    base.definitely_exceeds_limit(max_b, shapes)
+                }
+                ALazySet::Union(parts) => parts
+                    .iter()
+                    .any(|&p| p.definitely_exceeds_limit(limit, shapes)),
+                ALazySet::Cross(parts) => {
+                    parts.iter().all(|p| p.is_known_nonempty_fast(shapes))
+                        && parts
+                            .iter()
+                            .any(|&p| p.definitely_exceeds_limit(limit, shapes))
+                }
+                ALazySet::RecordSet { fields, .. } => {
+                    fields.iter().all(|(_, s)| s.is_known_nonempty_fast(shapes))
+                        && fields
+                            .iter()
+                            .any(|&(_, s)| s.definitely_exceeds_limit(limit, shapes))
+                }
+                ALazySet::SetPred { .. }
+                | ALazySet::Diff(_, _)
+                | ALazySet::Intersect(_)
+                | ALazySet::FuncSet { .. }
+                | ALazySet::Unnorm { .. } => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Collects up to `max_elems` elements of `self`, returning `Ok(None)` if `self` contains more.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is infinite or not a set.
+    #[allow(clippy::too_many_lines)]
+    pub fn try_collect_bounded_elems(
+        self,
+        max_elems: usize,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Option<Vec<Self>>> {
+        self.ensure_is_set(span)?;
+        if self.is_empty_set_or_empty_cross(shapes) {
+            return Ok(Some(Vec::new()));
+        }
+        if !self.is_finite_or_empty_cross(shapes) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        if self.definitely_exceeds_limit(max_elems, shapes) {
+            return Ok(None);
+        }
+        if !self.exceeds_enum_limit(shapes, bump, span)? {
+            let elems = self.enumerate_slice(shapes, bump, span)?;
+            return Ok((elems.len() <= max_elems).then(|| elems.to_vec()));
+        }
+        if self.tag() == TAG_LAZY_SET {
+            match *self.as_lazy_set() {
+                ALazySet::Cross(sets) => {
+                    if sets.is_empty() {
+                        return Ok(if max_elems >= 1 {
+                            Some(vec![Self::empty_seq()])
+                        } else {
+                            None
+                        });
+                    }
+                    let mut comp_elems: Vec<Vec<Self>> = Vec::with_capacity(sets.len());
+                    for (idx, &s) in sets.iter().enumerate() {
+                        let Some(elems) =
+                            s.try_collect_bounded_elems(max_elems, shapes, bump, span)?
+                        else {
+                            for &rem in &sets[idx + 1..] {
+                                if Self::set_is_empty_stream(rem, shapes, bump, span)? {
+                                    return Ok(Some(Vec::new()));
+                                }
+                            }
+                            return Ok(None);
+                        };
+                        if elems.is_empty() {
+                            return Ok(Some(Vec::new()));
+                        }
+                        comp_elems.push(elems);
+                    }
+                    let mut prod = 1usize;
+                    for ce in &comp_elems {
+                        let Some(next) = prod.checked_mul(ce.len()) else {
+                            return Ok(None);
+                        };
+                        if next > max_elems {
+                            return Ok(None);
+                        }
+                        prod = next;
+                    }
+                    let mut acc: Vec<Vec<Self>> = vec![Vec::with_capacity(sets.len())];
+                    for elems in comp_elems {
+                        let mut next = Vec::with_capacity(acc.len().saturating_mul(elems.len()));
+                        for prefix in &acc {
+                            for &elem in &elems {
+                                let mut row = prefix.clone();
+                                row.push(elem);
+                                next.push(row);
+                            }
+                        }
+                        acc = next;
+                    }
+                    let mut out = BumpVec::with_capacity(bump, acc.len());
+                    for row in acc {
+                        out.push(Self::make_seq(&row, bump));
+                    }
+                    sort_dedup_bump_vec(&mut out, shapes);
+                    let slice = out.as_mut_slice();
+                    return Ok((slice.len() <= max_elems).then(|| slice.to_vec()));
+                }
+                ALazySet::RecordSet { shape, fields } => {
+                    if fields.is_empty() {
+                        return Ok(if max_elems >= 1 {
+                            Some(vec![Self::empty_seq()])
+                        } else {
+                            None
+                        });
+                    }
+                    let mut comp_elems: Vec<Vec<Self>> = Vec::with_capacity(fields.len());
+                    for (idx, &(_, s)) in fields.iter().enumerate() {
+                        let Some(elems) =
+                            s.try_collect_bounded_elems(max_elems, shapes, bump, span)?
+                        else {
+                            for &(_, rem) in &fields[idx + 1..] {
+                                if Self::set_is_empty_stream(rem, shapes, bump, span)? {
+                                    return Ok(Some(Vec::new()));
+                                }
+                            }
+                            return Ok(None);
+                        };
+                        if elems.is_empty() {
+                            return Ok(Some(Vec::new()));
+                        }
+                        comp_elems.push(elems);
+                    }
+                    let mut prod = 1usize;
+                    for ce in &comp_elems {
+                        let Some(next) = prod.checked_mul(ce.len()) else {
+                            return Ok(None);
+                        };
+                        if next > max_elems {
+                            return Ok(None);
+                        }
+                        prod = next;
+                    }
+                    let sid = shape.unwrap_or_else(|| resolve_record_shape(fields, shapes));
+                    let k = fields.len();
+                    let mut sorted_indices: Vec<usize> = (0..k).collect();
+                    sorted_indices.sort_by_key(|&i| fields[i].0);
+                    let mut inv_perm = vec![0usize; k];
+                    for (dst, &src) in sorted_indices.iter().enumerate() {
+                        inv_perm[src] = dst;
+                    }
+                    let mut acc: Vec<Vec<Self>> = vec![vec![Self::bool_val(false); k]];
+                    for (src_idx, elems) in comp_elems.iter().enumerate() {
+                        let dst_idx = inv_perm[src_idx];
+                        let mut next = Vec::with_capacity(acc.len().saturating_mul(elems.len()));
+                        for prefix in &acc {
+                            for &elem in elems {
+                                let mut row = prefix.clone();
+                                row[dst_idx] = elem;
+                                next.push(row);
+                            }
+                        }
+                        acc = next;
+                    }
+                    let mut out = BumpVec::with_capacity(bump, acc.len());
+                    for row in acc {
+                        let vals = bump.alloc_slice_copy(&row);
+                        out.push(Self::make_record_with_shape(sid, vals, bump));
+                    }
+                    sort_dedup_bump_vec(&mut out, shapes);
+                    let slice = out.as_mut_slice();
+                    return Ok((slice.len() <= max_elems).then(|| slice.to_vec()));
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        let mut exceeded = false;
+        Self::for_each_set_pred_base_elem(self, shapes, bump, span, &mut |elem| {
+            if out.len() >= max_elems {
+                exceeded = true;
+                return Ok(false);
+            }
+            out.push(elem);
+            Ok(true)
+        })?;
+        if exceeded { Ok(None) } else { Ok(Some(out)) }
+    }
+
+    fn set_is_empty_stream(
+        set: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<bool> {
+        set.ensure_is_set(span)?;
+        if !set.is_finite_or_empty_cross(shapes) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        if set.is_empty_set(shapes) {
+            return Ok(true);
+        }
+        if set.tag() == TAG_LAZY_SET {
+            match *set.as_lazy_set() {
+                ALazySet::Subset(base) => {
+                    base.ensure_is_set(span)?;
+                    if !base.allows_empty_cross_enum(shapes, span) {
+                        return Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
+                            },
+                            span,
+                        ));
+                    }
+                    return Ok(false);
+                }
+                ALazySet::FuncSet { domain, codomain } => {
+                    domain.ensure_is_set(span)?;
+                    codomain.ensure_is_set(span)?;
+                    if !domain.is_finite_or_empty_cross(shapes)
+                        || !codomain.is_finite_or_empty_cross(shapes)
+                    {
+                        return Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Attempted to enumerate function set over infinite set"
+                                    .to_owned(),
+                            },
+                            span,
+                        ));
+                    }
+                    if Self::set_is_empty_stream(domain, shapes, bump, span)? {
+                        return Ok(false);
+                    }
+                    return Self::set_is_empty_stream(codomain, shapes, bump, span);
+                }
+                ALazySet::RecordSet { fields, .. } => {
+                    let mut any_empty = false;
+                    for &(_, fset) in fields {
+                        if Self::set_is_empty_stream(fset, shapes, bump, span)? {
+                            any_empty = true;
+                        }
+                    }
+                    return Ok(any_empty);
+                }
+                ALazySet::Cross(sets) => {
+                    if lazy_is_empty_cross(set.as_lazy_set(), shapes) {
+                        return Ok(true);
+                    }
+                    let mut any_empty = false;
+                    for &s in sets {
+                        if Self::set_is_empty_stream(s, shapes, bump, span)? {
+                            any_empty = true;
+                        }
+                    }
+                    return Ok(any_empty);
+                }
+                _ => {}
+            }
+        }
+        let mut empty = true;
+        Self::for_each_set_pred_base_elem(set, shapes, bump, span, &mut |_| {
+            empty = false;
+            Ok(false)
+        })?;
+        Ok(empty)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn for_each_set_pred_base_elem(
+        base: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(Self) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        if base.tag() == TAG_LAZY_SET {
+            match *base.as_lazy_set() {
+                ALazySet::Subset(sub_base) => {
+                    return Self::for_each_subset_elems(
+                        sub_base,
+                        usize::MAX,
+                        shapes,
+                        bump,
+                        span,
+                        f,
+                    );
+                }
+                ALazySet::Union(parts) => {
+                    for &p in parts {
+                        p.ensure_is_set(span)?;
+                    }
+                    if !parts.iter().all(|p| p.is_finite_or_empty_cross(shapes)) {
+                        return Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Attempted to enumerate infinite set".to_owned(),
+                            },
+                            span,
+                        ));
+                    }
+                    for (i, &part) in parts.iter().enumerate() {
+                        if part.is_empty_set_or_empty_cross(shapes) {
+                            continue;
+                        }
+                        let has_non_empty_prev = parts[..i]
+                            .iter()
+                            .any(|prev| !prev.is_empty_set_or_empty_cross(shapes));
+                        let cont = if has_non_empty_prev {
+                            Self::for_each_set_pred_base_elem(
+                                part,
+                                shapes,
+                                bump,
+                                span,
+                                &mut |cand| {
+                                    for &prev in &parts[..i] {
+                                        if !prev.is_empty_set_or_empty_cross(shapes)
+                                            && prev.contains_expr(cand, shapes, bump, span)?
+                                        {
+                                            return Ok(true);
+                                        }
+                                    }
+                                    f(cand)
+                                },
+                            )?
+                        } else {
+                            Self::for_each_set_pred_base_elem(part, shapes, bump, span, f)?
+                        };
+                        if !cont {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                ALazySet::Diff(lhs, rhs) => {
+                    if is_known_empty_diff(lhs, rhs, shapes, bump, span, true)? {
+                        return Ok(true);
+                    }
+                    if !lhs.is_finite() {
+                        return Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Attempted to enumerate infinite set".to_owned(),
+                            },
+                            span,
+                        ));
+                    }
+                    return Self::for_each_set_pred_base_elem(
+                        lhs,
+                        shapes,
+                        bump,
+                        span,
+                        &mut |cand| {
+                            if rhs.contains_expr(cand, shapes, bump, span)? {
+                                Ok(true)
+                            } else {
+                                f(cand)
+                            }
+                        },
+                    );
+                }
+                ALazySet::Intersect(parts) => {
+                    if parts.iter().any(|p| {
+                        p.tag() == TAG_LAZY_SET && lazy_is_empty_cross(p.as_lazy_set(), shapes)
+                    }) {
+                        return Ok(true);
+                    }
+                    let Some(idx) = parts
+                        .iter()
+                        .position(|p| {
+                            p.is_finite()
+                                && !p.exceeds_enum_limit(shapes, bump, span).unwrap_or(true)
+                        })
+                        .or_else(|| parts.iter().position(|p| p.is_finite()))
+                    else {
+                        return Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Cannot enumerate intersection of infinite sets"
+                                    .to_owned(),
+                            },
+                            span,
+                        ));
+                    };
+                    return Self::for_each_set_pred_base_elem(
+                        parts[idx],
+                        shapes,
+                        bump,
+                        span,
+                        &mut |cand| {
+                            for (j, &p) in parts.iter().enumerate() {
+                                if j != idx && !p.contains_expr(cand, shapes, bump, span)? {
+                                    return Ok(true);
+                                }
+                            }
+                            f(cand)
+                        },
+                    );
+                }
+                ALazySet::SetPred { base: inner, pred } => {
+                    if !inner.is_finite_or_empty_cross(shapes) {
+                        return Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Attempted to enumerate infinite set filter".to_owned(),
+                            },
+                            span,
+                        ));
+                    }
+                    if inner.is_empty_set_or_empty_cross(shapes) {
+                        return Ok(true);
+                    }
+                    // SAFETY: `pred` lives for `'a`.
+                    let pred_ref = unsafe { &*pred };
+                    if let Some(res) = pred_ref.const_pred_result(span) {
+                        if !res? {
+                            return Ok(true);
+                        }
+                        return Self::for_each_set_pred_base_elem(inner, shapes, bump, span, f);
+                    }
+                    return Self::for_each_set_pred_base_elem(
+                        inner,
+                        shapes,
+                        bump,
+                        span,
+                        &mut |cand| {
+                            let cv = cand.to_value(shapes);
+                            if pred_ref.pred_holds(&cv, span)? {
+                                f(cand)
+                            } else {
+                                Ok(true)
+                            }
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        base.for_each_elem(shapes, bump, span, f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_subset_k_rec(
+        elems: &[Self],
+        start: usize,
+        remaining: usize,
+        cur: &mut Vec<Self>,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(Self) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        if remaining == 0 {
+            let s = if cur.is_empty() {
+                Self::empty_set()
+            } else {
+                Self::make_set(cur, shapes, bump, span)?
+            };
+            return f(s);
+        }
+        let end = elems.len().saturating_sub(remaining);
+        for i in start..=end {
+            cur.push(elems[i]);
+            let cont =
+                Self::stream_subset_k_rec(elems, i + 1, remaining - 1, cur, shapes, bump, span, f)?;
+            cur.pop();
+            if !cont {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn emit_subset_from_elems(
+        elems: &[Self],
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(Self) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        if elems.len() <= 20 {
+            let count = 1u64 << elems.len();
+            if elems.iter().all(|e| e.tag() == TAG_INT && e.payload < 64) {
+                let mut bit_masks = [0u64; 64];
+                for (bit, &el) in elems.iter().enumerate() {
+                    bit_masks[bit] = 1u64 << el.payload;
+                }
+                for mask in 0..count {
+                    let mut int_mask = 0u64;
+                    for (bit, bmask) in bit_masks.iter().enumerate().take(elems.len()) {
+                        if (mask & (1u64 << bit)) != 0 {
+                            int_mask |= *bmask;
+                        }
+                    }
+                    let s = if int_mask == 0 {
+                        Self::empty_set()
+                    } else {
+                        Self::int_set(int_mask)
+                    };
+                    if !f(s)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            if elems.iter().all(|e| e.tag() == TAG_ATOM && e.aux() < 64) {
+                let mut bit_masks = [0u64; 64];
+                for (bit, &el) in elems.iter().enumerate() {
+                    bit_masks[bit] = 1u64 << el.aux();
+                }
+                for mask in 0..count {
+                    let mut atom_mask = 0u64;
+                    for (bit, bmask) in bit_masks.iter().enumerate().take(elems.len()) {
+                        if (mask & (1u64 << bit)) != 0 {
+                            atom_mask |= *bmask;
+                        }
+                    }
+                    if !f(Self::atom_set(atom_mask))? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            if elems.iter().all(|e| e.tag() == TAG_STR && e.aux() < 64) {
+                let mut bit_masks = [0u64; 64];
+                for (bit, &el) in elems.iter().enumerate() {
+                    bit_masks[bit] = 1u64 << el.aux();
+                }
+                for mask in 0..count {
+                    let mut str_mask = 0u64;
+                    for (bit, bmask) in bit_masks.iter().enumerate().take(elems.len()) {
+                        if (mask & (1u64 << bit)) != 0 {
+                            str_mask |= *bmask;
+                        }
+                    }
+                    let s = if str_mask == 0 {
+                        Self::empty_set()
+                    } else {
+                        Self::str_set(str_mask)
+                    };
+                    if !f(s)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            let mut sub = Vec::with_capacity(elems.len());
+            for mask in 0..count {
+                sub.clear();
+                for (bit, &el) in elems.iter().enumerate() {
+                    if (mask & (1u64 << bit)) != 0 {
+                        sub.push(el);
+                    }
+                }
+                let s = Self::make_set(&sub, shapes, bump, span)?;
+                if !f(s)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let mut cur = Vec::with_capacity(elems.len());
+        for k in 0..=elems.len() {
+            if !Self::stream_subset_k_rec(elems, 0, k, &mut cur, shapes, bump, span, f)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn for_each_subset_elems_scoped(
+        base: Self,
+        max_elems: usize,
+        shapes: &ShapeTable,
+        outer_bump: &'a Bump,
+        iter_bump: &mut Bump,
+        span: Span,
+        f: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        if !base.allows_empty_cross_enum(shapes, span) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        if base.exceeds_enum_limit(shapes, outer_bump, span)? {
+            if !f(iter_bump, Self::empty_set())? {
+                return Ok(false);
+            }
+            let mut cont = true;
+            base.for_each_elem_scoped_dyn(shapes, outer_bump, span, &mut |eb, el| {
+                let s = AVal::make_set(&[el], shapes, eb, span)?;
+                if !f(eb, s)? {
+                    cont = false;
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            if !cont {
+                return Ok(false);
+            }
+            let max_card = usize::try_from(MAX_LAZY_ENUM_GUARD).unwrap_or(usize::MAX);
+            let Some(elems) = base.try_collect_bounded_elems(max_card, shapes, outer_bump, span)?
+            else {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: format!(
+                            "Attempted to construct a set with too many elements (>{MAX_LAZY_ENUM_GUARD})."
+                        ),
+                    },
+                    span,
+                ));
+            };
+            if elems.len() > max_elems {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: format!(
+                            "SUBSET of set with > {max_elems} elements exceeds enumeration limit"
+                        ),
+                    },
+                    span,
+                ));
+            }
+            let mut cur = Vec::with_capacity(elems.len());
+            for k in 2..=elems.len() {
+                #[allow(clippy::too_many_arguments)]
+                fn rec_k<'e>(
+                    elems: &[AVal<'e>],
+                    start: usize,
+                    rem: usize,
+                    cur: &mut Vec<AVal<'e>>,
+                    shapes: &ShapeTable,
+                    ib: &mut Bump,
+                    span: Span,
+                    f: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+                ) -> EvalResult<bool> {
+                    if rem == 0 {
+                        if ib.used_bytes() > 16 * 1024 {
+                            ib.reset();
+                        }
+                        let s = AVal::make_set(cur, shapes, ib, span)?;
+                        return f(ib, s);
+                    }
+                    let end = elems.len().saturating_sub(rem);
+                    for i in start..=end {
+                        cur.push(elems[i]);
+                        let ok = rec_k(elems, i + 1, rem - 1, cur, shapes, ib, span, f)?;
+                        cur.pop();
+                        if !ok {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                if !rec_k(&elems, 0, k, &mut cur, shapes, iter_bump, span, f)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let elems = base.enumerate_slice(shapes, outer_bump, span)?;
+        if elems.len() > max_elems {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: format!(
+                        "SUBSET of set with > {max_elems} elements exceeds enumeration limit"
+                    ),
+                },
+                span,
+            ));
+        }
+        if elems.len() <= 20 {
+            let count = 1u64 << elems.len();
+            if elems.iter().all(|e| e.tag() == TAG_INT && e.payload < 64) {
+                let mut bit_masks = [0u64; 64];
+                for (bit, &el) in elems.iter().enumerate() {
+                    bit_masks[bit] = 1u64 << el.payload;
+                }
+                for mask in 0..count {
+                    if iter_bump.used_bytes() > 16 * 1024 {
+                        iter_bump.reset();
+                    }
+                    let mut int_mask = 0u64;
+                    for (bit, bmask) in bit_masks.iter().enumerate().take(elems.len()) {
+                        if (mask & (1u64 << bit)) != 0 {
+                            int_mask |= *bmask;
+                        }
+                    }
+                    let s = if int_mask == 0 {
+                        Self::empty_set()
+                    } else {
+                        Self::int_set(int_mask)
+                    };
+                    if !f(iter_bump, s)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            if elems.iter().all(|e| e.tag() == TAG_ATOM && e.aux() < 64) {
+                let mut bit_masks = [0u64; 64];
+                for (bit, &el) in elems.iter().enumerate() {
+                    bit_masks[bit] = 1u64 << el.aux();
+                }
+                for mask in 0..count {
+                    if iter_bump.used_bytes() > 16 * 1024 {
+                        iter_bump.reset();
+                    }
+                    let mut atom_mask = 0u64;
+                    for (bit, bmask) in bit_masks.iter().enumerate().take(elems.len()) {
+                        if (mask & (1u64 << bit)) != 0 {
+                            atom_mask |= *bmask;
+                        }
+                    }
+                    if !f(iter_bump, Self::atom_set(atom_mask))? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            if elems.iter().all(|e| e.tag() == TAG_STR && e.aux() < 64) {
+                let mut bit_masks = [0u64; 64];
+                for (bit, &el) in elems.iter().enumerate() {
+                    bit_masks[bit] = 1u64 << el.aux();
+                }
+                for mask in 0..count {
+                    if iter_bump.used_bytes() > 16 * 1024 {
+                        iter_bump.reset();
+                    }
+                    let mut str_mask = 0u64;
+                    for (bit, bmask) in bit_masks.iter().enumerate().take(elems.len()) {
+                        if (mask & (1u64 << bit)) != 0 {
+                            str_mask |= *bmask;
+                        }
+                    }
+                    let s = if str_mask == 0 {
+                        Self::empty_set()
+                    } else {
+                        Self::str_set(str_mask)
+                    };
+                    if !f(iter_bump, s)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            let mut sub = Vec::with_capacity(elems.len());
+            for mask in 0..count {
+                if iter_bump.used_bytes() > 16 * 1024 {
+                    iter_bump.reset();
+                }
+                sub.clear();
+                for (bit, &el) in elems.iter().enumerate() {
+                    if (mask & (1u64 << bit)) != 0 {
+                        sub.push(el);
+                    }
+                }
+                let s = AVal::make_set(&sub, shapes, iter_bump, span)?;
+                if !f(iter_bump, s)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let mut cur = Vec::with_capacity(elems.len());
+        for k in 0..=elems.len() {
+            #[allow(clippy::too_many_arguments)]
+            fn rec_k<'e>(
+                elems: &[AVal<'e>],
+                start: usize,
+                rem: usize,
+                cur: &mut Vec<AVal<'e>>,
+                shapes: &ShapeTable,
+                ib: &mut Bump,
+                span: Span,
+                f: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+            ) -> EvalResult<bool> {
+                if rem == 0 {
+                    if ib.used_bytes() > 16 * 1024 {
+                        ib.reset();
+                    }
+                    let s = if cur.is_empty() {
+                        AVal::empty_set()
+                    } else {
+                        AVal::make_set(cur, shapes, ib, span)?
+                    };
+                    return f(ib, s);
+                }
+                let end = elems.len().saturating_sub(rem);
+                for i in start..=end {
+                    cur.push(elems[i]);
+                    let ok = rec_k(elems, i + 1, rem - 1, cur, shapes, ib, span, f)?;
+                    cur.pop();
+                    if !ok {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            if !rec_k(elems, 0, k, &mut cur, shapes, iter_bump, span, f)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn for_each_subset_elems(
+        base: Self,
+        max_elems: usize,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+        f: &mut dyn FnMut(Self) -> EvalResult<bool>,
+    ) -> EvalResult<bool> {
+        if !base.allows_empty_cross_enum(shapes, span) {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
+                },
+                span,
+            ));
+        }
+        if base.exceeds_enum_limit(shapes, bump, span)? {
+            if !f(Self::empty_set())? {
+                return Ok(false);
+            }
+            let mut cont = true;
+            base.for_each_elem(shapes, bump, span, |el| {
+                let s = Self::make_set(&[el], shapes, bump, span)?;
+                if !f(s)? {
+                    cont = false;
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            if !cont {
+                return Ok(false);
+            }
+            let max_card = usize::try_from(MAX_LAZY_ENUM_GUARD).unwrap_or(usize::MAX);
+            let Some(elems) = base.try_collect_bounded_elems(max_card, shapes, bump, span)? else {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: format!(
+                            "Attempted to construct a set with too many elements (>{MAX_LAZY_ENUM_GUARD})."
+                        ),
+                    },
+                    span,
+                ));
+            };
+            if elems.len() > max_elems {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: format!(
+                            "SUBSET of set with > {max_elems} elements exceeds enumeration limit"
+                        ),
+                    },
+                    span,
+                ));
+            }
+            let mut cur = Vec::with_capacity(elems.len());
+            for k in 2..=elems.len() {
+                if !Self::stream_subset_k_rec(&elems, 0, k, &mut cur, shapes, bump, span, f)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let elems = base.enumerate_slice(shapes, bump, span)?;
+        if elems.len() > max_elems {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: format!(
+                        "SUBSET of set with > {max_elems} elements exceeds enumeration limit"
+                    ),
+                },
+                span,
+            ));
+        }
+        Self::emit_subset_from_elems(elems, shapes, bump, span, f)
     }
 
     /// Evaluates `DOMAIN self` without extra sorting where already canonical.
@@ -4758,12 +12277,12 @@ impl<'a> AVal<'a> {
             TAG_RECORD => {
                 let sid = ShapeId(self.aux());
                 if let Some(mask) = shapes.static_str_set_mask(sid) {
-                    return Ok(Self::str_set(mask));
+                    return Ok(Self::str_set_unnorm(mask));
                 }
                 if let Some(fields) = shapes.static_fields(sid) {
                     let items = bump
                         .alloc_from_iter_len(fields.len(), fields.iter().map(|&f| Self::str_id(f)));
-                    return Ok(Self::set_raw(items, bump.is_immortal()));
+                    return Self::make_set_enum(items, shapes, bump, span);
                 }
                 shapes.with_fields(sid, |fields| {
                     if fields.iter().all(|f| f.0 < 64) {
@@ -4771,17 +12290,32 @@ impl<'a> AVal<'a> {
                         for &f in fields {
                             mask |= 1u64 << f.0;
                         }
-                        return Ok(Self::str_set(mask));
+                        return Ok(Self::str_set_unnorm(mask));
                     }
                     let items = bump
                         .alloc_from_iter_len(fields.len(), fields.iter().map(|&f| Self::str_id(f)));
-                    Ok(Self::set_raw(items, bump.is_immortal()))
+                    Self::make_set_enum(items, shapes, bump, span)
                 })
             }
             TAG_FUNC => {
                 let entries = self.as_func_entries();
+                if Self::func_entries_have_str_and_seq(entries) {
+                    return Err(err_type_static(
+                        "Attempted to compare string with non-string.",
+                        span,
+                    ));
+                }
+                Self::ensure_sorted_func_keys_expr_comparable(entries, shapes, span)?;
                 let keys = bump.alloc_from_iter_len(entries.len(), entries.iter().map(|(k, _)| *k));
-                Ok(Self::canonicalize_sorted_unique_set(keys, bump))
+                if keys.iter().any(|&k| matches!(k.tag(), TAG_STR | TAG_SEQ)) {
+                    Self::make_set_enum(keys, shapes, bump, span)
+                } else {
+                    Ok(Self::canonicalize_sorted_unique_set(keys, bump))
+                }
+            }
+            TAG_LAZY_FUNC => {
+                let dom = self.to_value(shapes).domain(span)?;
+                Self::from_value(&dom, shapes, bump)
             }
             _ => Err(err_type_static(
                 "DOMAIN applied to non-function value",
@@ -4859,6 +12393,13 @@ impl<'a> AVal<'a> {
             }
             TAG_FUNC => {
                 let entries = self.as_func_entries();
+                if key.tag() == TAG_SEQ && entries.iter().any(|(k, _)| k.tag() == TAG_STR) {
+                    return Err(err_type_static(
+                        "Attempted to check equality of string with non-string.",
+                        span,
+                    )
+                    .with_next_spec_eval());
+                }
                 if !key.has_lazy_set() && !self.has_lazy_set() {
                     if entries.len() <= 6 {
                         Ok(func_linear_find(entries, key, shapes).is_some())
@@ -4871,6 +12412,198 @@ impl<'a> AVal<'a> {
                     Ok(func_find_lazy_idx(entries, key, shapes, span)?.is_some())
                 }
             }
+            TAG_LAZY_FUNC => self
+                .as_lazy_func()
+                .eval
+                .domain()
+                .contains(&key.to_value(shapes), span),
+            _ => Err(err_type_static(
+                "DOMAIN applied to non-function value",
+                span,
+            )),
+        }
+    }
+
+    /// Evaluates TLA+ `key \in DOMAIN self` with TLC type-comparability enforcement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is not a function or types are incompatible.
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    pub fn domain_contains_expr(
+        self,
+        key: Self,
+        shapes: &ShapeTable,
+        span: Span,
+    ) -> EvalResult<bool> {
+        match self.tag() {
+            TAG_SEQ => {
+                let len = self.len();
+                if len == 0 {
+                    if key.has_lazy_set() {
+                        key.check_set_preds_in_val(shapes, span)?;
+                    }
+                    return Ok(false);
+                }
+                if key.tag() == TAG_INT {
+                    let idx = key.payload.cast_signed();
+                    let len = i64::try_from(len).unwrap_or(i64::MAX);
+                    return Ok(idx >= 1 && idx <= len);
+                }
+                if matches!(key.tag(), TAG_ATOM | TAG_REAL_BOX | TAG_INFINITY) {
+                    return Ok(false);
+                }
+                Self::check_mismatched_lazy_key(key, true, shapes, span)?;
+                Err(err_type_static(
+                    "Attempted to compare values of incompatible types in \\in.",
+                    span,
+                ))
+            }
+            TAG_DENSE_ATOM_FUNC => {
+                let len = self.len();
+                if key.tag() != TAG_ATOM {
+                    if key.has_lazy_set() {
+                        if len > 0 {
+                            key.reject_infinite_lazy_elem(shapes, span)?;
+                            key.check_atom_eq_lazy(shapes, span)?;
+                        } else {
+                            key.check_set_preds_in_val(shapes, span)?;
+                        }
+                    }
+                    return Ok(false);
+                }
+                Ok(usize::from(key.aux().wrapping_sub(self.aux())) < len)
+            }
+            TAG_SPARSE_ATOM_FUNC => {
+                let entries = self.as_sparse_atom_entries();
+                if key.tag() != TAG_ATOM {
+                    if key.has_lazy_set() {
+                        if entries.is_empty() {
+                            key.check_set_preds_in_val(shapes, span)?;
+                        } else {
+                            key.reject_infinite_lazy_elem(shapes, span)?;
+                            key.check_atom_eq_lazy(shapes, span)?;
+                        }
+                    }
+                    return Ok(false);
+                }
+                let aid = AtomId(key.aux());
+                if entries.len() <= 8 {
+                    Ok(entries.iter().any(|(k, _)| *k == aid))
+                } else {
+                    Ok(entries.binary_search_by_key(&aid, |(k, _)| *k).is_ok())
+                }
+            }
+            TAG_DENSE_INT_FUNC => {
+                let df = self.as_dense_int_func();
+                if df.vals.is_empty() {
+                    if key.has_lazy_set() {
+                        key.check_set_preds_in_val(shapes, span)?;
+                    }
+                    return Ok(false);
+                }
+                if key.tag() == TAG_INT {
+                    let k = key.payload.cast_signed();
+                    return Ok(k
+                        .checked_sub(df.base)
+                        .and_then(|d| usize::try_from(d).ok())
+                        .is_some_and(|off| off < df.vals.len()));
+                }
+                if matches!(key.tag(), TAG_ATOM | TAG_REAL_BOX | TAG_INFINITY) {
+                    return Ok(false);
+                }
+                Self::check_mismatched_lazy_key(key, true, shapes, span)?;
+                Err(err_type_static(
+                    "Attempted to compare values of incompatible types in \\in.",
+                    span,
+                ))
+            }
+            TAG_RECORD => {
+                if self.as_aval_slice().is_empty() {
+                    if key.has_lazy_set() {
+                        key.check_set_preds_in_val(shapes, span)?;
+                    }
+                    return Ok(false);
+                }
+                if key.tag() == TAG_STR {
+                    let sid = ShapeId(self.aux());
+                    let fid = StrId(key.aux());
+                    if let Some(mask) = shapes.static_str_set_mask(sid) {
+                        return Ok(fid.0 < 64 && ((mask >> fid.0) & 1) != 0);
+                    }
+                    return Ok(shapes.field_offset(sid, fid).is_some());
+                }
+                if key.tag() == TAG_ATOM {
+                    return Ok(false);
+                }
+                Self::check_mismatched_lazy_key(key, true, shapes, span)?;
+                Err(err_type_static(
+                    "Attempted to compare values of incompatible types in \\in.",
+                    span,
+                ))
+            }
+            TAG_FUNC => {
+                let entries = self.as_func_entries();
+                if entries.is_empty() {
+                    if key.has_lazy_set() {
+                        key.check_set_preds_in_val(shapes, span)?;
+                    }
+                    return Ok(false);
+                }
+                if !self.has_lazy_set() {
+                    Self::ensure_sorted_func_keys_expr_comparable(entries, shapes, span)?;
+                }
+                if key.tag() == TAG_ATOM && !self.has_lazy_set() {
+                    if entries.len() <= 6 {
+                        return Ok(func_linear_find(entries, key, shapes).is_some());
+                    }
+                    return Ok(entries
+                        .binary_search_by(|(k, _)| k.cmp_val(key, shapes))
+                        .is_ok());
+                }
+                let mixed_seq =
+                    key.tag() == TAG_SEQ && Self::func_entries_have_str_and_seq(entries);
+                if entries.len() <= 16 || key.has_lazy_set() || self.has_lazy_set() || mixed_seq {
+                    for (i, &(k, _)) in entries.iter().enumerate() {
+                        let matched = if mixed_seq && k.tag() == TAG_STR {
+                            key.tla_expr_eq(k, shapes, span)?
+                        } else {
+                            k.tla_expr_eq(key, shapes, span)?
+                        };
+                        if matched {
+                            if key.has_lazy_set() || self.has_lazy_set() {
+                                for &(kj, _) in &entries[i + 1..] {
+                                    if !kj.aval_pair_needs_defer(key, shapes, span) {
+                                        kj.check_set_preds_in_val(shapes, span)?;
+                                    }
+                                }
+                            }
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                if entries
+                    .binary_search_by(|(k, _)| k.cmp_val(key, shapes))
+                    .is_ok()
+                {
+                    return Ok(true);
+                }
+                if Self::is_uniform_flat_scalar_func_keys(entries) {
+                    let _ = entries[0].0.tla_expr_eq(key, shapes, span)?;
+                } else {
+                    for &(k, _) in entries {
+                        let _ = k.tla_expr_eq(key, shapes, span)?;
+                    }
+                }
+                Ok(false)
+            }
+            TAG_LAZY_FUNC => self
+                .as_lazy_func()
+                .eval
+                .domain()
+                .contains_expr(&key.to_value(shapes), span),
             _ => Err(err_type_static(
                 "DOMAIN applied to non-function value",
                 span,
@@ -4893,6 +12626,7 @@ impl<'a> AVal<'a> {
                 | TAG_SPARSE_ATOM_FUNC
                 | TAG_DENSE_INT_FUNC
                 | TAG_FUNC
+                | TAG_LAZY_FUNC
         ) {
             Ok(())
         } else {
@@ -4912,10 +12646,11 @@ impl<'a> AVal<'a> {
     pub fn for_each_domain_key(
         self,
         shapes: &ShapeTable,
+        bump: &'a Bump,
         span: Span,
         mut f: impl FnMut(Self) -> EvalResult<bool>,
     ) -> EvalResult<bool> {
-        self.for_each_entry(shapes, span, |k, _| f(k))
+        self.for_each_entry(shapes, bump, span, |k, _| f(k))
     }
 
     /// Streams deduplicated keys of `DOMAIN self \cup DOMAIN other` without materializing either set.
@@ -4928,16 +12663,17 @@ impl<'a> AVal<'a> {
         self,
         other: Self,
         shapes: &ShapeTable,
+        bump: &'a Bump,
         span_self: Span,
         span_other: Span,
         mut f: impl FnMut(Self) -> EvalResult<bool>,
     ) -> EvalResult<bool> {
         self.ensure_is_function(span_self)?;
         other.ensure_is_function(span_other)?;
-        if !self.for_each_domain_key(shapes, span_self, &mut f)? {
+        if !self.for_each_domain_key(shapes, bump, span_self, &mut f)? {
             return Ok(false);
         }
-        other.for_each_domain_key(shapes, span_other, |k| {
+        other.for_each_domain_key(shapes, bump, span_other, |k| {
             if self.domain_contains(k, shapes, span_self)? {
                 Ok(true)
             } else {
@@ -4956,6 +12692,7 @@ impl<'a> AVal<'a> {
         self,
         other: Self,
         shapes: &ShapeTable,
+        bump: &'a Bump,
         span_self: Span,
         span_other: Span,
     ) -> EvalResult<bool> {
@@ -4966,8 +12703,34 @@ impl<'a> AVal<'a> {
         {
             return Ok(true);
         }
-        self.for_each_domain_key(shapes, span_self, |k| {
+        self.for_each_domain_key(shapes, bump, span_self, |k| {
             other.domain_contains(k, shapes, span_other)
+        })
+    }
+
+    /// TLA+ expression `DOMAIN self \subseteq DOMAIN other` enforcing type comparability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if operands are not functions or keys have incompatible types.
+    #[inline]
+    pub fn is_domain_subset_of_expr(
+        self,
+        other: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span_self: Span,
+        span_other: Span,
+    ) -> EvalResult<bool> {
+        self.ensure_is_function(span_self)?;
+        other.ensure_is_function(span_other)?;
+        if self.bitwise_eq(other)
+            || (self.tag() == TAG_RECORD && other.tag() == TAG_RECORD && self.aux() == other.aux())
+        {
+            return Ok(true);
+        }
+        self.for_each_domain_key(shapes, bump, span_self, |k| {
+            other.domain_contains_expr(k, shapes, span_other)
         })
     }
 
@@ -4985,6 +12748,7 @@ impl<'a> AVal<'a> {
     pub fn for_each_entry(
         self,
         shapes: &ShapeTable,
+        bump: &'a Bump,
         span: Span,
         mut f: impl FnMut(Self, Self) -> EvalResult<bool>,
     ) -> EvalResult<bool> {
@@ -4996,7 +12760,7 @@ impl<'a> AVal<'a> {
             }
             return Ok(true);
         }
-        self.for_each_entry_slow(shapes, span, &mut f)
+        self.for_each_entry_slow(shapes, bump, span, &mut f)
     }
 
     #[cold]
@@ -5004,6 +12768,7 @@ impl<'a> AVal<'a> {
     fn for_each_entry_slow(
         self,
         shapes: &ShapeTable,
+        bump: &'a Bump,
         span: Span,
         f: &mut dyn FnMut(Self, Self) -> EvalResult<bool>,
     ) -> EvalResult<bool> {
@@ -5018,6 +12783,19 @@ impl<'a> AVal<'a> {
                 }
             }
             return Ok(true);
+        }
+        if self.tag() == TAG_LAZY_FUNC {
+            let canon = self.to_value(shapes).to_canonical_func(span)?;
+            let av = Self::from_value(&canon, shapes, bump)?;
+            if let Some(mut iter) = AValEntryIter::from_val(av, shapes) {
+                while let Some((k, v)) = iter.next() {
+                    if !f(k, v)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            return av.for_each_entry_slow(shapes, bump, span, f);
         }
         Err(err_type_static(
             "DOMAIN applied to non-function value",
@@ -5138,6 +12916,665 @@ impl<'a> AVal<'a> {
         Ok(Self::from_seq_slice(new_slice, bump.is_immortal()))
     }
 
+    /// Evaluates `Len(self)` on a sequence or string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::TypeError`] if `self` is neither sequence nor string.
+    #[inline]
+    pub fn str_or_seq_len(
+        self,
+        intern: &crate::intern::InternTable,
+        span: Span,
+    ) -> EvalResult<i64> {
+        match self.tag() {
+            TAG_SEQ => Ok(i64::try_from(self.len()).unwrap_or(i64::MAX)),
+            TAG_FUNC if self.len() == 0 => Ok(0),
+            TAG_STR => {
+                let len = intern.str_utf16_len(StrId(self.aux()));
+                Ok(i64::try_from(len).unwrap_or(i64::MAX))
+            }
+            _ => Err(err_type_static("Len requires a sequence or string", span)),
+        }
+    }
+
+    /// Evaluates `self \o other` on sequences or strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::TypeError`] if types are invalid or mismatched.
+    #[inline]
+    pub fn str_or_seq_concat(
+        self,
+        other: Self,
+        bump: &'a Bump,
+        intern: &crate::intern::InternTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        if self.tag() == TAG_STR && other.tag() == TAG_STR {
+            let sa = StrId(self.aux());
+            let sb = StrId(other.aux());
+            if intern.has_unpaired_surrogate(sa) || intern.has_unpaired_surrogate(sb) {
+                let mut combined = intern.get_str_utf16(sa);
+                combined.extend(intern.get_str_utf16(sb));
+                return Ok(Self::str_id(intern.intern_utf16_raw(&combined)));
+            }
+            let a = intern.get_str(sa);
+            let b = intern.get_str(sb);
+            let mut combined = String::with_capacity(a.len() + b.len());
+            combined.push_str(&a);
+            combined.push_str(&b);
+            return Ok(Self::str_id(intern.intern_str(&combined)));
+        }
+        if self.is_seq() && other.is_seq() {
+            return self.seq_concat(other, bump, span);
+        }
+        Err(err_type_static(
+            "Concatenation \\o requires two sequences or two strings",
+            span,
+        ))
+    }
+
+    /// Concatenates a slice of prefix string [`AVal`]s followed by `tail`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::TypeError`] if `tail` or any element of `parts` is not a string.
+    pub fn concat_str_avals(
+        parts: &[Self],
+        tail: Self,
+        intern: &crate::intern::InternTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        if tail.tag() != TAG_STR || parts.iter().any(|p| p.tag() != TAG_STR) {
+            return Err(err_type_static(
+                "Concatenation \\o requires two sequences or two strings",
+                span,
+            ));
+        }
+        if parts.is_empty() {
+            return Ok(tail);
+        }
+        let tail_id = StrId(tail.aux());
+        let mut any_surrogate = intern.has_unpaired_surrogate(tail_id);
+        if !any_surrogate {
+            for &p in parts {
+                if intern.has_unpaired_surrogate(StrId(p.aux())) {
+                    any_surrogate = true;
+                    break;
+                }
+            }
+        }
+        if any_surrogate {
+            let mut combined = Vec::new();
+            for &p in parts {
+                combined.extend(intern.get_str_utf16(StrId(p.aux())));
+            }
+            combined.extend(intern.get_str_utf16(tail_id));
+            return Ok(Self::str_id(intern.intern_utf16_raw(&combined)));
+        }
+        let tail_str = intern.get_str(tail_id);
+        let mut total_len = tail_str.len();
+        for &p in parts {
+            total_len = total_len.saturating_add(intern.get_str(StrId(p.aux())).len());
+        }
+        let mut combined = String::with_capacity(total_len);
+        for &p in parts {
+            combined.push_str(&intern.get_str(StrId(p.aux())));
+        }
+        combined.push_str(&tail_str);
+        Ok(Self::str_id(intern.intern_str(&combined)))
+    }
+
+    /// Evaluates `SubSeq(self, m, n)` on sequences or strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if type mismatches or indices are out of bounds.
+    #[inline]
+    pub fn str_or_seq_subseq(
+        self,
+        m: i64,
+        n: i64,
+        intern: &crate::intern::InternTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        if self.tag() == TAG_STR {
+            let units = intern.get_str_utf16(StrId(self.aux()));
+            if m > n {
+                return Ok(Self::str_id(intern.intern_str("")));
+            }
+            if m < 1 {
+                return Err(err_oob(m, units.len(), span));
+            }
+            let Ok(end) = usize::try_from(n) else {
+                return Err(err_oob(n, units.len(), span));
+            };
+            if end > units.len() {
+                return Err(err_oob(n, units.len(), span));
+            }
+            let start = usize::try_from(m - 1).unwrap_or(0);
+            return Ok(Self::str_id(intern.intern_utf16_raw(&units[start..end])));
+        }
+        self.subseq(m, n, span)
+    }
+
+    /// Evaluates `Head(self)` on a sequence or string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if neither sequence/string or empty.
+    #[inline]
+    pub fn str_or_seq_head(
+        self,
+        intern: &crate::intern::InternTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        if self.tag() == TAG_STR {
+            let units = intern.get_str_utf16(StrId(self.aux()));
+            let Some(&first) = units.first() else {
+                return Err(EvalError::new(
+                    EvalErrorKind::IndexOutOfBounds { index: 1, len: 0 },
+                    span,
+                ));
+            };
+            return Ok(Self::str_id(intern.intern_utf16_raw(&[first])));
+        }
+        self.seq_head(span)
+    }
+
+    /// Evaluates `Tail(self)` on a sequence or string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if neither sequence/string or empty.
+    #[inline]
+    pub fn str_or_seq_tail(
+        self,
+        intern: &crate::intern::InternTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        if self.tag() == TAG_STR {
+            let units = intern.get_str_utf16(StrId(self.aux()));
+            if units.is_empty() {
+                return Err(EvalError::new(
+                    EvalErrorKind::EvalFailure {
+                        message: "Tail applied to empty sequence".to_owned(),
+                    },
+                    span,
+                ));
+            }
+            return Ok(Self::str_id(intern.intern_utf16_raw(&units[1..])));
+        }
+        self.seq_tail(span)
+    }
+
+    /// Evaluates `Append(self, elem)` on a sequence or string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::TypeError`] if `self` is not a sequence/string or if
+    /// appending a non-string to a string.
+    #[inline]
+    pub fn str_or_seq_append(
+        self,
+        elem: Self,
+        bump: &'a Bump,
+        intern: &crate::intern::InternTable,
+        span: Span,
+    ) -> EvalResult<Self> {
+        if self.tag() == TAG_STR {
+            if elem.tag() != TAG_STR {
+                return Err(err_type_static(
+                    "Evaluating an expression of the form t \\o s when s is not a string",
+                    span,
+                ));
+            }
+            return self.str_or_seq_concat(elem, bump, intern, span);
+        }
+        self.append(elem, bump, span)
+    }
+
+    /// Returns elements of a sequence or 1-UTF-16-unit strings of a string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::TypeError`] if `self` is neither a sequence nor a string.
+    #[inline]
+    pub fn str_or_seq_elements(
+        self,
+        bump: &'a Bump,
+        intern: &crate::intern::InternTable,
+        span: Span,
+    ) -> EvalResult<&'a [Self]> {
+        if self.tag() == TAG_STR {
+            let units = intern.get_str_utf16(StrId(self.aux()));
+            let slice = bump.alloc_from_iter_len(
+                units.len(),
+                units
+                    .into_iter()
+                    .map(|u| Self::str_id(intern.intern_utf16_raw(&[u]))),
+            );
+            return Ok(slice);
+        }
+        self.as_seq(span)
+    }
+
+    /// If `self` is a string and an active [`InternTable`] is installed, splits it
+    /// into 1-UTF-16-unit string values.
+    #[inline]
+    #[must_use]
+    pub fn try_str_utf16_chars(self) -> Option<Vec<Self>> {
+        if self.tag() != TAG_STR {
+            return None;
+        }
+        let sid = StrId(self.aux());
+        with_active_intern(|intern| {
+            intern
+                .get_str_utf16(sid)
+                .into_iter()
+                .map(|u| Self::str_id(intern.intern_utf16_raw(&[u])))
+                .collect()
+        })
+    }
+
+    /// Computes exact `u128` cardinality without full enumeration for structured finite sets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if non-set, infinite, or cardinality overflows `u128`.
+    #[allow(clippy::too_many_lines)]
+    pub fn exact_cardinality_u128(
+        self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<u128> {
+        let overflow = || {
+            EvalError::new(
+                EvalErrorKind::EvalFailure {
+                    message: "Set cardinality overflows u128".to_owned(),
+                },
+                span,
+            )
+        };
+        match self.tag() {
+            TAG_ATOM_SET | TAG_INT_SET | TAG_STR_SET => Ok(u128::from(self.payload.count_ones())),
+            TAG_INT_RANGE => {
+                let (lo, hi) = self.as_int_range_inline();
+                if hi < lo {
+                    Ok(0)
+                } else {
+                    Ok((i128::from(hi) - i128::from(lo) + 1).cast_unsigned())
+                }
+            }
+            TAG_INT_RANGE_BOX => {
+                let (lo, hi) = self.as_int_range_box();
+                if hi < lo {
+                    Ok(0)
+                } else {
+                    Ok((i128::from(hi) - i128::from(lo) + 1).cast_unsigned())
+                }
+            }
+            TAG_SET => Ok(self.as_aval_slice().len() as u128),
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::Builtin(_) | ALazySet::Seq(_) => Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Cannot compute cardinality of infinite set".to_owned(),
+                    },
+                    span,
+                )),
+                ALazySet::FuncSet { domain, codomain } => {
+                    let cd = domain.exact_cardinality_u128(shapes, bump, span)?;
+                    if cd == 0 {
+                        return Ok(1);
+                    }
+                    let cc = codomain.exact_cardinality_u128(shapes, bump, span)?;
+                    if cc == 0 {
+                        return Ok(0);
+                    }
+                    if cc == 1 {
+                        return Ok(1);
+                    }
+                    let exp = u32::try_from(cd).map_err(|_| overflow())?;
+                    cc.checked_pow(exp).ok_or_else(overflow)
+                }
+                ALazySet::RecordSet { fields, .. } => {
+                    for &(_, fset) in fields {
+                        fset.ensure_is_set(span)?;
+                        if !fset.is_finite() {
+                            return Err(EvalError::new(
+                                EvalErrorKind::InfiniteSet {
+                                    message: "Cannot compute cardinality of infinite set"
+                                        .to_owned(),
+                                },
+                                span,
+                            ));
+                        }
+                    }
+                    for &(_, fset) in fields {
+                        if fset.is_empty_set(shapes)
+                            || (!fset.exceeds_enum_limit(shapes, bump, span)?
+                                && fset.exact_cardinality_u128(shapes, bump, span)? == 0)
+                        {
+                            return Ok(0);
+                        }
+                    }
+                    let mut acc = 1u128;
+                    for &(_, fset) in fields {
+                        let fc = fset.exact_cardinality_u128(shapes, bump, span)?;
+                        acc = acc.checked_mul(fc).ok_or_else(overflow)?;
+                    }
+                    Ok(acc)
+                }
+                ALazySet::Cross(parts) => {
+                    for &p in parts {
+                        p.ensure_is_set(span)?;
+                        if !p.is_finite() {
+                            return Err(EvalError::new(
+                                EvalErrorKind::InfiniteSet {
+                                    message: "Cannot compute cardinality of infinite set"
+                                        .to_owned(),
+                                },
+                                span,
+                            ));
+                        }
+                    }
+                    for &p in parts {
+                        if p.is_empty_set(shapes)
+                            || (!p.exceeds_enum_limit(shapes, bump, span)?
+                                && p.exact_cardinality_u128(shapes, bump, span)? == 0)
+                        {
+                            return Ok(0);
+                        }
+                    }
+                    let mut acc = 1u128;
+                    for &p in parts {
+                        let pc = p.exact_cardinality_u128(shapes, bump, span)?;
+                        acc = acc.checked_mul(pc).ok_or_else(overflow)?;
+                    }
+                    Ok(acc)
+                }
+                ALazySet::Subset(base) => {
+                    let bn = base.exact_cardinality_u128(shapes, bump, span)?;
+                    let shift = u32::try_from(bn)
+                        .ok()
+                        .filter(|&n| n < 128)
+                        .ok_or_else(overflow)?;
+                    Ok(1u128 << shift)
+                }
+                ALazySet::Union(_)
+                | ALazySet::Intersect(_)
+                | ALazySet::Diff(_, _)
+                | ALazySet::SetPred { .. }
+                | ALazySet::Unnorm { .. } => {
+                    Ok(self.enumerate_slice(shapes, bump, span)?.len() as u128)
+                }
+            },
+            _ => Err(err_type_static("Expected a set", span)),
+        }
+    }
+
+    /// Returns the `idx`-th element (`0`-indexed) of a finite set without enumerating the full
+    /// Cartesian/function/subset space.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if not a finite set or `idx >= Cardinality(self)`.
+    #[allow(clippy::too_many_lines)]
+    pub fn ith_element(
+        self,
+        idx: u128,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        let oob = || {
+            EvalError::new(
+                EvalErrorKind::EvalFailure {
+                    message: "Set element index out of bounds".to_owned(),
+                },
+                span,
+            )
+        };
+        let kth_set_bit = |mut mask: u64, mut k: u128| -> Option<u32> {
+            while mask != 0 {
+                let b = mask.trailing_zeros();
+                mask &= mask - 1;
+                if k == 0 {
+                    return Some(b);
+                }
+                k -= 1;
+            }
+            None
+        };
+        match self.tag() {
+            TAG_ATOM_SET => kth_set_bit(self.payload, idx)
+                .and_then(|b| u16::try_from(b).ok())
+                .map(|b| Self::atom(AtomId(b)))
+                .ok_or_else(oob),
+            TAG_INT_SET => kth_set_bit(self.payload, idx)
+                .map(|b| Self::int(i64::from(b)))
+                .ok_or_else(oob),
+            TAG_STR_SET => kth_set_bit(self.payload, idx)
+                .and_then(|b| u16::try_from(b).ok())
+                .map(|b| Self::str_id(StrId(b)))
+                .ok_or_else(oob),
+            TAG_INT_RANGE | TAG_INT_RANGE_BOX => {
+                let (lo, hi) = if self.tag() == TAG_INT_RANGE {
+                    self.as_int_range_inline()
+                } else {
+                    self.as_int_range_box()
+                };
+                if hi < lo {
+                    return Err(oob());
+                }
+                let card = (i128::from(hi) - i128::from(lo) + 1).cast_unsigned();
+                if idx >= card {
+                    return Err(oob());
+                }
+                let v = i128::from(lo) + idx.cast_signed();
+                i64::try_from(v).map(Self::int).map_err(|_| oob())
+            }
+            TAG_SET => {
+                let slice = self.as_aval_slice();
+                let i = usize::try_from(idx).map_err(|_| oob())?;
+                slice.get(i).copied().ok_or_else(oob)
+            }
+            TAG_LAZY_SET => match *self.as_lazy_set() {
+                ALazySet::Builtin(_) | ALazySet::Seq(_) => Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Cannot index into infinite set".to_owned(),
+                    },
+                    span,
+                )),
+                ALazySet::FuncSet { domain, codomain } => {
+                    let dom = domain.enumerate_slice(shapes, bump, span)?;
+                    if dom.is_empty() {
+                        return if idx == 0 {
+                            Ok(Self::empty_func())
+                        } else {
+                            Err(oob())
+                        };
+                    }
+                    let cc = codomain.exact_cardinality_u128(shapes, bump, span)?;
+                    if cc == 0 {
+                        return Err(oob());
+                    }
+                    let mut cur = idx;
+                    let mut pairs = BumpVec::with_capacity(bump, dom.len());
+                    for &k in dom {
+                        let rem = cur % cc;
+                        cur /= cc;
+                        let v = codomain.ith_element(rem, shapes, bump, span)?;
+                        pairs.push((k, v));
+                    }
+                    if cur != 0 {
+                        return Err(oob());
+                    }
+                    Self::make_func(pairs.into_slice(), shapes, bump, span)
+                }
+                ALazySet::RecordSet { shape, fields } => {
+                    let mut cur = idx;
+                    let mut rec_fields = BumpVec::with_capacity(bump, fields.len());
+                    for &(k, fset) in fields {
+                        let fc = fset.exact_cardinality_u128(shapes, bump, span)?;
+                        if fc == 0 {
+                            return Err(oob());
+                        }
+                        let rem = cur % fc;
+                        cur /= fc;
+                        rec_fields.push((k, fset.ith_element(rem, shapes, bump, span)?));
+                    }
+                    if cur != 0 {
+                        return Err(oob());
+                    }
+                    let slice = rec_fields.into_slice();
+                    if let Some(sh) = shape {
+                        let vals: &'a [Self] =
+                            bump.alloc_from_iter_len(slice.len(), slice.iter().map(|(_, v)| *v));
+                        Ok(Self::make_record_with_shape(sh, vals, bump))
+                    } else {
+                        Ok(Self::make_record_dynamic(slice, shapes, bump))
+                    }
+                }
+                ALazySet::Cross(parts) => {
+                    let mut cur = idx;
+                    let mut elems = BumpVec::with_capacity(bump, parts.len());
+                    for &p in parts {
+                        let pc = p.exact_cardinality_u128(shapes, bump, span)?;
+                        if pc == 0 {
+                            return Err(oob());
+                        }
+                        let rem = cur % pc;
+                        cur /= pc;
+                        elems.push(p.ith_element(rem, shapes, bump, span)?);
+                    }
+                    if cur != 0 {
+                        return Err(oob());
+                    }
+                    Ok(Self::make_seq(elems.into_slice(), bump))
+                }
+                ALazySet::Subset(base) => {
+                    let elems = base.enumerate_slice(shapes, bump, span)?;
+                    if elems.len() < 128 && idx >= (1u128 << elems.len()) {
+                        return Err(oob());
+                    }
+                    let mut chosen = BumpVec::new(bump);
+                    for (bit, &elem) in elems.iter().enumerate() {
+                        if bit < 128 && ((idx >> bit) & 1) != 0 {
+                            chosen.push(elem);
+                        }
+                    }
+                    Self::make_set(chosen.into_slice(), shapes, bump, span)
+                }
+                ALazySet::Union(_)
+                | ALazySet::Intersect(_)
+                | ALazySet::Diff(_, _)
+                | ALazySet::SetPred { .. }
+                | ALazySet::Unnorm { .. } => {
+                    let elems = self.enumerate_slice(shapes, bump, span)?;
+                    let i = usize::try_from(idx).map_err(|_| oob())?;
+                    elems.get(i).copied().ok_or_else(oob)
+                }
+            },
+            _ => Err(err_type_static("Expected a set", span)),
+        }
+    }
+
+    /// Selects a uniformly distributed random element from `self` using `rng`, without
+    /// enumerating structured sets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is empty, infinite, or not a set.
+    pub fn random_element_with<R: FnMut() -> u64>(
+        self,
+        rng: &mut R,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        let empty_err = || {
+            EvalError::new(
+                EvalErrorKind::EvalFailure {
+                    message: "Cannot select random element from empty set".to_owned(),
+                },
+                span,
+            )
+        };
+        if self.tag() == TAG_LAZY_SET {
+            match *self.as_lazy_set() {
+                ALazySet::FuncSet { domain, codomain } => {
+                    let dom = domain.enumerate_slice(shapes, bump, span)?;
+                    if dom.is_empty() {
+                        return Ok(Self::empty_func());
+                    }
+                    let mut pairs = BumpVec::with_capacity(bump, dom.len());
+                    for &k in dom {
+                        pairs.push((k, codomain.random_element_with(rng, shapes, bump, span)?));
+                    }
+                    return Self::make_func(pairs.into_slice(), shapes, bump, span);
+                }
+                ALazySet::RecordSet { shape, fields } => {
+                    let mut rec_fields = BumpVec::with_capacity(bump, fields.len());
+                    for &(k, fset) in fields {
+                        rec_fields.push((k, fset.random_element_with(rng, shapes, bump, span)?));
+                    }
+                    let slice = rec_fields.into_slice();
+                    return if let Some(sh) = shape {
+                        let vals: &'a [Self] =
+                            bump.alloc_from_iter_len(slice.len(), slice.iter().map(|(_, v)| *v));
+                        Ok(Self::make_record_with_shape(sh, vals, bump))
+                    } else {
+                        Ok(Self::make_record_dynamic(slice, shapes, bump))
+                    };
+                }
+                ALazySet::Cross(parts) => {
+                    let mut elems = BumpVec::with_capacity(bump, parts.len());
+                    for &p in parts {
+                        elems.push(p.random_element_with(rng, shapes, bump, span)?);
+                    }
+                    return Ok(Self::make_seq(elems.into_slice(), bump));
+                }
+                ALazySet::Subset(base) => {
+                    if !base.is_finite() {
+                        return Err(EvalError::new(
+                            EvalErrorKind::InfiniteSet {
+                                message: "Cannot select random element from SUBSET of infinite set"
+                                    .to_owned(),
+                            },
+                            span,
+                        ));
+                    }
+                    let elems = base.enumerate_slice(shapes, bump, span)?;
+                    let mut chosen = BumpVec::new(bump);
+                    let mut bits = 0u64;
+                    let mut rem = 0u32;
+                    for &elem in elems {
+                        if rem == 0 {
+                            bits = rng();
+                            rem = 64;
+                        }
+                        if (bits & 1) != 0 {
+                            chosen.push(elem);
+                        }
+                        bits >>= 1;
+                        rem -= 1;
+                    }
+                    return Self::make_set(chosen.into_slice(), shapes, bump, span);
+                }
+                _ => {}
+            }
+        }
+        let card = self.exact_cardinality_u128(shapes, bump, span)?;
+        if card == 0 {
+            return Err(empty_err());
+        }
+        let idx = crate::value::rand_u128_below(rng, card);
+        self.ith_element(idx, shapes, bump, span)
+    }
+
     /// Evaluates `self @@ other` (`TLC!@@`, left-biased).
     ///
     /// # Errors
@@ -5153,7 +13590,10 @@ impl<'a> AVal<'a> {
     ) -> EvalResult<Self> {
         let p_self = self.to_func_pairs(shapes, bump, span)?;
         let p_other = other.to_func_pairs(shapes, bump, span)?;
-        if !self.has_lazy_set() && !other.has_lazy_set() {
+        let both_atoms = matches!(self.tag(), TAG_DENSE_ATOM_FUNC | TAG_SPARSE_ATOM_FUNC)
+            && matches!(other.tag(), TAG_DENSE_ATOM_FUNC | TAG_SPARSE_ATOM_FUNC);
+        let both_records = self.tag() == TAG_RECORD && other.tag() == TAG_RECORD;
+        if (both_atoms || both_records) && !self.has_lazy_set() && !other.has_lazy_set() {
             let mut pairs = Vec::with_capacity(p_self.len() + p_other.len());
             pairs.extend_from_slice(p_self);
             pairs.extend_from_slice(p_other);
@@ -5161,40 +13601,45 @@ impl<'a> AVal<'a> {
             pairs.dedup_by(|later, earlier| later.0.eq_val(earlier.0, shapes));
             return Self::make_func(&pairs, shapes, bump, span);
         }
-        Self::func_combine_lazy(p_self, p_other, shapes, bump, span)
+        Self::func_combine_expr(p_self, p_other, shapes, bump, span)
     }
 
-    #[cold]
-    fn func_combine_lazy(
+    fn func_combine_expr(
         p_self: &[(Self, Self)],
         p_other: &[(Self, Self)],
         shapes: &ShapeTable,
         bump: &'a Bump,
         span: Span,
     ) -> EvalResult<Self> {
-        let mut merged: Vec<(Self, Self)> = Vec::with_capacity(p_self.len() + p_other.len());
-        for &(k, v) in p_self.iter().chain(p_other.iter()) {
+        let mut self_canon: Vec<(Self, Self)> = Vec::with_capacity(p_self.len());
+        for &(k, v) in p_self {
             let ck = if k.has_lazy_set() {
-                k.canonicalize_finite_lazy_sets(bump, shapes, span)?
+                k.canonicalize_finite_lazy_sets_preserving_unenum_funcs(bump, shapes, span)?
+            } else {
+                k
+            };
+            self_canon.push((ck, v));
+        }
+        let mut merged: Vec<(Self, Self)> = Vec::with_capacity(p_self.len() + p_other.len());
+        for &(k, v) in p_other {
+            let ck = if k.has_lazy_set() {
+                k.canonicalize_finite_lazy_sets_preserving_unenum_funcs(bump, shapes, span)?
             } else {
                 k
             };
             let mut dup = false;
-            for &(ek, _) in &merged {
-                if ek.tla_eq(ck, shapes, span)? {
+            for &(sk, _) in &self_canon {
+                if ck.tla_expr_eq(sk, shapes, span)? {
                     dup = true;
+                    break;
                 }
             }
             if !dup {
                 merged.push((ck, v));
             }
         }
-        if merged.is_empty() {
-            return Ok(Self::empty_seq());
-        }
-        merged.sort_unstable_by(|(ka, _), (kb, _)| ka.cmp_val(*kb, shapes));
-        let slice = bump.alloc_slice_copy(&merged);
-        Ok(Self::canonicalize_sorted_unique_func(slice, shapes, bump))
+        merged.extend(self_canon);
+        Self::make_func(&merged, shapes, bump, span)
     }
 
     /// Extracts `(key, val)` pairs from any function, record, or sequence.
@@ -5262,6 +13707,11 @@ impl<'a> AVal<'a> {
                 ))
             }
             TAG_FUNC => Ok(self.as_func_entries()),
+            TAG_LAZY_FUNC => {
+                let canon = self.to_value(shapes).to_canonical_func(span)?;
+                let av = Self::from_value(&canon, shapes, bump)?;
+                av.to_func_pairs(shapes, bump, span)
+            }
             _ => Err(EvalError::new(
                 EvalErrorKind::TypeError {
                     message: "Expected a function, record, or sequence".to_owned(),
@@ -5312,6 +13762,17 @@ impl<'a> AVal<'a> {
                 span,
             )),
             TAG_DENSE_ATOM_FUNC | TAG_SPARSE_ATOM_FUNC | TAG_DENSE_INT_FUNC => Ok(self),
+            TAG_LAZY_FUNC => {
+                let updated = self.to_value(shapes).except_at(
+                    &[ExceptPathKey::Field(field)],
+                    |old| {
+                        let old_av = Self::from_value(old, shapes, bump)?;
+                        Ok(new_val_fn(old_av)?.to_value(shapes))
+                    },
+                    span,
+                )?;
+                Self::from_value(&updated, shapes, bump)
+            }
             _ => Err(err_type_static(
                 "EXCEPT applied to non-function value",
                 span,
@@ -5436,6 +13897,18 @@ impl<'a> AVal<'a> {
                 Ok(Self::sparse_atom_func(copy, bump.is_immortal()))
             }
             TAG_FUNC => self.except_key_in_func(key, new_val_fn, shapes, bump, span),
+            TAG_LAZY_FUNC => {
+                let kv = key.to_value(shapes);
+                let updated = self.to_value(shapes).except_at(
+                    &[ExceptPathKey::Index(vec![kv])],
+                    |old| {
+                        let old_av = Self::from_value(old, shapes, bump)?;
+                        Ok(new_val_fn(old_av)?.to_value(shapes))
+                    },
+                    span,
+                )?;
+                Self::from_value(&updated, shapes, bump)
+            }
             _ => Err(err_type_static(
                 "EXCEPT applied to non-function value",
                 span,
@@ -5452,6 +13925,13 @@ impl<'a> AVal<'a> {
         span: Span,
     ) -> EvalResult<Self> {
         let entries = self.as_func_entries();
+        if key.tag() == TAG_SEQ && entries.iter().any(|(k, _)| k.tag() == TAG_STR) {
+            Self::check_mismatched_lazy_key(key, !entries.is_empty(), shapes, span)?;
+            return Err(err_type_static(
+                "Attempted to check equality of string with non-string.",
+                span,
+            ));
+        }
         let pos_opt = if !key.has_lazy_set() && !self.has_lazy_set() {
             if entries.len() <= 6 {
                 entries.iter().position(|(k, _)| k.eq_val(key, shapes))
@@ -5463,6 +13943,17 @@ impl<'a> AVal<'a> {
         } else {
             func_find_lazy_idx(entries, key, shapes, span)?
         };
+        if pos_opt.is_none() && key.tag() == TAG_STR {
+            for &(k, _) in entries {
+                if k.tag() == TAG_SEQ && k.tla_expr_eq(key, shapes, span)? {
+                    return Err(err_type_static(
+                        "Attempted to apply EXCEPT with string key to non-lambda function over sequence keys.",
+                        span,
+                    )
+                    .with_next_spec_eval());
+                }
+            }
+        }
         let Some(pos) = pos_opt else {
             Self::check_mismatched_lazy_key(key, !entries.is_empty(), shapes, span)?;
             return Ok(self);
@@ -5507,20 +13998,77 @@ impl<'a> AVal<'a> {
     /// against `DOMAIN self` fails (e.g. infinite/unenumerable lazy set).
     pub fn validate_func_with_key(
         self,
+        key: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        self.validate_func_with_key_order(key, true, shapes, bump, span)
+    }
+
+    /// Reversed-union counterpart of [`Self::validate_func_with_key`] for `{k} \cup DOMAIN f`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if `self` is not a function or `key` is incomparable with `DOMAIN self`.
+    pub fn validate_func_with_key_rev(
+        self,
+        key: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        self.validate_func_with_key_order(key, false, shapes, bump, span)
+    }
+
+    fn validate_func_with_key_order(
+        self,
         mut key: Self,
+        func_first: bool,
         shapes: &ShapeTable,
         bump: &'a Bump,
         span: Span,
     ) -> EvalResult<Self> {
         self.ensure_is_func(span)?;
         if key.has_lazy_set() {
-            key = key.canonicalize_finite_lazy_sets(bump, shapes, span)?;
+            key = key.canonicalize_finite_lazy_sets_preserving_unenum_funcs(bump, shapes, span)?;
         }
-        if key.has_lazy_set() || self.has_lazy_set() {
-            self.for_each_entry(shapes, span, |k, _| {
-                let _ = k.tla_eq(key, shapes, span)?;
-                Ok(true)
-            })?;
+        match self.tag() {
+            tag if matches!(tag, TAG_SEQ | TAG_FUNC) && self.len() == 0 => {}
+            TAG_SEQ | TAG_DENSE_INT_FUNC => {
+                let sample = Self::int(1);
+                if func_first {
+                    let _ = sample.tla_expr_eq(key, shapes, span)?;
+                } else {
+                    let _ = key.tla_expr_eq(sample, shapes, span)?;
+                }
+            }
+            TAG_RECORD => {
+                let fids: Vec<StrId> = shapes.with_fields(ShapeId(self.aux()), <[StrId]>::to_vec);
+                for fid in fids {
+                    let k = Self::str_id(fid);
+                    if func_first {
+                        let _ = k.tla_expr_eq(key, shapes, span)?;
+                    } else {
+                        let _ = key.tla_expr_eq(k, shapes, span)?;
+                    }
+                }
+            }
+            TAG_DENSE_ATOM_FUNC | TAG_SPARSE_ATOM_FUNC => {
+                if key.has_lazy_set() {
+                    key.validate_lazy_key(shapes, span)?;
+                }
+            }
+            _ => {
+                self.for_each_entry(shapes, bump, span, |k, _| {
+                    if func_first {
+                        let _ = k.tla_expr_eq(key, shapes, span)?;
+                    } else {
+                        let _ = key.tla_expr_eq(k, shapes, span)?;
+                    }
+                    Ok(true)
+                })?;
+            }
         }
         Ok(key)
     }
@@ -5531,7 +14079,7 @@ impl<'a> AVal<'a> {
     /// # Errors
     ///
     /// Returns [`EvalError`] if updating `self` fails.
-    #[allow(clippy::too_many_lines)]
+    #[inline]
     pub fn func_with_validated(
         self,
         key: Self,
@@ -5540,16 +14088,122 @@ impl<'a> AVal<'a> {
         bump: &'a Bump,
         span: Span,
     ) -> EvalResult<Self> {
+        self.func_with_validated_order(key, val, true, shapes, bump, span)
+    }
+
+    /// Reversed-union counterpart of [`Self::func_with_validated`] for `{k} \cup DOMAIN f`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError`] if updating `self` fails.
+    #[inline]
+    pub fn func_with_validated_rev(
+        self,
+        key: Self,
+        val: Self,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
+        self.func_with_validated_order(key, val, false, shapes, bump, span)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn func_with_validated_order(
+        self,
+        key: Self,
+        val: Self,
+        func_first: bool,
+        shapes: &ShapeTable,
+        bump: &'a Bump,
+        span: Span,
+    ) -> EvalResult<Self> {
         self.ensure_is_func(span)?;
         match self.tag() {
-            TAG_SEQ if self.len() == 0 => {
+            tag if matches!(tag, TAG_SEQ | TAG_FUNC) && self.len() == 0 => {
                 let pair = bump.alloc_slice_copy(&[(key, val)]);
-                Ok(Self::canonicalize_sorted_unique_func(pair, shapes, bump))
+                let dom = Self::make_set(&[key], shapes, bump, span)?;
+                let mat = Self::canonicalize_sorted_unique_func(pair, shapes, bump);
+                Self::wrap_lambda_func(Some(dom), mat, shapes, bump, span)
+            }
+            TAG_RECORD if !func_first && key.tag() == TAG_SEQ => {
+                let dom = self.domain(shapes, bump, span)?;
+                let kset = Self::make_set(&[key], shapes, bump, span)?;
+                let new_dom = kset.union_expr(dom, shapes, bump, span)?;
+                let mut pairs = BumpVec::with_capacity(bump, self.len() + 1);
+                let mut replaced = false;
+                self.for_each_entry(shapes, bump, span, |dk, dv| {
+                    if key.tla_expr_eq(dk, shapes, span)? {
+                        pairs.push((key, val));
+                        replaced = true;
+                    } else {
+                        pairs.push((dk, dv));
+                    }
+                    Ok(true)
+                })?;
+                if !replaced {
+                    pairs.push((key, val));
+                }
+                Self::normalize_lambda_func_vec(pairs, Some(new_dom), shapes, span)
+            }
+            TAG_LAZY_FUNC
+                if self
+                    .as_lazy_func()
+                    .eval
+                    .domain()
+                    .allows_empty_cross_enum(span) =>
+            {
+                let dom = self.domain(shapes, bump, span)?;
+                let kset = Self::make_set(&[key], shapes, bump, span)?;
+                let new_dom = if func_first {
+                    dom.union_expr(kset, shapes, bump, span)?
+                } else {
+                    kset.union_expr(dom, shapes, bump, span)?
+                };
+                let mut pairs = BumpVec::new(bump);
+                let mut matched = false;
+                self.for_each_entry(shapes, bump, span, |dk, dv| {
+                    let is_eq = if func_first {
+                        dk.tla_expr_eq(key, shapes, span)?
+                    } else {
+                        key.tla_expr_eq(dk, shapes, span)?
+                    };
+                    if is_eq {
+                        pairs.push((dk, val));
+                        matched = true;
+                    } else {
+                        pairs.push((dk, dv));
+                    }
+                    Ok(true)
+                })?;
+                if !matched {
+                    pairs.push((key, val));
+                }
+                Self::normalize_lambda_func_vec(pairs, Some(new_dom), shapes, span)
             }
             TAG_FUNC => {
                 let entries = self.as_func_entries();
-                let search = if key.has_lazy_set() || self.has_lazy_set() {
-                    if let Some(idx) = func_find_lazy_idx(entries, key, shapes, span)? {
+                let need_expr_eq = key.has_lazy_set()
+                    || self.has_lazy_set()
+                    || key.tag() == TAG_STR
+                    || key.tag() == TAG_SEQ
+                    || entries
+                        .iter()
+                        .any(|(k, _)| matches!(k.tag(), TAG_STR | TAG_SEQ));
+                let search = if need_expr_eq {
+                    let mut found = None;
+                    for (idx, &(k, _)) in entries.iter().enumerate() {
+                        let is_eq = if func_first {
+                            k.tla_expr_eq(key, shapes, span)?
+                        } else {
+                            key.tla_expr_eq(k, shapes, span)?
+                        };
+                        if is_eq {
+                            found = Some(idx);
+                            break;
+                        }
+                    }
+                    if let Some(idx) = found {
                         Ok(idx)
                     } else {
                         let ins = entries
@@ -5649,7 +14303,7 @@ impl<'a> AVal<'a> {
                 }
                 let mut inserted = false;
                 let mut out = BumpVec::new(bump);
-                self.for_each_entry(shapes, span, |k, v| {
+                self.for_each_entry(shapes, bump, span, |k, v| {
                     if !inserted && key.cmp_val(k, shapes) == Ordering::Less {
                         out.push((key, val));
                         inserted = true;
@@ -5684,10 +14338,10 @@ impl<'a> AVal<'a> {
     ) -> EvalResult<Self> {
         self.ensure_is_func(span)?;
         keys_set.ensure_is_set(span)?;
-        if keys_set.tag() == TAG_ATOM_SET && keys_set.payload == 0 {
-            return Ok(self);
+        if self.is_empty_seq_or_func() {
+            return Ok(Self::empty_func());
         }
-        if self.tag() == TAG_SEQ && self.len() == 0 {
+        if keys_set.tag() == TAG_ATOM_SET && keys_set.payload == 0 {
             return Ok(self);
         }
         if self.tag() == TAG_FUNC {
@@ -5699,7 +14353,11 @@ impl<'a> AVal<'a> {
                 && !keys_set.has_lazy_set()
             {
                 let rem = keys_set.as_aval_slice()[0];
-                if rem.tag() == TAG_RECORD && rem.is_all_immediate() && rem.len() == 2 {
+                if rem.tag() == TAG_RECORD
+                    && rem.is_all_immediate()
+                    && rem.len() == 2
+                    && entries.iter().all(|(k, _)| k.tag() == TAG_RECORD)
+                {
                     let rem_hdr = rem.header & HEADER_EQ_MASK;
                     let &[r0, r1] = rem.as_aval_slice() else {
                         unreachable!("len checked == 2");
@@ -5721,14 +14379,14 @@ impl<'a> AVal<'a> {
                     }
                 } else {
                     for &(k, v) in entries {
-                        if !k.eq_val(rem, shapes) {
+                        if !keys_set.contains_expr(k, shapes, bump, span)? {
                             kept.push((k, v));
                         }
                     }
                 }
             } else {
                 for &(k, v) in entries {
-                    if !keys_set.contains_fast(k, shapes, bump, span)? {
+                    if !keys_set.contains_expr(k, shapes, bump, span)? {
                         kept.push((k, v));
                     }
                 }
@@ -5741,14 +14399,17 @@ impl<'a> AVal<'a> {
         }
         let mut orig_len = 0usize;
         let mut kept = BumpVec::new(bump);
-        self.for_each_entry(shapes, span, |k, v| {
+        self.for_each_entry(shapes, bump, span, |k, v| {
             orig_len += 1;
-            if !keys_set.contains_fast(k, shapes, bump, span)? {
+            if !keys_set.contains_expr(k, shapes, bump, span)? {
                 kept.push((k, v));
             }
             Ok(true)
         })?;
         let slice = kept.into_slice();
+        if slice.is_empty() {
+            return Ok(Self::empty_func());
+        }
         if slice.len() == orig_len {
             return Ok(self);
         }
@@ -5839,6 +14500,17 @@ impl<'a> AVal<'a> {
                     std::ptr::from_ref(boxed) as usize as u64,
                 )
             }
+            TAG_REAL_BOX => {
+                let r = self.as_real_box();
+                let boxed = dst.alloc_one(r);
+                AVal::from_parts(
+                    TAG_REAL_BOX,
+                    copy_flags,
+                    0,
+                    0,
+                    std::ptr::from_ref(boxed) as usize as u64,
+                )
+            }
             TAG_SET | TAG_SEQ | TAG_RECORD | TAG_DENSE_ATOM_FUNC => {
                 let src = self.as_aval_slice();
                 if src.is_empty() && self.tag() == TAG_SEQ {
@@ -5865,7 +14537,7 @@ impl<'a> AVal<'a> {
                     unsafe { clone_raw_slice::<(AtomId, AVal<'_>), (AtomId, AVal<'_>)>(src, dst) };
                 if !self.is_all_immediate() {
                     for slot in cloned.iter_mut() {
-                        if slot.1.tag() >= FIRST_PTR_TAG && !(skip_imm && slot.1.is_immortal()) {
+                        if !(slot.1.is_immediate() || skip_imm && slot.1.is_immortal()) {
                             slot.1 = slot.1.clone_in_slow(dst, skip_imm);
                         }
                     }
@@ -5900,15 +14572,18 @@ impl<'a> AVal<'a> {
             }
             TAG_FUNC => {
                 let src = self.as_func_entries();
+                if src.is_empty() {
+                    return AVal::empty_func();
+                }
                 // SAFETY: Every non-immediate slot is cloned into `dst` below unless skipping immortal -> worker.
                 let cloned = unsafe {
                     clone_raw_slice::<(AVal<'_>, AVal<'_>), (AVal<'_>, AVal<'_>)>(src, dst)
                 };
                 for slot in cloned.iter_mut() {
-                    if slot.0.tag() >= FIRST_PTR_TAG && !(skip_imm && slot.0.is_immortal()) {
+                    if !(slot.0.is_immediate() || skip_imm && slot.0.is_immortal()) {
                         slot.0 = slot.0.clone_in_slow(dst, skip_imm);
                     }
-                    if slot.1.tag() >= FIRST_PTR_TAG && !(skip_imm && slot.1.is_immortal()) {
+                    if !(slot.1.is_immediate() || skip_imm && slot.1.is_immortal()) {
                         slot.1 = slot.1.clone_in_slow(dst, skip_imm);
                     }
                 }
@@ -5954,6 +14629,33 @@ impl<'a> AVal<'a> {
                         parts.len(),
                         parts.iter().map(|p| p.clone_in_impl(dst, skip_imm)),
                     )),
+                    ALazySet::SetPred { base, pred } => {
+                        // SAFETY: `pred` is alive while source arena is alive; clone strong count for `dst`.
+                        let arc = unsafe {
+                            Arc::increment_strong_count(pred);
+                            Arc::from_raw(pred)
+                        };
+                        let cloned_pred = dst.alloc_set_pred(arc);
+                        ALazySet::SetPred {
+                            base: base.clone_in_impl(dst, skip_imm),
+                            pred: cloned_pred,
+                        }
+                    }
+                    ALazySet::Unnorm { items, norm } => {
+                        let cloned_items = dst.alloc_from_iter_len(
+                            items.len(),
+                            items.iter().map(|p| p.clone_in_impl(dst, skip_imm)),
+                        );
+                        // SAFETY: `norm` was produced by `Bump::alloc_unnorm_flag` and lives for `'a`.
+                        let arc = unsafe {
+                            Arc::increment_strong_count(norm);
+                            Arc::from_raw(norm)
+                        };
+                        ALazySet::Unnorm {
+                            items: cloned_items,
+                            norm: dst.alloc_unnorm_flag(arc),
+                        }
+                    }
                 };
                 AVal::from_parts(
                     TAG_LAZY_SET,
@@ -5962,6 +14664,11 @@ impl<'a> AVal<'a> {
                     0,
                     std::ptr::from_ref(dst.alloc_one(cloned)) as usize as u64,
                 )
+            }
+            TAG_LAZY_FUNC => {
+                let arc = self.clone_lazy_func_arc();
+                let raw = dst.alloc_lazy_func(arc);
+                AVal::from_parts(TAG_LAZY_FUNC, copy_flags, 0, 0, raw as usize as u64)
             }
             _ => unreachable!("non-immediate tag unhandled in clone_in_slow"),
         }
@@ -5977,6 +14684,10 @@ impl<'a> AVal<'a> {
         match val {
             Value::Bool(b) => Ok(Self::bool_val(*b)),
             Value::Int(n) => Ok(Self::int(*n)),
+            Value::Real(num, den) => {
+                Self::make_rational(i128::from(*num), i128::from(*den), bump, Span::default())
+            }
+            Value::Infinity(neg) => Ok(Self::infinity(*neg)),
             Value::Str(s) => Ok(Self::str_id(*s)),
             Value::Atom(a) => Ok(Self::atom(*a)),
             Value::AtomSet(m) => Ok(Self::atom_set(*m)),
@@ -5986,7 +14697,23 @@ impl<'a> AVal<'a> {
                 for it in items.iter() {
                     conv.push(Self::from_value(it, shapes, bump)?);
                 }
-                Self::make_set(&conv, shapes, bump, Span::default())
+                if conv.iter().any(|it| it.has_lazy_set()) {
+                    if conv.len() == 1 {
+                        Ok(Self::set_raw(
+                            bump.alloc_slice_copy(&conv),
+                            bump.is_immortal(),
+                        ))
+                    } else {
+                        Self::normalize_set_lazy_in_place(
+                            bump.alloc_mut_slice_copy(&conv),
+                            shapes,
+                            bump,
+                            Span::default(),
+                        )
+                    }
+                } else {
+                    Self::make_set(&conv, shapes, bump, Span::default())
+                }
             }
             Value::Seq(items) => {
                 if items.is_empty() {
@@ -6015,7 +14742,7 @@ impl<'a> AVal<'a> {
             }
             Value::AtomFunc(entries) => {
                 if entries.is_empty() {
-                    return Ok(Self::empty_seq());
+                    return Ok(Self::empty_func());
                 }
                 let mut conv = Vec::with_capacity(entries.len());
                 for (k, v) in entries.iter() {
@@ -6025,7 +14752,7 @@ impl<'a> AVal<'a> {
             }
             Value::Func(entries) => {
                 if entries.is_empty() {
-                    return Ok(Self::empty_seq());
+                    return Ok(Self::empty_func());
                 }
                 let mut conv = Vec::with_capacity(entries.len());
                 for (k, v) in entries.iter() {
@@ -6092,6 +14819,20 @@ impl<'a> AVal<'a> {
                         }
                         ALazySet::Cross(bump.alloc_slice_copy(&conv))
                     }
+                    LazySet::SetPred { base, pred } => ALazySet::SetPred {
+                        base: Self::from_value(base, shapes, bump)?,
+                        pred: bump.alloc_set_pred(Arc::clone(pred)),
+                    },
+                    LazySet::Unnorm { items, normalized } => {
+                        let mut conv = Vec::with_capacity(items.len());
+                        for p in items.iter() {
+                            conv.push(Self::from_value(p, shapes, bump)?);
+                        }
+                        ALazySet::Unnorm {
+                            items: bump.alloc_slice_copy(&conv),
+                            norm: bump.alloc_unnorm_flag(Arc::clone(normalized)),
+                        }
+                    }
                 };
                 Ok(Self::lazy_set_ptr_with_shapes(
                     bump.alloc_one(alazy),
@@ -6099,6 +14840,7 @@ impl<'a> AVal<'a> {
                     bump.is_immortal(),
                 ))
             }
+            Value::LazyFunc(lf) => Ok(Self::make_lazy_func(Arc::clone(lf), bump)),
         }
     }
 
@@ -6113,10 +14855,20 @@ impl<'a> AVal<'a> {
         match self.tag() {
             TAG_BOOL => Value::Bool(self.payload != 0),
             TAG_INT => Value::Int(self.payload.cast_signed()),
+            TAG_INFINITY => Value::Infinity(self.payload != 0),
+            TAG_REAL_BOX => {
+                let r = self.as_real_box();
+                Value::Real(r.num, r.den)
+            }
             TAG_STR => Value::Str(StrId(self.aux())),
             TAG_ATOM => Value::Atom(AtomId(self.aux())),
             TAG_ATOM_SET => Value::AtomSet(self.payload),
             TAG_INT_SET => {
+                if (self.flags() & FLAG_RANGE_ORIGIN) != 0
+                    && let Some((lo, hi)) = self.try_as_int_range()
+                {
+                    return Value::make_int_range(lo, hi);
+                }
                 let mut bits = self.payload;
                 let mut items = Vec::with_capacity(bits.count_ones() as usize);
                 while bits != 0 {
@@ -6124,7 +14876,7 @@ impl<'a> AVal<'a> {
                     bits &= bits - 1;
                     items.push(Value::Int(i64::from(b)));
                 }
-                Value::make_set(items, Span::default()).expect("IntSet elements are concrete")
+                Value::make_set_unchecked(items)
             }
             TAG_STR_SET => {
                 let mut bits = self.payload;
@@ -6134,15 +14886,27 @@ impl<'a> AVal<'a> {
                     bits &= bits - 1;
                     items.push(Value::Str(StrId(u16::try_from(b).expect("bit < 64"))));
                 }
-                Value::make_set(items, Span::default()).expect("StrSet elements are concrete")
+                Value::make_set_unchecked(items)
             }
             TAG_INT_RANGE => {
                 let (lo, hi) = self.as_int_range_inline();
-                Value::make_int_range(lo, hi)
+                if (self.flags() & FLAG_RANGE_ORIGIN) != 0 {
+                    Value::make_int_range(lo, hi)
+                } else if lo > hi {
+                    Value::empty_set()
+                } else {
+                    Value::Set(Arc::from((lo..=hi).map(Value::Int).collect::<Vec<_>>()))
+                }
             }
             TAG_INT_RANGE_BOX => {
                 let (lo, hi) = self.as_int_range_box();
-                Value::make_int_range(lo, hi)
+                if (self.flags() & FLAG_RANGE_ORIGIN) != 0 {
+                    Value::make_int_range(lo, hi)
+                } else if lo > hi {
+                    Value::empty_set()
+                } else {
+                    Value::Set(Arc::from((lo..=hi).map(Value::Int).collect::<Vec<_>>()))
+                }
             }
             TAG_SET => {
                 let items: Vec<Value> = self
@@ -6150,7 +14914,7 @@ impl<'a> AVal<'a> {
                     .iter()
                     .map(|v| v.to_value(shapes))
                     .collect();
-                Value::make_set(items, Span::default()).expect("AVal::Set elements are finite")
+                Value::make_set_unchecked(items)
             }
             TAG_SEQ => {
                 let items: Vec<Value> = self
@@ -6241,17 +15005,231 @@ impl<'a> AVal<'a> {
                     ALazySet::Cross(parts) => LazySet::Cross(Arc::from(
                         parts.iter().map(|p| p.to_value(shapes)).collect::<Vec<_>>(),
                     )),
+                    ALazySet::SetPred { base, pred } => {
+                        // SAFETY: `pred` is alive for `'a`; bump refcount to return an owned `Arc`.
+                        let arc = unsafe {
+                            Arc::increment_strong_count(pred);
+                            Arc::from_raw(pred)
+                        };
+                        LazySet::SetPred {
+                            base: base.to_value(shapes),
+                            pred: arc,
+                        }
+                    }
+                    ALazySet::Unnorm { items, norm } => {
+                        // SAFETY: `norm` was produced by `Bump::alloc_unnorm_flag` and lives for `'a`.
+                        let flag = unsafe {
+                            Arc::increment_strong_count(norm);
+                            Arc::from_raw(norm)
+                        };
+                        LazySet::unnorm_with_flag(
+                            items.iter().map(|p| p.to_value(shapes)).collect::<Vec<_>>(),
+                            flag,
+                        )
+                    }
                 };
                 Value::LazySet(Arc::new(l))
             }
+            TAG_LAZY_FUNC => Value::LazyFunc(self.clone_lazy_func_arc()),
             _ => unreachable!("unknown AVal tag"),
         }
+    }
+
+    /// Returns `true` if this [`AVal`] recursively contains any dynamic string
+    /// (`StrId >= static_str_count`) or dynamic model atom (`AtomId >= static_atom_count`),
+    /// inspecting inside `TAG_LAZY_SET` and `TAG_LAZY_FUNC` without treating static lazy
+    /// values as dynamic text.
+    #[must_use]
+    pub fn has_dynamic_text(
+        self,
+        shapes: &ShapeTable,
+        static_str_count: u16,
+        static_atom_count: u16,
+    ) -> bool {
+        match self.tag() {
+            TAG_BOOL | TAG_INT | TAG_INFINITY | TAG_REAL_BOX | TAG_INT_SET | TAG_INT_RANGE
+            | TAG_INT_RANGE_BOX => false,
+            TAG_STR => self.aux() >= static_str_count,
+            TAG_ATOM => self.aux() >= static_atom_count,
+            TAG_ATOM_SET => {
+                self.payload != 0
+                    && static_atom_count < 64
+                    && (self.payload >> u32::from(static_atom_count)) != 0
+            }
+            TAG_STR_SET => {
+                self.payload != 0
+                    && static_str_count < 64
+                    && (self.payload >> u32::from(static_str_count)) != 0
+            }
+            TAG_SET | TAG_SEQ => self
+                .as_aval_slice()
+                .iter()
+                .any(|v| v.has_dynamic_text(shapes, static_str_count, static_atom_count)),
+            TAG_RECORD => {
+                let has_dyn_field = shapes.with_fields(ShapeId(self.aux()), |fields| {
+                    fields.iter().any(|f| f.0 >= static_str_count)
+                });
+                has_dyn_field
+                    || self
+                        .as_aval_slice()
+                        .iter()
+                        .any(|v| v.has_dynamic_text(shapes, static_str_count, static_atom_count))
+            }
+            TAG_DENSE_ATOM_FUNC => {
+                let base = self.aux();
+                let vals = self.as_aval_slice();
+                let max_atom = base.saturating_add(u16::try_from(vals.len()).unwrap_or(u16::MAX));
+                (!vals.is_empty() && max_atom > static_atom_count)
+                    || vals
+                        .iter()
+                        .any(|v| v.has_dynamic_text(shapes, static_str_count, static_atom_count))
+            }
+            TAG_SPARSE_ATOM_FUNC => self.as_sparse_atom_entries().iter().any(|(k, v)| {
+                k.0 >= static_atom_count
+                    || v.has_dynamic_text(shapes, static_str_count, static_atom_count)
+            }),
+            TAG_DENSE_INT_FUNC => self
+                .as_dense_int_func()
+                .vals
+                .iter()
+                .any(|v| v.has_dynamic_text(shapes, static_str_count, static_atom_count)),
+            TAG_FUNC => self.as_func_entries().iter().any(|(k, v)| {
+                k.has_dynamic_text(shapes, static_str_count, static_atom_count)
+                    || v.has_dynamic_text(shapes, static_str_count, static_atom_count)
+            }),
+            TAG_LAZY_SET | TAG_LAZY_FUNC => {
+                self.has_dynamic_text_lazy(shapes, static_str_count, static_atom_count)
+            }
+            _ => true,
+        }
+    }
+
+    #[cold]
+    fn has_dynamic_text_lazy(
+        self,
+        shapes: &ShapeTable,
+        static_str_count: u16,
+        static_atom_count: u16,
+    ) -> bool {
+        if self.tag() == TAG_LAZY_SET {
+            return match *self.as_lazy_set() {
+                ALazySet::Builtin(_) => false,
+                ALazySet::FuncSet { domain, codomain } => {
+                    domain.has_dynamic_text(shapes, static_str_count, static_atom_count)
+                        || codomain.has_dynamic_text(shapes, static_str_count, static_atom_count)
+                }
+                ALazySet::RecordSet { fields, .. } => fields.iter().any(|(k, v)| {
+                    k.0 >= static_str_count
+                        || v.has_dynamic_text(shapes, static_str_count, static_atom_count)
+                }),
+                ALazySet::Subset(s) | ALazySet::Seq(s) => {
+                    s.has_dynamic_text(shapes, static_str_count, static_atom_count)
+                }
+                ALazySet::Union(parts)
+                | ALazySet::Intersect(parts)
+                | ALazySet::Cross(parts)
+                | ALazySet::Unnorm { items: parts, .. } => parts
+                    .iter()
+                    .any(|p| p.has_dynamic_text(shapes, static_str_count, static_atom_count)),
+                ALazySet::Diff(l, r) => {
+                    l.has_dynamic_text(shapes, static_str_count, static_atom_count)
+                        || r.has_dynamic_text(shapes, static_str_count, static_atom_count)
+                }
+                ALazySet::SetPred { base, pred } => {
+                    if base.has_dynamic_text(shapes, static_str_count, static_atom_count) {
+                        return true;
+                    }
+                    let mut atoms = Vec::new();
+                    // SAFETY: `pred` is alive for `'a`.
+                    unsafe { (*pred).collect_atoms(&mut atoms) };
+                    atoms.iter().any(|a| a.0 >= static_atom_count)
+                }
+            };
+        }
+        let lf = self.as_lazy_func();
+        if lf.eval.domain().is_finite()
+            && !lf
+                .eval
+                .domain()
+                .exceeds_enum_limit(Span::default())
+                .unwrap_or(true)
+            && let Ok(canon) = self.to_value(shapes).to_canonical_func(Span::default())
+        {
+            let scratch = Bump::with_capacity_bytes(512);
+            if let Ok(av) = AVal::from_value(&canon, shapes, &scratch) {
+                return av.has_dynamic_text(shapes, static_str_count, static_atom_count);
+            }
+        }
+        let scratch = Bump::with_capacity_bytes(256);
+        if let Ok(dom_av) = AVal::from_value(lf.eval.domain(), shapes, &scratch)
+            && dom_av.has_dynamic_text(shapes, static_str_count, static_atom_count)
+        {
+            return true;
+        }
+        for (k, v) in lf.overrides.iter() {
+            if let Ok(kav) = AVal::from_value(k, shapes, &scratch)
+                && kav.has_dynamic_text(shapes, static_str_count, static_atom_count)
+            {
+                return true;
+            }
+            if let Ok(vav) = AVal::from_value(v, shapes, &scratch)
+                && vav.has_dynamic_text(shapes, static_str_count, static_atom_count)
+            {
+                return true;
+            }
+        }
+        let mut atoms = Vec::new();
+        lf.eval.collect_atoms(&mut atoms);
+        atoms.iter().any(|a| a.0 >= static_atom_count)
+    }
+
+    /// Returns `true` if this [`AVal`] recursively contains any dynamic string
+    /// (`StrId >= static_str_count`), dynamic model atom (`AtomId >= static_atom_count`),
+    /// `TAG_LAZY_SET`, or `TAG_LAZY_FUNC`.
+    #[must_use]
+    pub fn has_dynamic_text_or_lazy(
+        self,
+        shapes: &ShapeTable,
+        static_str_count: u16,
+        static_atom_count: u16,
+    ) -> bool {
+        self.has_lazy_set() || self.has_dynamic_text(shapes, static_str_count, static_atom_count)
     }
 
     /// Formats this [`AVal`] in standard TLA+ syntax.
     #[must_use]
     pub fn format_tla(self, intern: &InternTable, shapes: &ShapeTable) -> String {
         self.to_value(shapes).format_tla(intern)
+    }
+
+    /// Formats this [`AVal`] in standard TLA+ syntax, respecting `-terse`.
+    #[must_use]
+    pub fn format_tla_with_terse(
+        self,
+        intern: &InternTable,
+        shapes: &ShapeTable,
+        terse: bool,
+    ) -> String {
+        self.to_value(shapes).format_tla_with_terse(intern, terse)
+    }
+
+    /// Formats this [`AVal`] in standard TLA+ syntax, respecting `-terse` and failing with
+    /// [`EvalErrorKind::InfiniteSet`] when `!terse` requires enumerating an infinite/unenumerable
+    /// composite lazy set (such as `[Nat -> {1, 2}]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalErrorKind::InfiniteSet`] when `!terse` and a non-builtin lazy set cannot
+    /// be enumerated.
+    pub fn try_format_tla_with_terse(
+        self,
+        intern: &InternTable,
+        shapes: &ShapeTable,
+        terse: bool,
+        span: Span,
+    ) -> EvalResult<String> {
+        self.to_value(shapes)
+            .try_format_tla_with_terse(intern, terse, span)
     }
 }
 
@@ -6286,7 +15264,7 @@ fn clone_aval_slice_mut<'b>(src: &[AVal<'_>], dst: &'b Bump, skip_imm: bool) -> 
     // SAFETY: Non-immediate slots are cloned into `dst` below (unless `skip_imm` borrows immortal).
     let out = unsafe { clone_raw_slice::<AVal<'_>, AVal<'b>>(src, dst) };
     for slot in out.iter_mut() {
-        if slot.tag() >= FIRST_PTR_TAG && !(skip_imm && (slot.flags() & FLAG_IMMORTAL) != 0) {
+        if !(slot.is_immediate() || skip_imm && (slot.flags() & FLAG_IMMORTAL) != 0) {
             *slot = slot.clone_in_slow(dst, skip_imm);
         }
     }
@@ -6520,7 +15498,7 @@ fn func_linear_find<'a>(
             if k.bitwise_eq(key) {
                 return Some(v);
             }
-            if k.tag() >= FIRST_PTR_TAG && k.eq_val_slow(key, shapes) {
+            if !k.is_immediate() && k.eq_val_slow(key, shapes) {
                 return Some(v);
             }
         }
@@ -6615,7 +15593,7 @@ fn cmp_imm_val(a: AVal<'_>, b: AVal<'_>) -> Ordering {
         return ra.cmp(&rb);
     }
     match ra {
-        TAG_BOOL => (a.payload != 0).cmp(&(b.payload != 0)),
+        TAG_BOOL | TAG_INFINITY => (a.payload != 0).cmp(&(b.payload != 0)),
         TAG_INT => a.payload.cast_signed().cmp(&b.payload.cast_signed()),
         TAG_STR | TAG_ATOM => a.aux().cmp(&b.aux()),
         TAG_ATOM_SET | TAG_INT_SET | TAG_STR_SET => a.payload.cmp(&b.payload),
@@ -6643,26 +15621,51 @@ fn slice_cmp<'a>(a: &'a [AVal<'a>], b: &'a [AVal<'a>], shapes: &ShapeTable) -> O
 }
 
 fn lazy_is_finite_non_func(lazy: &ALazySet<'_>) -> bool {
-    match lazy {
-        ALazySet::Builtin(_) | ALazySet::Seq(_) => false,
-        ALazySet::FuncSet { domain, codomain } => domain.is_finite() && codomain.is_finite(),
-        ALazySet::RecordSet { fields, .. } => fields.iter().all(|(_, s)| s.is_finite()),
-        ALazySet::Subset(s) => s.is_finite(),
-        ALazySet::Union(parts) | ALazySet::Cross(parts) => parts.iter().all(|p| p.is_finite()),
-        ALazySet::Intersect(parts) => parts.iter().any(|p| p.is_finite()),
-        ALazySet::Diff(lhs, _) => lhs.is_finite(),
-    }
+    let empty_shapes = ShapeTable::empty();
+    lazy_is_finite(lazy, &empty_shapes)
 }
 
 fn lazy_is_finite(lazy: &ALazySet<'_>, _shapes: &ShapeTable) -> bool {
-    lazy_is_finite_non_func(lazy)
+    match lazy {
+        ALazySet::Builtin(_) | ALazySet::Seq(_) => false,
+        ALazySet::SetPred { base, .. } => base.is_finite(),
+        ALazySet::FuncSet { domain, codomain } => domain.is_finite() && codomain.is_finite(),
+        ALazySet::RecordSet { fields, .. } => fields.iter().all(|(_, s)| s.is_finite()),
+        ALazySet::Subset(s) => s.is_finite(),
+        ALazySet::Union(parts) => parts.iter().all(|p| p.is_finite()),
+        ALazySet::Cross(parts) => parts.iter().all(|p| p.is_finite()),
+        ALazySet::Intersect(parts) => parts.iter().any(|p| p.is_finite()),
+        ALazySet::Diff(lhs, _) => lhs.is_finite(),
+        ALazySet::Unnorm { .. } => true,
+    }
 }
 
 fn lazy_is_empty_cross(lazy: &ALazySet<'_>, shapes: &ShapeTable) -> bool {
-    matches!(
-        lazy,
-        ALazySet::Cross(parts) if parts.iter().any(|p| p.is_empty_set(shapes))
-    )
+    match lazy {
+        ALazySet::Cross(parts) => {
+            for &p in *parts {
+                if p.is_empty_set(shapes) {
+                    return true;
+                }
+                if !p.is_finite() {
+                    return false;
+                }
+            }
+            false
+        }
+        ALazySet::RecordSet { fields, .. } => {
+            for &(_, s) in *fields {
+                if s.is_empty_set(shapes) {
+                    return true;
+                }
+                if !s.is_finite() {
+                    return false;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn subset_base_exceeds_enum_limit<'b>(
@@ -6671,10 +15674,23 @@ fn subset_base_exceeds_enum_limit<'b>(
     bump: &'b Bump,
     span: Span,
 ) -> EvalResult<bool> {
-    if !base.is_finite() {
+    if !base.allows_empty_cross_enum(shapes, span) {
         return Ok(false);
     }
-    Ok(base.cardinality(shapes, bump, span)? > 24)
+    let max_card = MAX_LAZY_ENUM_GUARD;
+    let n = if base.exceeds_enum_limit(shapes, bump, span)? {
+        let max_b = usize::try_from(max_card.ilog2()).unwrap_or(24).min(24);
+        let Some(elems) = base.try_collect_bounded_elems(max_b, shapes, bump, span)? else {
+            return Ok(true);
+        };
+        i64::try_from(elems.len()).unwrap_or(i64::MAX)
+    } else {
+        base.cardinality(shapes, bump, span)?
+    };
+    if !(0..=24).contains(&n) {
+        return Ok(n > 24);
+    }
+    Ok((1u128 << u32::try_from(n).unwrap_or(0)) > max_card)
 }
 
 fn subset_cardinality<'b>(
@@ -6683,7 +15699,7 @@ fn subset_cardinality<'b>(
     bump: &'b Bump,
     span: Span,
 ) -> EvalResult<i64> {
-    if !base.is_finite() {
+    if !base.allows_empty_cross_enum(shapes, span) {
         return Err(EvalError::new(
             EvalErrorKind::InfiniteSet {
                 message: "Attempted to compute Cardinality of infinite set".to_owned(),
@@ -6711,14 +15727,6 @@ fn funcset_cardinality<'b>(
     bump: &'b Bump,
     span: Span,
 ) -> EvalResult<i64> {
-    if !domain.is_finite() || !codomain.is_finite() {
-        return Err(EvalError::new(
-            EvalErrorKind::InfiniteSet {
-                message: "Attempted to compute Cardinality of infinite set".to_owned(),
-            },
-            span,
-        ));
-    }
     let d = domain.cardinality(shapes, bump, span)?;
     let c = codomain.cardinality(shapes, bump, span)?;
     if d == 0 || c == 1 {
@@ -6740,6 +15748,50 @@ fn funcset_cardinality<'b>(
         })
 }
 
+fn max_dom_for_cod_len(cod_len: usize, max_card: u128) -> usize {
+    if cod_len <= 1 {
+        return usize::MAX;
+    }
+    let c = cod_len as u128;
+    let mut d = 0usize;
+    let mut prod = 1u128;
+    while let Some(next) = prod.checked_mul(c) {
+        if next > max_card {
+            break;
+        }
+        prod = next;
+        d += 1;
+    }
+    d
+}
+
+fn max_cod_for_dom_len(dom_len: usize, max_card: u128) -> usize {
+    if dom_len == 0 {
+        return usize::MAX;
+    }
+    if dom_len == 1 {
+        return usize::try_from(max_card).unwrap_or(usize::MAX);
+    }
+    let exp = u32::try_from(dom_len).unwrap_or(u32::MAX);
+    let mut lo = 0u128;
+    let mut hi = max_card.min(1024);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if mid.checked_pow(exp).is_some_and(|p| p <= max_card) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    usize::try_from(lo).unwrap_or(usize::MAX)
+}
+
+fn aval_is_empty_stream(set: AVal<'_>, shapes: &ShapeTable, span: Span) -> EvalResult<bool> {
+    let scratch = Bump::with_capacity_bytes(1024);
+    let cloned = set.clone_in(&scratch);
+    AVal::set_is_empty_stream(cloned, shapes, &scratch, span)
+}
+
 fn funcset_exceeds_enum_limit<'b>(
     domain: AVal<'b>,
     codomain: AVal<'b>,
@@ -6747,19 +15799,78 @@ fn funcset_exceeds_enum_limit<'b>(
     bump: &'b Bump,
     span: Span,
 ) -> EvalResult<bool> {
-    if !domain.is_finite() || !codomain.is_finite() {
+    if !domain.is_finite_or_empty_cross(shapes) || !codomain.is_finite_or_empty_cross(shapes) {
         return Ok(false);
     }
-    let d = domain.cardinality(shapes, bump, span)?;
-    let c = codomain.cardinality(shapes, bump, span)?;
-    if d == 0 || c <= 1 {
+    if domain.is_empty_set_or_empty_cross(shapes) || codomain.is_empty_set_or_empty_cross(shapes) {
         return Ok(false);
     }
+    if AVal::set_is_empty_stream(domain, shapes, bump, span)? {
+        return Ok(false);
+    }
+    let c: usize = if codomain.exceeds_enum_limit(shapes, bump, span)? {
+        let mut cod_head: Vec<AVal<'b>> = Vec::with_capacity(2);
+        AVal::for_each_set_pred_base_elem(codomain, shapes, bump, span, &mut |v| {
+            cod_head.push(v);
+            Ok(cod_head.len() < 2)
+        })?;
+        if cod_head.len() <= 1 {
+            return Ok(false);
+        }
+        let max_card = MAX_LAZY_ENUM_GUARD;
+        let max_d = max_dom_for_cod_len(2, max_card);
+        let d = if domain.exceeds_enum_limit(shapes, bump, span)? {
+            let Some(dom_elems) = domain.try_collect_bounded_elems(max_d, shapes, bump, span)?
+            else {
+                return Ok(true);
+            };
+            dom_elems.len()
+        } else {
+            let d_raw = domain.cardinality(shapes, bump, span)?;
+            let Ok(du) = usize::try_from(d_raw) else {
+                return Ok(true);
+            };
+            if du > max_d {
+                return Ok(true);
+            }
+            du
+        };
+        if d == 0 {
+            return Ok(false);
+        }
+        let max_c = max_cod_for_dom_len(d, max_card);
+        return Ok(codomain
+            .try_collect_bounded_elems(max_c, shapes, bump, span)?
+            .is_none());
+    } else {
+        let c_raw = codomain.cardinality(shapes, bump, span)?;
+        if c_raw <= 1 {
+            return Ok(false);
+        }
+        usize::try_from(c_raw).unwrap_or(usize::MAX)
+    };
+    let max_card = MAX_LAZY_ENUM_GUARD;
+    let max_d = max_dom_for_cod_len(c, max_card);
+    let d = if domain.exceeds_enum_limit(shapes, bump, span)? {
+        let Some(dom_elems) = domain.try_collect_bounded_elems(max_d, shapes, bump, span)? else {
+            return Ok(true);
+        };
+        dom_elems.len()
+    } else {
+        let d_raw = domain.cardinality(shapes, bump, span)?;
+        let Ok(du) = usize::try_from(d_raw) else {
+            return Ok(true);
+        };
+        if du > max_d {
+            return Ok(true);
+        }
+        du
+    };
     Ok(u128::try_from(c)
         .ok()
         .zip(u32::try_from(d).ok())
         .and_then(|(cb, de)| cb.checked_pow(de))
-        .is_none_or(|n| n > MAX_ENUM_SET_CARD_U128))
+        .is_none_or(|n| n > max_card))
 }
 
 fn subset_gt24_eq_non_subset<'b>(
@@ -6792,9 +15903,117 @@ fn subset_gt24_eq_non_subset<'b>(
     if !canon_other.contains_fast(AVal::empty_set(), shapes, bump, span)? {
         return Ok(false);
     }
+    if base_len <= 24 {
+        let items = AVal::make_subset(base, bump).enumerate_slice(shapes, bump, span)?;
+        let sub = AVal::make_set(items, shapes, bump, span)?;
+        return sub.tla_eq(canon_other, shapes, span);
+    }
     AVal::make_subset(base, bump)
         .enumerate_slice(shapes, bump, span)
         .map(|_| unreachable!("base_len > 24 always errors"))
+}
+
+fn subset_gt24_eq_non_subset_expr<'b>(
+    base: AVal<'b>,
+    other: AVal<'b>,
+    shapes: &ShapeTable,
+    bump: &'b Bump,
+    span: Span,
+) -> EvalResult<bool> {
+    let canon_other = if other.tag() == TAG_LAZY_SET {
+        let c = other.to_canonical(bump, shapes, span)?;
+        other.check_dropped_set_preds_after_canon(shapes, span)?;
+        if c.tag() == TAG_LAZY_SET {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: "SUBSET of set with > 24 elements exceeds enumeration limit"
+                        .to_owned(),
+                },
+                span,
+            ));
+        }
+        c
+    } else {
+        other
+    };
+    let base_len = base.cardinality(shapes, bump, span)?;
+    let other_len = canon_other.cardinality(shapes, bump, span)?;
+    if !(0..63).contains(&base_len) || (1i64 << base_len) != other_len {
+        base.check_set_preds_in_val(shapes, span)?;
+        canon_other.check_set_preds_in_val(shapes, span)?;
+        return Ok(false);
+    }
+    if !canon_other.contains_expr(AVal::empty_set(), shapes, bump, span)? {
+        base.check_set_preds_in_val(shapes, span)?;
+        canon_other.check_set_preds_in_val(shapes, span)?;
+        return Ok(false);
+    }
+    if base_len <= 24 {
+        let items = AVal::make_subset(base, bump).enumerate_slice(shapes, bump, span)?;
+        let sub = AVal::make_set(items, shapes, bump, span)?;
+        return sub.tla_expr_eq(canon_other, shapes, span);
+    }
+    AVal::make_subset(base, bump)
+        .enumerate_slice(shapes, bump, span)
+        .map(|_| unreachable!("base_len > 24 always errors"))
+}
+
+fn is_known_empty_diff<'b>(
+    lhs: AVal<'b>,
+    rhs: AVal<'b>,
+    shapes: &ShapeTable,
+    bump: &'b Bump,
+    span: Span,
+    expr_eq: bool,
+) -> EvalResult<bool> {
+    if lhs.is_empty_set(shapes) {
+        return Ok(true);
+    }
+    if lhs.tag() != TAG_LAZY_SET
+        || !matches!(
+            *lhs.as_lazy_set(),
+            ALazySet::Subset(_) | ALazySet::FuncSet { .. }
+        )
+        || !lhs.is_finite()
+    {
+        return Ok(false);
+    }
+    if expr_eq {
+        lhs.is_subset_of_expr(rhs, shapes, bump, span)
+    } else {
+        lhs.is_subset_of(rhs, shapes, bump, span)
+    }
+}
+
+fn is_known_empty_diff_fast<'b>(
+    lhs: AVal<'b>,
+    rhs: AVal<'b>,
+    shapes: &ShapeTable,
+    bump: &'b Bump,
+) -> bool {
+    if lhs.tag() != TAG_LAZY_SET
+        || !matches!(
+            *lhs.as_lazy_set(),
+            ALazySet::Subset(_) | ALazySet::FuncSet { .. }
+        )
+        || !lhs.is_finite()
+    {
+        return false;
+    }
+    let rhs_fast = rhs.tag() == TAG_LAZY_SET
+        && matches!(
+            *rhs.as_lazy_set(),
+            ALazySet::Subset(_) | ALazySet::FuncSet { .. } | ALazySet::Builtin(BuiltinSet::Any)
+        );
+    if rhs_fast
+        || !lhs
+            .exceeds_enum_limit(shapes, bump, Span::default())
+            .unwrap_or(true)
+    {
+        is_known_empty_diff(lhs, rhs, shapes, bump, Span::default(), true).unwrap_or(false)
+    } else {
+        false
+    }
 }
 
 #[cold]
@@ -6806,7 +16025,7 @@ fn func_find_lazy_idx<'a>(
 ) -> EvalResult<Option<usize>> {
     let scratch = Bump::with_capacity_bytes(1024);
     let canon_key = if key.has_lazy_set() {
-        key.canonicalize_finite_lazy_sets(&scratch, shapes, span)?
+        key.canonicalize_finite_lazy_sets_preserving_unenum_funcs(&scratch, shapes, span)?
     } else {
         key
     };
@@ -6830,6 +16049,8 @@ fn lazy_cmp(a: &ALazySet<'_>, b: &ALazySet<'_>, shapes: &ShapeTable) -> Ordering
             ALazySet::Intersect(_) => 6,
             ALazySet::Diff(_, _) => 7,
             ALazySet::Cross(_) => 8,
+            ALazySet::SetPred { .. } => 9,
+            ALazySet::Unnorm { .. } => 10,
         }
     };
     let ra = rank(a);
@@ -6878,12 +16099,83 @@ fn lazy_cmp(a: &ALazySet<'_>, b: &ALazySet<'_>, shapes: &ShapeTable) -> Ordering
         }
         (ALazySet::Union(pa), ALazySet::Union(pb))
         | (ALazySet::Intersect(pa), ALazySet::Intersect(pb))
-        | (ALazySet::Cross(pa), ALazySet::Cross(pb)) => slice_cmp(pa, pb, shapes),
+        | (ALazySet::Cross(pa), ALazySet::Cross(pb))
+        | (ALazySet::Unnorm { items: pa, .. }, ALazySet::Unnorm { items: pb, .. }) => {
+            slice_cmp(pa, pb, shapes)
+        }
         (ALazySet::Diff(la, ra), ALazySet::Diff(lb, rb)) => la
             .cmp_val(*lb, shapes)
             .then_with(|| ra.cmp_val(*rb, shapes)),
+        (ALazySet::SetPred { base: ba, pred: pa }, ALazySet::SetPred { base: bb, pred: pb }) => {
+            let bo = ba.cmp_val(*bb, shapes);
+            if bo != Ordering::Equal {
+                return bo;
+            }
+            // SAFETY: both `SetPredEval` pointers live for `'a`.
+            let (pred_a, pred_b) = unsafe { (&**pa, &**pb) };
+            let (ta, tb) = (pred_a.identity_tag(), pred_b.identity_tag());
+            if ta == tb {
+                return Ordering::Equal;
+            }
+            match (pred_a.to_wire_repr(), pred_b.to_wire_repr()) {
+                (Some(ra), Some(rb)) => crate::value::set_pred_wire_repr_cmp(&ra, &rb),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => ta.cmp(&tb),
+            }
+        }
         _ => unreachable!(),
     }
+}
+
+fn func_set_elem_vals_in_codomain<'a>(
+    codomain: AVal<'a>,
+    elem: AVal<'a>,
+    shapes: &ShapeTable,
+    bump: &'a Bump,
+    span: Span,
+    expr_eq: bool,
+) -> EvalResult<bool> {
+    codomain.ensure_is_set(span)?;
+    let check_val = |v: AVal<'a>| -> EvalResult<bool> {
+        if expr_eq {
+            codomain.contains_expr(v, shapes, bump, span)
+        } else {
+            codomain.contains_fast(v, shapes, bump, span)
+        }
+    };
+    match elem.tag() {
+        TAG_SEQ | TAG_DENSE_ATOM_FUNC | TAG_RECORD => {
+            for &v in elem.as_aval_slice() {
+                if !check_val(v)? {
+                    return Ok(false);
+                }
+            }
+        }
+        TAG_SPARSE_ATOM_FUNC => {
+            for &(_, v) in elem.as_sparse_atom_entries() {
+                if !check_val(v)? {
+                    return Ok(false);
+                }
+            }
+        }
+        TAG_DENSE_INT_FUNC => {
+            for &v in elem.as_dense_int_func().vals {
+                if !check_val(v)? {
+                    return Ok(false);
+                }
+            }
+        }
+        TAG_FUNC => {
+            for &(_, v) in elem.as_func_entries() {
+                if !check_val(v)? {
+                    return Ok(false);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(true)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -6895,6 +16187,40 @@ fn func_set_contains<'a>(
     bump: &'a Bump,
     span: Span,
 ) -> EvalResult<bool> {
+    if elem.tag() == TAG_LAZY_FUNC {
+        return Value::func_set_contains(
+            &domain.to_value(shapes),
+            &codomain.to_value(shapes),
+            &elem.to_value(shapes),
+            span,
+        );
+    }
+    if elem.tag() == TAG_ATOM {
+        return Ok(false);
+    }
+    if !matches!(
+        elem.tag(),
+        TAG_SEQ
+            | TAG_DENSE_ATOM_FUNC
+            | TAG_SPARSE_ATOM_FUNC
+            | TAG_RECORD
+            | TAG_DENSE_INT_FUNC
+            | TAG_FUNC
+    ) {
+        return Err(err_type_static(
+            "Attempted to check if non-function is in function set",
+            span,
+        ));
+    }
+    if domain.allows_empty_cross_enum(shapes, span)
+        && domain.exceeds_enum_limit(shapes, bump, span)?
+    {
+        let elem_dom = elem.domain(shapes, bump, span)?;
+        if !domain.tla_eq(elem_dom, shapes, span)? {
+            return Ok(false);
+        }
+        return func_set_elem_vals_in_codomain(codomain, elem, shapes, bump, span, false);
+    }
     match elem.tag() {
         TAG_SEQ => {
             let items = elem.as_aval_slice();
@@ -7090,6 +16416,380 @@ fn func_set_contains<'a>(
             }
             Ok(true)
         }
+        TAG_LAZY_FUNC => {
+            let canon = elem.to_value(shapes).to_canonical_func(span)?;
+            let av = AVal::from_value(&canon, shapes, bump)?;
+            func_set_contains(domain, codomain, av, shapes, bump, span)
+        }
+        TAG_ATOM => Ok(false),
+        _ => Err(err_type_static(
+            "Attempted to check if non-function is in function set",
+            span,
+        )),
+    }
+}
+
+fn check_dropped_cross_set_preds(
+    parts: &[AVal<'_>],
+    shapes: &ShapeTable,
+    span: Span,
+) -> EvalResult<()> {
+    let is_empty = parts.iter().any(|p| p.is_empty_set_or_empty_cross(shapes))
+        || (parts.iter().all(|p| p.is_finite_or_empty_cross(shapes))
+            && parts
+                .iter()
+                .any(|p| aval_is_empty_stream(*p, shapes, span).unwrap_or(false)));
+    if is_empty {
+        for &p in parts {
+            p.check_set_preds_in_val(shapes, span)?;
+        }
+    } else {
+        for &p in parts {
+            p.check_dropped_set_preds_after_canon(shapes, span)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_dropped_record_set_preds(
+    fields: &[(StrId, AVal<'_>)],
+    shapes: &ShapeTable,
+    span: Span,
+) -> EvalResult<()> {
+    let is_empty = fields
+        .iter()
+        .any(|(_, s)| s.is_empty_set_or_empty_cross(shapes))
+        || (fields
+            .iter()
+            .all(|(_, s)| s.is_finite_or_empty_cross(shapes))
+            && fields
+                .iter()
+                .any(|(_, s)| aval_is_empty_stream(*s, shapes, span).unwrap_or(false)));
+    if is_empty {
+        for &(_, s) in fields {
+            s.check_set_preds_in_val(shapes, span)?;
+        }
+    } else {
+        for &(_, s) in fields {
+            s.check_dropped_set_preds_after_canon(shapes, span)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_dropped_func_set_preds(
+    domain: AVal<'_>,
+    codomain: AVal<'_>,
+    shapes: &ShapeTable,
+    span: Span,
+) -> EvalResult<()> {
+    if aval_is_empty_stream(domain, shapes, span).unwrap_or(false)
+        || aval_is_empty_stream(codomain, shapes, span).unwrap_or(false)
+    {
+        domain.check_set_preds_in_val(shapes, span)?;
+        codomain.check_set_preds_in_val(shapes, span)?;
+    } else {
+        domain.check_dropped_set_preds_after_canon(shapes, span)?;
+        codomain.check_dropped_set_preds_after_canon(shapes, span)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn func_set_contains_expr<'a>(
+    domain: AVal<'a>,
+    codomain: AVal<'a>,
+    elem: AVal<'a>,
+    shapes: &ShapeTable,
+    bump: &'a Bump,
+    span: Span,
+) -> EvalResult<bool> {
+    if elem.tag() == TAG_LAZY_FUNC {
+        return Value::func_set_contains_expr(
+            &domain.to_value(shapes),
+            &codomain.to_value(shapes),
+            &elem.to_value(shapes),
+            span,
+        );
+    }
+    if elem.tag() == TAG_ATOM {
+        check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+        return Ok(false);
+    }
+    if !matches!(
+        elem.tag(),
+        TAG_SEQ
+            | TAG_DENSE_ATOM_FUNC
+            | TAG_SPARSE_ATOM_FUNC
+            | TAG_RECORD
+            | TAG_DENSE_INT_FUNC
+            | TAG_FUNC
+    ) {
+        return Err(err_type_static(
+            "Attempted to check if non-function is in function set",
+            span,
+        ));
+    }
+    if domain.allows_empty_cross_enum(shapes, span)
+        && domain.exceeds_enum_limit(shapes, bump, span)?
+    {
+        let elem_dom = elem.domain(shapes, bump, span)?;
+        if !domain.tla_expr_eq(elem_dom, shapes, span)? {
+            if elem.has_lazy_set() {
+                elem.check_set_preds_in_val(shapes, span)?;
+            }
+            check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+            return Ok(false);
+        }
+        let ok = func_set_elem_vals_in_codomain(codomain, elem, shapes, bump, span, true)?;
+        if !ok && elem.has_lazy_set() {
+            elem.check_set_preds_in_val(shapes, span)?;
+        }
+        check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+        return Ok(ok);
+    }
+    match elem.tag() {
+        TAG_ATOM => Ok(false),
+        TAG_SEQ => {
+            let items = elem.as_aval_slice();
+            let dom_items = domain.enumerate_slice(shapes, bump, span)?;
+            if dom_items.len() != items.len() {
+                if elem.has_lazy_set() {
+                    elem.check_set_preds_in_val(shapes, span)?;
+                }
+                check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                return Ok(false);
+            }
+            if !dom_items.is_empty() {
+                let elem_dom =
+                    AVal::make_int_range(1, i64::try_from(items.len()).unwrap_or(i64::MAX), bump);
+                if !domain.tla_expr_eq(elem_dom, shapes, span)? {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            for (i, &v) in items.iter().enumerate() {
+                if !codomain.contains_expr(v, shapes, bump, span)? {
+                    for &rem in &items[i + 1..] {
+                        rem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+            Ok(true)
+        }
+        TAG_DENSE_ATOM_FUNC => {
+            let base = elem.aux();
+            let vals = elem.as_aval_slice();
+            if domain.tag() == TAG_ATOM_SET {
+                let len = vals.len();
+                let expected_mask = if usize::from(base) + len <= 64 {
+                    let unshifted = if len == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << len) - 1
+                    };
+                    unshifted << base
+                } else {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                };
+                if domain.payload != expected_mask {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+                for (i, &v) in vals.iter().enumerate() {
+                    if !codomain.contains_expr(v, shapes, bump, span)? {
+                        for &rem in &vals[i + 1..] {
+                            rem.check_set_preds_in_val(shapes, span)?;
+                        }
+                        check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                        return Ok(false);
+                    }
+                }
+                check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                return Ok(true);
+            }
+            let dom_items = domain.enumerate_slice(shapes, bump, span)?;
+            if dom_items.len() != vals.len() {
+                if elem.has_lazy_set() {
+                    elem.check_set_preds_in_val(shapes, span)?;
+                }
+                check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                return Ok(false);
+            }
+            for &d in dom_items {
+                if d.tag() != TAG_ATOM || usize::from(d.aux().wrapping_sub(base)) >= vals.len() {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            for (i, &v) in vals.iter().enumerate() {
+                if !codomain.contains_expr(v, shapes, bump, span)? {
+                    for &rem in &vals[i + 1..] {
+                        rem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+            Ok(true)
+        }
+        TAG_SPARSE_ATOM_FUNC => {
+            let entries = elem.as_sparse_atom_entries();
+            let dom_items = domain.enumerate_slice(shapes, bump, span)?;
+            if dom_items.len() != entries.len() {
+                if elem.has_lazy_set() {
+                    elem.check_set_preds_in_val(shapes, span)?;
+                }
+                check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                return Ok(false);
+            }
+            for &d in dom_items {
+                if d.tag() != TAG_ATOM
+                    || entries
+                        .binary_search_by_key(&AtomId(d.aux()), |(k, _)| *k)
+                        .is_err()
+                {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            for (i, &(_, v)) in entries.iter().enumerate() {
+                if !codomain.contains_expr(v, shapes, bump, span)? {
+                    for &(_, rem) in &entries[i + 1..] {
+                        rem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+            Ok(true)
+        }
+        TAG_RECORD => {
+            let vals = elem.as_aval_slice();
+            let shape = ShapeId(elem.aux());
+            let dom_items = domain.enumerate_slice(shapes, bump, span)?;
+            if dom_items.len() != vals.len() {
+                if elem.has_lazy_set() {
+                    elem.check_set_preds_in_val(shapes, span)?;
+                }
+                check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                return Ok(false);
+            }
+            if !dom_items.is_empty() {
+                let elem_dom = elem.domain(shapes, bump, span)?;
+                if !domain.tla_expr_eq(elem_dom, shapes, span)? {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            for (i, &v) in vals.iter().enumerate() {
+                if !codomain.contains_expr(v, shapes, bump, span)? {
+                    for &rem in &vals[i + 1..] {
+                        rem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            let _ = shape;
+            check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+            Ok(true)
+        }
+        TAG_DENSE_INT_FUNC => {
+            let df = elem.as_dense_int_func();
+            let dom_items = domain.enumerate_slice(shapes, bump, span)?;
+            if dom_items.len() != df.vals.len() {
+                if elem.has_lazy_set() {
+                    elem.check_set_preds_in_val(shapes, span)?;
+                }
+                check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                return Ok(false);
+            }
+            if !dom_items.is_empty() {
+                let elem_dom = elem.domain(shapes, bump, span)?;
+                if !domain.tla_expr_eq(elem_dom, shapes, span)? {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            for (i, &v) in df.vals.iter().enumerate() {
+                if !codomain.contains_expr(v, shapes, bump, span)? {
+                    for &rem in &df.vals[i + 1..] {
+                        rem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+            Ok(true)
+        }
+        TAG_FUNC => {
+            let entries = elem.as_func_entries();
+            let dom_items = domain.enumerate_slice(shapes, bump, span)?;
+            if dom_items.len() != entries.len() {
+                if elem.has_lazy_set() {
+                    elem.check_set_preds_in_val(shapes, span)?;
+                }
+                check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                return Ok(false);
+            }
+            if !dom_items.is_empty() {
+                let elem_dom = elem.domain(shapes, bump, span)?;
+                if !domain.tla_expr_eq(elem_dom, shapes, span)? {
+                    if elem.has_lazy_set() {
+                        elem.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            for (i, &(k, v)) in entries.iter().enumerate() {
+                if !codomain.contains_expr(v, shapes, bump, span)? {
+                    k.check_set_preds_in_val(shapes, span)?;
+                    for &(rk, rv) in &entries[i + 1..] {
+                        rk.check_set_preds_in_val(shapes, span)?;
+                        rv.check_set_preds_in_val(shapes, span)?;
+                    }
+                    check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+                    return Ok(false);
+                }
+            }
+            check_dropped_func_set_preds(domain, codomain, shapes, span)?;
+            Ok(true)
+        }
+        TAG_LAZY_FUNC => {
+            let canon = elem.to_value(shapes).to_canonical_func(span)?;
+            let av = AVal::from_value(&canon, shapes, bump)?;
+            func_set_contains_expr(domain, codomain, av, shapes, bump, span)
+        }
         _ => Err(err_type_static(
             "Attempted to check if non-function is in function set",
             span,
@@ -7109,6 +16809,7 @@ fn all_non_lazy_finite(fields: &[(StrId, AVal<'_>)]) -> bool {
         .all(|(_, s)| s.tag() != TAG_LAZY_SET && s.is_finite())
 }
 
+#[allow(clippy::too_many_lines)]
 fn record_set_contains<'a>(
     shape: Option<ShapeId>,
     fields_spec: &[(StrId, AVal<'a>)],
@@ -7117,8 +16818,30 @@ fn record_set_contains<'a>(
     bump: &'a Bump,
     span: Span,
 ) -> EvalResult<bool> {
+    for &(_, fset) in fields_spec {
+        fset.ensure_is_set(span)?;
+    }
+    if elem.tag() == TAG_ATOM {
+        return Ok(false);
+    }
+    if elem.tag() == TAG_LAZY_FUNC {
+        let lf_dom = elem.as_lazy_func().eval.domain();
+        if lf_dom.is_finite() && lf_dom.exceeds_enum_limit(span)? {
+            let mut key_buf = BumpVec::with_capacity(bump, fields_spec.len());
+            for &(k, _) in fields_spec {
+                key_buf.push(AVal::str_id(k));
+            }
+            let rec_dom = AVal::normalize_set_enum_vec(key_buf, shapes, span)?;
+            if !lf_dom.tla_eq(&rec_dom.to_value(shapes), span)? {
+                return Ok(false);
+            }
+        }
+        let canon = elem.to_value(shapes).to_canonical_func(span)?;
+        let av = AVal::from_value(&canon, shapes, bump)?;
+        return record_set_contains(shape, fields_spec, av, shapes, bump, span);
+    }
     if fields_spec.is_empty() {
-        return if elem.tag() == TAG_SEQ && elem.len() == 0 {
+        return if elem.is_empty_seq_or_func() {
             Ok(true)
         } else if elem.tag() == TAG_RECORD {
             Ok(elem.as_aval_slice().is_empty())
@@ -7129,7 +16852,7 @@ fn record_set_contains<'a>(
             ))
         };
     }
-    if elem.tag() == TAG_SEQ && elem.len() == 0 {
+    if elem.is_empty_seq_or_func() {
         return Ok(false);
     }
     if elem.tag() != TAG_RECORD {
@@ -7214,6 +16937,142 @@ fn record_set_contains<'a>(
     Ok(true)
 }
 
+#[allow(clippy::too_many_lines)]
+fn record_set_contains_expr<'a>(
+    shape: Option<ShapeId>,
+    fields_spec: &[(StrId, AVal<'a>)],
+    elem: AVal<'a>,
+    shapes: &ShapeTable,
+    bump: &'a Bump,
+    span: Span,
+) -> EvalResult<bool> {
+    for &(_, fset) in fields_spec {
+        fset.ensure_is_set(span)?;
+    }
+    if elem.tag() == TAG_ATOM {
+        check_dropped_record_set_preds(fields_spec, shapes, span)?;
+        return Ok(false);
+    }
+    if elem.tag() == TAG_LAZY_FUNC {
+        let lf_dom = elem.as_lazy_func().eval.domain();
+        if lf_dom.is_finite() && lf_dom.exceeds_enum_limit(span)? {
+            let mut key_buf = BumpVec::with_capacity(bump, fields_spec.len());
+            for &(k, _) in fields_spec {
+                key_buf.push(AVal::str_id(k));
+            }
+            let rec_dom = AVal::normalize_set_enum_vec(key_buf, shapes, span)?;
+            if !lf_dom.tla_expr_eq(&rec_dom.to_value(shapes), span)? {
+                elem.check_set_preds_in_val(shapes, span)?;
+                check_dropped_record_set_preds(fields_spec, shapes, span)?;
+                return Ok(false);
+            }
+        }
+        let canon = elem.to_value(shapes).to_canonical_func(span)?;
+        let av = AVal::from_value(&canon, shapes, bump)?;
+        return record_set_contains_expr(shape, fields_spec, av, shapes, bump, span);
+    }
+    if fields_spec.is_empty() {
+        return if elem.is_empty_seq_or_func() {
+            Ok(true)
+        } else if elem.tag() == TAG_RECORD {
+            let empty = elem.as_aval_slice().is_empty();
+            if !empty && elem.has_lazy_set() {
+                elem.check_set_preds_in_val(shapes, span)?;
+            }
+            Ok(empty)
+        } else {
+            Err(err_type_static(
+                "Attempted to check if non-record is in set of records",
+                span,
+            ))
+        };
+    }
+    if elem.is_empty_seq_or_func() {
+        check_dropped_record_set_preds(fields_spec, shapes, span)?;
+        return Ok(false);
+    }
+    if elem.tag() != TAG_RECORD {
+        return Err(err_type_static(
+            "Attempted to check if non-record is in set of records",
+            span,
+        ));
+    }
+    let vals = elem.as_aval_slice();
+    if vals.len() != fields_spec.len() {
+        if elem.has_lazy_set() {
+            elem.check_set_preds_in_val(shapes, span)?;
+        }
+        check_dropped_record_set_preds(fields_spec, shapes, span)?;
+        return Ok(false);
+    }
+    if let Some(expected_shape) = shape
+        && ShapeId(elem.aux()) != expected_shape
+    {
+        if elem.has_lazy_set() {
+            elem.check_set_preds_in_val(shapes, span)?;
+        }
+        check_dropped_record_set_preds(fields_spec, shapes, span)?;
+        return Ok(false);
+    }
+    if record_fields_sorted(fields_spec) {
+        if shape.is_none()
+            && !shapes.with_fields(ShapeId(elem.aux()), |fids| {
+                fids.len() == fields_spec.len()
+                    && fids
+                        .iter()
+                        .zip(fields_spec.iter())
+                        .all(|(a, (b, _))| a == b)
+            })
+        {
+            if elem.has_lazy_set() {
+                elem.check_set_preds_in_val(shapes, span)?;
+            }
+            check_dropped_record_set_preds(fields_spec, shapes, span)?;
+            return Ok(false);
+        }
+        for (i, (&fv, &(_, sset))) in vals.iter().zip(fields_spec.iter()).enumerate() {
+            if !sset.contains_expr(fv, shapes, bump, span)? {
+                for &rem in &vals[i + 1..] {
+                    rem.check_set_preds_in_val(shapes, span)?;
+                }
+                check_dropped_record_set_preds(fields_spec, shapes, span)?;
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    let mut slots = Vec::with_capacity(fields_spec.len());
+    let ok = shapes.with_fields(ShapeId(elem.aux()), |fids| {
+        if fids.len() != fields_spec.len() {
+            return false;
+        }
+        for &(sk, _) in fields_spec {
+            let Ok(pos) = fids.binary_search(&sk) else {
+                return false;
+            };
+            slots.push(pos);
+        }
+        true
+    });
+    if !ok {
+        if elem.has_lazy_set() {
+            elem.check_set_preds_in_val(shapes, span)?;
+        }
+        check_dropped_record_set_preds(fields_spec, shapes, span)?;
+        return Ok(false);
+    }
+    for (i, (&slot, &(_, sset))) in slots.iter().zip(fields_spec.iter()).enumerate() {
+        if !sset.contains_expr(vals[slot], shapes, bump, span)? {
+            for &rem_slot in &slots[i + 1..] {
+                vals[rem_slot].check_set_preds_in_val(shapes, span)?;
+            }
+            check_dropped_record_set_preds(fields_spec, shapes, span)?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Clone, Copy)]
 enum CartesianTarget<'p> {
     Record(ShapeId),
@@ -7274,6 +17133,201 @@ fn resolve_record_shape(fields: &[(StrId, AVal<'_>)], shapes: &ShapeTable) -> Sh
     let mut fids: Vec<StrId> = fields.iter().map(|&(fid, _)| fid).collect();
     fids.sort_unstable();
     shapes.intern_sorted(&fids)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_record_set_rec<'a>(
+    fields: &[(StrId, AVal<'a>)],
+    sorted_indices: Option<&[usize]>,
+    sid: ShapeId,
+    idx: usize,
+    row: &mut [AVal<'a>],
+    shapes: &ShapeTable,
+    bump: &'a Bump,
+    span: Span,
+    f: &mut dyn FnMut(AVal<'a>) -> EvalResult<bool>,
+) -> EvalResult<bool> {
+    if idx == fields.len() {
+        return f(AVal::make_record_with_shape(sid, row, bump));
+    }
+    let src = sorted_indices.map_or(idx, |s| s[idx]);
+    fields[src].1.for_each_elem(shapes, bump, span, |elem| {
+        row[idx] = elem;
+        stream_record_set_rec(
+            fields,
+            sorted_indices,
+            sid,
+            idx + 1,
+            row,
+            shapes,
+            bump,
+            span,
+            f,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_record_set_rec_scoped<'a>(
+    fields: &[(StrId, AVal<'a>)],
+    sorted_indices: Option<&[usize]>,
+    sid: ShapeId,
+    idx: usize,
+    row: &mut [AVal<'_>],
+    shapes: &ShapeTable,
+    outer_bump: &'a Bump,
+    leaf_bump: &mut Bump,
+    span: Span,
+    f: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+) -> EvalResult<bool> {
+    if idx == fields.len() {
+        if leaf_bump.used_bytes() > 16 * 1024 {
+            leaf_bump.reset();
+        }
+        let item = AVal::make_record_with_shape(sid, row, leaf_bump);
+        return f(leaf_bump, item);
+    }
+    let src = sorted_indices.map_or(idx, |s| s[idx]);
+    fields[src]
+        .1
+        .for_each_elem_scoped_dyn(shapes, outer_bump, span, &mut |_eb, elem| {
+            let erased = unsafe { std::mem::transmute::<AVal<'_>, AVal<'_>>(elem) };
+            row[idx] = erased;
+            stream_record_set_rec_scoped(
+                fields,
+                sorted_indices,
+                sid,
+                idx + 1,
+                row,
+                shapes,
+                outer_bump,
+                leaf_bump,
+                span,
+                f,
+            )
+        })
+}
+
+fn stream_cross_rec<'a>(
+    sets: &[AVal<'a>],
+    idx: usize,
+    row: &mut Vec<AVal<'a>>,
+    shapes: &ShapeTable,
+    bump: &'a Bump,
+    span: Span,
+    f: &mut dyn FnMut(AVal<'a>) -> EvalResult<bool>,
+) -> EvalResult<bool> {
+    if idx == sets.len() {
+        return f(AVal::make_seq(row, bump));
+    }
+    sets[idx].for_each_elem(shapes, bump, span, |elem| {
+        row.push(elem);
+        let cont = stream_cross_rec(sets, idx + 1, row, shapes, bump, span, f);
+        row.pop();
+        cont
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_cross_rec_scoped<'a>(
+    sets: &[AVal<'a>],
+    idx: usize,
+    row: &mut Vec<AVal<'_>>,
+    shapes: &ShapeTable,
+    outer_bump: &'a Bump,
+    leaf_bump: &mut Bump,
+    span: Span,
+    f: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+) -> EvalResult<bool> {
+    if idx == sets.len() {
+        if leaf_bump.used_bytes() > 16 * 1024 {
+            leaf_bump.reset();
+        }
+        let item = AVal::make_seq(row, leaf_bump);
+        return f(leaf_bump, item);
+    }
+    sets[idx].for_each_elem_scoped_dyn(shapes, outer_bump, span, &mut |_eb, elem| {
+        // SAFETY: `elem` lives for the duration of this callback; `stream_cross_rec_scoped`
+        // only reads `row` synchronously before `elem`'s bump can reset.
+        let erased: AVal<'_> = unsafe { std::mem::transmute::<AVal<'_>, AVal<'_>>(elem) };
+        row.push(erased);
+        let cont =
+            stream_cross_rec_scoped(sets, idx + 1, row, shapes, outer_bump, leaf_bump, span, f);
+        row.pop();
+        cont
+    })
+}
+
+fn stream_cartesian_odometer_scoped<'a>(
+    sets: &[AVal<'a>],
+    target: CartesianTarget<'_>,
+    shapes: &ShapeTable,
+    outer_bump: &'a Bump,
+    span: Span,
+    emit: &mut dyn FnMut(&Bump, AVal<'_>) -> EvalResult<bool>,
+) -> EvalResult<bool> {
+    let k = sets.len();
+    debug_assert!(k > 0 && k <= 16);
+    let mut bases = [AValSetIter::empty(); 16];
+    let mut iters = [AValSetIter::empty(); 16];
+    let mut row = [AVal::bool_val(false); 16];
+    for i in 0..k {
+        let base = if let Some(it) = AValSetIter::from_non_lazy(sets[i]) {
+            it
+        } else {
+            let slice = sets[i].enumerate_slice(shapes, outer_bump, span)?;
+            AValSetIter::from_slice(slice)
+        };
+        let mut cur = base;
+        let Some(first) = cur.next() else {
+            return Ok(true);
+        };
+        bases[i] = base;
+        iters[i] = cur;
+        row[i] = first;
+    }
+    if let CartesianTarget::RecordPermuted(_, perm) = target {
+        let mut s_bases = [AValSetIter::empty(); 16];
+        let mut s_iters = [AValSetIter::empty(); 16];
+        let mut s_row = [AVal::bool_val(false); 16];
+        for i in 0..k {
+            let dst = usize::from(perm[i]);
+            s_bases[dst] = bases[i];
+            s_iters[dst] = iters[i];
+            s_row[dst] = row[i];
+        }
+        bases[..k].copy_from_slice(&s_bases[..k]);
+        iters[..k].copy_from_slice(&s_iters[..k]);
+        row[..k].copy_from_slice(&s_row[..k]);
+    }
+    let mut iter_bump = Bump::with_capacity_bytes(4096);
+    loop {
+        if iter_bump.used_bytes() > 16 * 1024 {
+            iter_bump.reset();
+        }
+        let item = match target {
+            CartesianTarget::Record(sid) | CartesianTarget::RecordPermuted(sid, _) => {
+                AVal::make_record_with_shape(sid, &row[..k], &iter_bump)
+            }
+            CartesianTarget::Tuple => AVal::make_seq(&row[..k], &iter_bump),
+        };
+        if !emit(&iter_bump, item)? {
+            return Ok(false);
+        }
+        let mut d = k - 1;
+        loop {
+            if let Some(nxt) = iters[d].next() {
+                row[d] = nxt;
+                break;
+            }
+            if d == 0 {
+                return Ok(true);
+            }
+            iters[d] = bases[d];
+            row[d] = iters[d].next().expect("non-empty component set");
+            d -= 1;
+        }
+    }
 }
 
 fn stream_cartesian_odometer<'a>(
@@ -7361,7 +17415,19 @@ fn enumerate_cartesian_large<'a>(
         if elems.is_empty() {
             return Ok(&[]);
         }
-        let mut next = Vec::with_capacity(acc.len().saturating_mul(elems.len()));
+        let prod = acc.len().saturating_mul(elems.len());
+        let max_card = usize::try_from(MAX_LAZY_ENUM_GUARD).unwrap_or(usize::MAX);
+        if prod > max_card {
+            return Err(EvalError::new(
+                EvalErrorKind::InfiniteSet {
+                    message: format!(
+                        "Attempted to construct a set with too many elements (>{max_card})."
+                    ),
+                },
+                span,
+            ));
+        }
+        let mut next = Vec::with_capacity(prod);
         for prefix in &acc {
             for &elem in elems {
                 let mut row = prefix.clone();
@@ -7411,8 +17477,19 @@ fn enumerate_cartesian_slice<'a>(
                 acc.saturating_mul(s.set_len_hint().unwrap_or(2))
             })
             .min(65_536);
+        let limit = usize::try_from(MAX_LAZY_ENUM_GUARD).unwrap_or(usize::MAX);
         let mut out = BumpVec::with_capacity(bump, cap);
         stream_cartesian_odometer(sets, target, shapes, bump, span, |item| {
+            if out.len() >= limit {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: format!(
+                            "Attempted to construct a set with too many elements (>{limit})."
+                        ),
+                    },
+                    span,
+                ));
+            }
             out.push(item);
             Ok(true)
         })?;
@@ -7434,6 +17511,8 @@ fn enumerate_lazy_slice<'a>(
                 BuiltinSet::Nat => "Nat",
                 BuiltinSet::Int => "Int",
                 BuiltinSet::Str => "STRING",
+                BuiltinSet::Real => "Real",
+                BuiltinSet::Any => "ANY",
             };
             Err(EvalError::new(
                 EvalErrorKind::InfiniteSet {
@@ -7449,28 +17528,76 @@ fn enumerate_lazy_slice<'a>(
             span,
         )),
         ALazySet::FuncSet { domain, codomain } => {
-            let dom = domain.enumerate_slice(shapes, bump, span)?;
-            let cod = codomain.enumerate_slice(shapes, bump, span)?;
-            if dom.is_empty() {
-                return Ok(bump.alloc_slice_copy(&[AVal::empty_seq()]));
-            }
-            if cod.is_empty() {
-                return Ok(&[]);
-            }
-            if cod.len() >= 2
-                && u32::try_from(dom.len())
-                    .ok()
-                    .and_then(|exp| cod.len().checked_pow(exp))
-                    .is_none_or(|n| n > MAX_ENUM_SET_CARD)
+            domain.ensure_is_set(span)?;
+            codomain.ensure_is_set(span)?;
+            if !domain.is_finite_or_empty_cross(shapes)
+                || !codomain.is_finite_or_empty_cross(shapes)
             {
                 return Err(EvalError::new(
                     EvalErrorKind::InfiniteSet {
-                        message: "Attempted to construct a set with too many elements (>1000000)."
-                            .to_owned(),
+                        message: "Attempted to enumerate function set over infinite set".to_owned(),
                     },
                     span,
                 ));
             }
+            if domain.is_empty_set_or_empty_cross(shapes) {
+                return Ok(bump.alloc_slice_copy(&[AVal::empty_func()]));
+            }
+            if codomain.is_empty_set(shapes) {
+                return Ok(if AVal::set_is_empty_stream(domain, shapes, bump, span)? {
+                    bump.alloc_slice_copy(&[AVal::empty_func()])
+                } else {
+                    &[]
+                });
+            }
+            let max_card = usize::try_from(MAX_LAZY_ENUM_GUARD).unwrap_or(usize::MAX);
+            let (dom_vec, cod_vec): (Vec<AVal<'a>>, Vec<AVal<'a>>) = if domain
+                .exceeds_enum_limit(shapes, bump, span)?
+                || codomain.exceeds_enum_limit(shapes, bump, span)?
+            {
+                match collect_funcset_dom_cod(domain, codomain, shapes, bump, span)? {
+                    AFuncSetDomCod::Empty => return Ok(&[]),
+                    AFuncSetDomCod::EmptyDom => {
+                        return Ok(bump.alloc_slice_copy(&[AVal::empty_func()]));
+                    }
+                    AFuncSetDomCod::ConstSingleton(c0) => {
+                        let lf = Value::make_const_lazy_func(
+                            domain.to_value(shapes),
+                            c0.to_value(shapes),
+                        );
+                        let av = AVal::from_value(&lf, shapes, bump)?;
+                        return Ok(bump.alloc_slice_copy(&[av]));
+                    }
+                    AFuncSetDomCod::Pair(dom, cod) => (dom, cod),
+                }
+            } else {
+                let dom = domain.enumerate_slice(shapes, bump, span)?;
+                let cod = codomain.enumerate_slice(shapes, bump, span)?;
+                if dom.is_empty() {
+                    return Ok(bump.alloc_slice_copy(&[AVal::empty_func()]));
+                }
+                if cod.is_empty() {
+                    return Ok(&[]);
+                }
+                if cod.len() >= 2
+                    && u32::try_from(dom.len())
+                        .ok()
+                        .and_then(|exp| cod.len().checked_pow(exp))
+                        .is_none_or(|n| n > max_card)
+                {
+                    return Err(EvalError::new(
+                        EvalErrorKind::InfiniteSet {
+                            message: format!(
+                                "Attempted to construct a set with too many elements (>{max_card})."
+                            ),
+                        },
+                        span,
+                    ));
+                }
+                (dom.to_vec(), cod.to_vec())
+            };
+            let dom = dom_vec.as_slice();
+            let cod = cod_vec.as_slice();
             let mut acc: Vec<Vec<(AVal<'a>, AVal<'a>)>> = vec![Vec::with_capacity(dom.len())];
             for &k in dom {
                 let mut next = Vec::with_capacity(acc.len().saturating_mul(cod.len()));
@@ -7491,6 +17618,9 @@ fn enumerate_lazy_slice<'a>(
             Ok(out.into_slice())
         }
         ALazySet::RecordSet { shape, fields } => {
+            for &(_, fset) in fields {
+                fset.ensure_is_set(span)?;
+            }
             if fields.is_empty() {
                 return Ok(bump.alloc_slice_copy(&[AVal::empty_seq()]));
             }
@@ -7514,7 +17644,7 @@ fn enumerate_lazy_slice<'a>(
             }
         }
         ALazySet::Subset(base) => {
-            if !base.is_finite() {
+            if !base.allows_empty_cross_enum(shapes, span) {
                 return Err(EvalError::new(
                     EvalErrorKind::InfiniteSet {
                         message: "Attempted to enumerate SUBSET of infinite set".to_owned(),
@@ -7548,15 +17678,15 @@ fn enumerate_lazy_slice<'a>(
             Ok(out.into_slice())
         }
         ALazySet::Union(parts) => {
-            let mut all = BumpVec::new(bump);
-            for &p in parts {
-                p.for_each_elem(shapes, bump, span, |e| {
-                    all.push(e);
-                    Ok(true)
-                })?;
+            if parts.is_empty() {
+                return Ok(&[]);
             }
-            let normalized = AVal::make_set(all.into_slice(), shapes, bump, span)?;
-            normalized.enumerate_slice(shapes, bump, span)
+            let mut acc = parts[0].to_canonical(bump, shapes, span)?;
+            for &p in &parts[1..] {
+                let pc = p.to_canonical(bump, shapes, span)?;
+                acc = acc.union_expr_eager(pc, shapes, bump, span)?;
+            }
+            acc.enumerate_slice(shapes, bump, span)
         }
         ALazySet::Intersect(parts) => {
             if parts
@@ -7565,7 +17695,13 @@ fn enumerate_lazy_slice<'a>(
             {
                 return Ok(&[]);
             }
-            let Some(idx) = parts.iter().position(|p| p.is_finite()) else {
+            let Some(idx) = parts
+                .iter()
+                .position(|p| {
+                    p.is_finite() && !p.exceeds_enum_limit(shapes, bump, span).unwrap_or(true)
+                })
+                .or_else(|| parts.iter().position(|p| p.is_finite()))
+            else {
                 return Err(EvalError::new(
                     EvalErrorKind::InfiniteSet {
                         message: "Cannot enumerate intersection of infinite sets".to_owned(),
@@ -7578,7 +17714,7 @@ fn enumerate_lazy_slice<'a>(
             for &cand in candidates {
                 let mut keep = true;
                 for (j, &p) in parts.iter().enumerate() {
-                    if j != idx && !p.contains_fast(cand, shapes, bump, span)? {
+                    if j != idx && !p.contains_expr(cand, shapes, bump, span)? {
                         keep = false;
                         break;
                     }
@@ -7593,7 +17729,7 @@ fn enumerate_lazy_slice<'a>(
             let candidates = lhs.enumerate_slice(shapes, bump, span)?;
             let mut out = BumpVec::with_capacity(bump, candidates.len());
             for &cand in candidates {
-                if !rhs.contains_fast(cand, shapes, bump, span)? {
+                if !rhs.contains_expr(cand, shapes, bump, span)? {
                     out.push(cand);
                 }
             }
@@ -7604,6 +17740,42 @@ fn enumerate_lazy_slice<'a>(
                 return Ok(bump.alloc_slice_copy(&[AVal::empty_seq()]));
             }
             enumerate_cartesian_slice(sets, CartesianTarget::Tuple, shapes, bump, span)
+        }
+        ALazySet::SetPred { base, pred } => {
+            if !base.is_finite_or_empty_cross(shapes) {
+                return Err(EvalError::new(
+                    EvalErrorKind::InfiniteSet {
+                        message: "Attempted to enumerate infinite set filter".to_owned(),
+                    },
+                    span,
+                ));
+            }
+            if base.is_empty_set_or_empty_cross(shapes) {
+                return Ok(&[]);
+            }
+            // SAFETY: `pred` is alive for `'a`.
+            let pred_ref = unsafe { &*pred };
+            if let Some(res) = pred_ref.const_pred_result(span)
+                && !res?
+            {
+                return Ok(&[]);
+            }
+            let mut out = BumpVec::new(bump);
+            AVal::for_each_set_pred_base_elem(base, shapes, bump, span, &mut |cand| {
+                let cv = cand.to_value(shapes);
+                if pred_ref.pred_holds(&cv, span)? {
+                    out.push(cand);
+                    check_max_set_size_tlc(out.len(), span)?;
+                }
+                Ok(true)
+            })?;
+            Ok(out.into_slice())
+        }
+        ALazySet::Unnorm { items, norm } => {
+            let res = AVal::normalize_unnorm_slice(items, shapes, bump, span)?;
+            // SAFETY: `norm` was produced by `Bump::alloc_unnorm_flag` and lives for `'a`.
+            unsafe { (&*norm).mark_normalized() };
+            Ok(res)
         }
     }
 }
@@ -7619,6 +17791,148 @@ fn sort_dedup_bump_vec<'a>(out: &mut BumpVec<'a, AVal<'a>>, shapes: &ShapeTable)
         }
     }
     out.truncate(uniq);
+}
+
+enum AFuncSetDomCod<'a> {
+    Empty,
+    EmptyDom,
+    ConstSingleton(AVal<'a>),
+    Pair(Vec<AVal<'a>>, Vec<AVal<'a>>),
+}
+
+fn emit_funcset_from_slices<'a>(
+    dom: &[AVal<'a>],
+    cod: &[AVal<'a>],
+    shapes: &ShapeTable,
+    bump: &'a Bump,
+    span: Span,
+    f: &mut dyn FnMut(AVal<'a>) -> EvalResult<bool>,
+) -> EvalResult<bool> {
+    let is_seq_dom = dom.iter().enumerate().all(|(i, d)| {
+        d.tag() == TAG_INT && d.payload.cast_signed() == i64::try_from(i + 1).unwrap_or(i64::MAX)
+    });
+    let k = dom.len();
+    let mut idxs = vec![0usize; k];
+    if is_seq_dom {
+        let mut vals = vec![cod[0]; k];
+        loop {
+            let seq = AVal::make_seq(&vals, bump);
+            if !f(seq)? {
+                return Ok(false);
+            }
+            let mut d = k - 1;
+            loop {
+                idxs[d] += 1;
+                if idxs[d] < cod.len() {
+                    vals[d] = cod[idxs[d]];
+                    break;
+                }
+                if d == 0 {
+                    return Ok(true);
+                }
+                idxs[d] = 0;
+                vals[d] = cod[0];
+                d -= 1;
+            }
+        }
+    }
+    let mut pairs: Vec<(AVal<'a>, AVal<'a>)> = dom.iter().map(|&key| (key, cod[0])).collect();
+    loop {
+        let func = AVal::make_func(&pairs, shapes, bump, span)?;
+        if !f(func)? {
+            return Ok(false);
+        }
+        let mut d = k - 1;
+        loop {
+            idxs[d] += 1;
+            if idxs[d] < cod.len() {
+                pairs[d].1 = cod[idxs[d]];
+                break;
+            }
+            if d == 0 {
+                return Ok(true);
+            }
+            idxs[d] = 0;
+            pairs[d].1 = cod[0];
+            d -= 1;
+        }
+    }
+}
+
+fn collect_funcset_dom_cod<'a>(
+    domain: AVal<'a>,
+    codomain: AVal<'a>,
+    shapes: &ShapeTable,
+    bump: &'a Bump,
+    span: Span,
+) -> EvalResult<AFuncSetDomCod<'a>> {
+    if AVal::set_is_empty_stream(domain, shapes, bump, span)? {
+        return Ok(AFuncSetDomCod::EmptyDom);
+    }
+    let mut cod_head: Vec<AVal<'a>> = Vec::with_capacity(2);
+    AVal::for_each_set_pred_base_elem(codomain, shapes, bump, span, &mut |v| {
+        cod_head.push(v);
+        Ok(cod_head.len() < 2)
+    })?;
+    if cod_head.is_empty() {
+        return Ok(AFuncSetDomCod::Empty);
+    }
+    if cod_head.len() == 1 {
+        let c0 = cod_head[0];
+        if domain.exceeds_enum_limit(shapes, bump, span)? {
+            return Ok(AFuncSetDomCod::ConstSingleton(c0));
+        }
+        let dom = domain.enumerate_slice(shapes, bump, span)?;
+        if dom.is_empty() {
+            return Ok(AFuncSetDomCod::EmptyDom);
+        }
+        return Ok(AFuncSetDomCod::Pair(dom.to_vec(), vec![c0]));
+    }
+    let max_card_u128 = MAX_LAZY_ENUM_GUARD;
+    let max_card = usize::try_from(max_card_u128).unwrap_or(usize::MAX);
+    let max_d = max_dom_for_cod_len(2, max_card_u128);
+    let too_many = || {
+        EvalError::new(
+            EvalErrorKind::InfiniteSet {
+                message: format!(
+                    "Attempted to construct a set with too many elements (>{max_card})."
+                ),
+            },
+            span,
+        )
+    };
+    let dom = if domain.exceeds_enum_limit(shapes, bump, span)? {
+        let Some(dom_vec) = domain.try_collect_bounded_elems(max_d, shapes, bump, span)? else {
+            return Err(too_many());
+        };
+        dom_vec
+    } else {
+        let dom_slice = domain.enumerate_slice(shapes, bump, span)?;
+        if dom_slice.len() > max_d {
+            return Err(too_many());
+        }
+        dom_slice.to_vec()
+    };
+    if dom.is_empty() {
+        return Ok(AFuncSetDomCod::EmptyDom);
+    }
+    let max_c = max_cod_for_dom_len(dom.len(), max_card_u128);
+    let cod = if codomain.exceeds_enum_limit(shapes, bump, span)? {
+        let Some(cod_vec) = codomain.try_collect_bounded_elems(max_c, shapes, bump, span)? else {
+            return Err(too_many());
+        };
+        cod_vec
+    } else {
+        let cod_slice = codomain.enumerate_slice(shapes, bump, span)?;
+        if cod_slice.len() > max_c {
+            return Err(too_many());
+        }
+        cod_slice.to_vec()
+    };
+    if cod.is_empty() {
+        return Ok(AFuncSetDomCod::Empty);
+    }
+    Ok(AFuncSetDomCod::Pair(dom, cod))
 }
 
 #[cold]
@@ -7653,7 +17967,7 @@ fn err_oob(index: i64, len: usize, span: Span) -> EvalError {
 fn elem_sym_weight(val: AVal<'_>) -> usize {
     match val.tag() {
         TAG_BOOL | TAG_INT | TAG_STR | TAG_ATOM | TAG_INT_SET | TAG_STR_SET | TAG_INT_RANGE
-        | TAG_INT_RANGE_BOX => 1,
+        | TAG_INT_RANGE_BOX | TAG_INFINITY | TAG_REAL_BOX => 1,
         TAG_ATOM_SET => 1usize.saturating_add(val.payload.count_ones() as usize),
         TAG_SET | TAG_SEQ | TAG_RECORD => 1usize.saturating_add(val.len()),
         TAG_DENSE_INT_FUNC => 1usize.saturating_add(val.as_dense_int_func().vals.len()),
@@ -8121,6 +18435,7 @@ fn feed_imm_sym<const USE_PERM: bool>(
             h.write_tagged_u64(0x108, lo.cast_unsigned());
             h.write_u64(hi.cast_unsigned());
         }
+        TAG_INFINITY => h.write_u64(0x0111_0000_0000_0000 | (val.payload & 1)),
         _ => unreachable!("non-immediate tag passed to feed_imm_sym"),
     }
 }
@@ -8160,6 +18475,11 @@ fn feed_fp_sym_fast<const USE_PERM: bool>(
             let (lo, hi) = val.as_int_range_box();
             h.write_tagged_u64(0x108, lo.cast_unsigned());
             h.write_u64(hi.cast_unsigned());
+        }
+        TAG_REAL_BOX => {
+            let r = val.as_real_box();
+            h.write_tagged_u64(0x112, r.num.cast_unsigned());
+            h.write_u64(r.den.cast_unsigned());
         }
         TAG_SET => {
             let items = val.as_aval_slice();
@@ -8351,6 +18671,10 @@ fn feed_fp_sym_fast<const USE_PERM: bool>(
         }
         TAG_FUNC => {
             let entries = val.as_func_entries();
+            if entries.is_empty() {
+                h.write_tagged_u64(0x10A, 0);
+                return true;
+            }
             let mut sum: u128 = 0;
             let mut qsum: u128 = 0;
             for &(k, v) in entries {
@@ -8384,10 +18708,31 @@ fn feed_fp_sym_fast<const USE_PERM: bool>(
             h.write_u128_fast(sum);
             h.write_u128_fast(qsum);
         }
-        TAG_LAZY_SET => return false,
+        TAG_LAZY_SET | TAG_LAZY_FUNC => return false,
         _ => unreachable!("unknown AVal tag"),
     }
     true
+}
+
+fn aval_has_set_pred_leaf(val: AVal<'_>) -> bool {
+    if val.tag() != TAG_LAZY_SET {
+        return false;
+    }
+    match *val.as_lazy_set() {
+        ALazySet::SetPred { .. } => true,
+        ALazySet::RecordSet { fields, .. } => {
+            fields.iter().any(|&(_, v)| aval_has_set_pred_leaf(v))
+        }
+        ALazySet::Cross(parts)
+        | ALazySet::Union(parts)
+        | ALazySet::Intersect(parts)
+        | ALazySet::Unnorm { items: parts, .. } => parts.iter().any(|&p| aval_has_set_pred_leaf(p)),
+        ALazySet::Diff(lhs, rhs) => aval_has_set_pred_leaf(lhs) || aval_has_set_pred_leaf(rhs),
+        ALazySet::Subset(_)
+        | ALazySet::FuncSet { .. }
+        | ALazySet::Seq(_)
+        | ALazySet::Builtin(_) => false,
+    }
 }
 
 #[cold]
@@ -8497,6 +18842,10 @@ fn feed_fp_sym_cold<const USE_PERM: bool>(
         }
         TAG_FUNC => {
             let entries = val.as_func_entries();
+            if entries.is_empty() {
+                h.write_tagged_u64(0x10A, 0);
+                return Ok(());
+            }
             let mut sum: u128 = 0;
             let mut qsum: u128 = 0;
             for &(k, v) in entries {
@@ -8518,8 +18867,53 @@ fn feed_fp_sym_cold<const USE_PERM: bool>(
         }
         TAG_LAZY_SET => {
             let bump = Bump::with_capacity_bytes(2048);
-            let canon = val.to_canonical(&bump, shapes, Span::default())?;
-            feed_fp_sym_checked::<USE_PERM>(canon, shapes, perm_map, perm_moved, has_high, h)?;
+            let sp = Span::default();
+            if aval_has_set_pred_leaf(val)
+                && val.exceeds_enum_limit(shapes, &bump, sp)?
+                && val.allows_empty_cross_enum(shapes, sp)
+            {
+                let effective = if USE_PERM {
+                    val.to_value(shapes)
+                        .permute(&Perm::from_mapping(perm_map.to_vec()))
+                } else {
+                    val.to_value(shapes)
+                };
+                let fp = effective.fingerprint128()?;
+                h.write_tagged_u64(0x10F, 0);
+                h.write_u128_fast(fp);
+            } else {
+                let canon = val.to_canonical(&bump, shapes, sp)?;
+                feed_fp_sym_checked::<USE_PERM>(canon, shapes, perm_map, perm_moved, has_high, h)?;
+            }
+        }
+        TAG_LAZY_FUNC => {
+            let lf_val = val.to_value(shapes);
+            let Value::LazyFunc(lf) = &lf_val else {
+                unreachable!("TAG_LAZY_FUNC always converts to Value::LazyFunc");
+            };
+            let sp = Span::default();
+            let dom = lf.eval.domain();
+            if dom.allows_empty_cross_enum(sp) && dom.exceeds_enum_limit(sp)? {
+                let effective = if USE_PERM {
+                    lf_val.permute(&Perm::from_mapping(perm_map.to_vec()))
+                } else {
+                    lf_val
+                };
+                if let Some(canon) = effective.lazy_func_as_canonical_for_cmp() {
+                    let bump = Bump::with_capacity_bytes(2048);
+                    let av = AVal::from_value(&canon, shapes, &bump)?;
+                    feed_fp_sym_checked::<false>(av, shapes, &[], 0, false, h)?;
+                } else {
+                    let fp = effective.fingerprint128()?;
+                    h.write_tagged_u64(0x110, 0);
+                    h.write_u128_fast(fp);
+                }
+            } else {
+                let bump = Bump::with_capacity_bytes(2048);
+                let canon = lf_val.to_canonical_func(sp)?;
+                let av = AVal::from_value(&canon, shapes, &bump)?;
+                feed_fp_sym_checked::<USE_PERM>(av, shapes, perm_map, perm_moved, has_high, h)?;
+            }
         }
         _ => {
             let _ = feed_fp_sym_fast::<USE_PERM>(val, shapes, perm_map, perm_moved, has_high, h);
@@ -8580,12 +18974,18 @@ pub fn fingerprint128_aval_nosym(val: AVal<'_>, shapes: &ShapeTable) -> EvalResu
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn feed_imm_nosym(val: AVal<'_>, h: &mut FastHasher128) {
-    if val.tag() < TAG_INT_RANGE {
-        h.write_pair(val.header & HEADER_EQ_MASK, val.payload);
-    } else {
-        let (lo, hi) = val.as_int_range_inline();
-        h.write_tagged_u64(0x108, lo.cast_unsigned());
-        h.write_u64(hi.cast_unsigned());
+    match val.tag().cmp(&TAG_INT_RANGE) {
+        Ordering::Less => {
+            h.write_pair(val.header & HEADER_EQ_MASK, val.payload);
+        }
+        Ordering::Equal => {
+            let (lo, hi) = val.as_int_range_inline();
+            h.write_tagged_u64(0x108, lo.cast_unsigned());
+            h.write_u64(hi.cast_unsigned());
+        }
+        Ordering::Greater => {
+            h.write_u64(0x0111_0000_0000_0000 | (val.payload & 1));
+        }
     }
 }
 
@@ -8601,6 +19001,11 @@ fn feed_fp_nosym_fast(val: AVal<'_>, shapes: &ShapeTable, h: &mut FastHasher128)
             let (lo, hi) = val.as_int_range_box();
             h.write_tagged_u64(0x108, lo.cast_unsigned());
             h.write_u64(hi.cast_unsigned());
+        }
+        TAG_REAL_BOX => {
+            let r = val.as_real_box();
+            h.write_tagged_u64(0x112, r.num.cast_unsigned());
+            h.write_u64(r.den.cast_unsigned());
         }
         TAG_SET => {
             let items = val.as_aval_slice();
@@ -8714,6 +19119,10 @@ fn feed_fp_nosym_fast(val: AVal<'_>, shapes: &ShapeTable, h: &mut FastHasher128)
         }
         TAG_FUNC => {
             let entries = val.as_func_entries();
+            if entries.is_empty() {
+                h.write_tagged_u64(0x10A, 0);
+                return true;
+            }
             h.write_tagged_u64(0x10E, entries.len() as u64);
             for &(k, v) in entries {
                 if k.is_immediate() {
@@ -8733,7 +19142,7 @@ fn feed_fp_nosym_fast(val: AVal<'_>, shapes: &ShapeTable, h: &mut FastHasher128)
                 }
             }
         }
-        TAG_LAZY_SET => return false,
+        TAG_LAZY_SET | TAG_LAZY_FUNC => return false,
         _ => unreachable!("unknown AVal tag"),
     }
     true
@@ -8792,6 +19201,10 @@ fn feed_fp_nosym_cold(val: AVal<'_>, shapes: &ShapeTable, h: &mut FastHasher128)
         }
         TAG_FUNC => {
             let entries = val.as_func_entries();
+            if entries.is_empty() {
+                h.write_tagged_u64(0x10A, 0);
+                return Ok(());
+            }
             h.write_tagged_u64(0x10E, entries.len() as u64);
             for &(k, v) in entries {
                 feed_fp_nosym_checked(k, shapes, h)?;
@@ -8800,8 +19213,42 @@ fn feed_fp_nosym_cold(val: AVal<'_>, shapes: &ShapeTable, h: &mut FastHasher128)
         }
         TAG_LAZY_SET => {
             let bump = Bump::with_capacity_bytes(2048);
-            let canon = val.to_canonical(&bump, shapes, Span::default())?;
-            feed_fp_nosym_checked(canon, shapes, h)?;
+            let sp = Span::default();
+            if aval_has_set_pred_leaf(val)
+                && val.exceeds_enum_limit(shapes, &bump, sp)?
+                && val.allows_empty_cross_enum(shapes, sp)
+            {
+                let fp = val.to_value(shapes).fingerprint128()?;
+                h.write_tagged_u64(0x10F, 0);
+                h.write_u128_fast(fp);
+            } else {
+                let canon = val.to_canonical(&bump, shapes, sp)?;
+                feed_fp_nosym_checked(canon, shapes, h)?;
+            }
+        }
+        TAG_LAZY_FUNC => {
+            let lf_val = val.to_value(shapes);
+            let Value::LazyFunc(lf) = &lf_val else {
+                unreachable!("TAG_LAZY_FUNC always converts to Value::LazyFunc");
+            };
+            let sp = Span::default();
+            let dom = lf.eval.domain();
+            if dom.allows_empty_cross_enum(sp) && dom.exceeds_enum_limit(sp)? {
+                if let Some(canon) = lf_val.lazy_func_as_canonical_for_cmp() {
+                    let bump = Bump::with_capacity_bytes(2048);
+                    let av = AVal::from_value(&canon, shapes, &bump)?;
+                    feed_fp_nosym_checked(av, shapes, h)?;
+                } else {
+                    let fp = lf_val.fingerprint128()?;
+                    h.write_tagged_u64(0x110, 0);
+                    h.write_u128_fast(fp);
+                }
+            } else {
+                let bump = Bump::with_capacity_bytes(2048);
+                let canon = lf_val.to_canonical_func(sp)?;
+                let av = AVal::from_value(&canon, shapes, &bump)?;
+                feed_fp_nosym_checked(av, shapes, h)?;
+            }
         }
         _ => {
             let _ = feed_fp_nosym_fast(val, shapes, h);
@@ -8861,7 +19308,7 @@ fn collect_atoms_rec_until(
     }
     match val.tag() {
         TAG_BOOL | TAG_INT | TAG_STR | TAG_INT_SET | TAG_STR_SET | TAG_INT_RANGE
-        | TAG_INT_RANGE_BOX => {}
+        | TAG_INT_RANGE_BOX | TAG_INFINITY | TAG_REAL_BOX => {}
         TAG_ATOM => {
             let id = val.aux();
             if id < 64 {
@@ -8963,7 +19410,10 @@ fn collect_atoms_rec_until(
             ALazySet::Subset(s) | ALazySet::Seq(s) => {
                 collect_atoms_rec_until(s, lo, high, stop_lo, need_high);
             }
-            ALazySet::Union(parts) | ALazySet::Intersect(parts) | ALazySet::Cross(parts) => {
+            ALazySet::Union(parts)
+            | ALazySet::Intersect(parts)
+            | ALazySet::Cross(parts)
+            | ALazySet::Unnorm { items: parts, .. } => {
                 for &p in parts {
                     collect_atoms_rec_until(p, lo, high, stop_lo, need_high);
                     if atoms_covered(*lo, *high, stop_lo, need_high) {
@@ -8975,9 +19425,448 @@ fn collect_atoms_rec_until(
                 collect_atoms_rec_until(l, lo, high, stop_lo, need_high);
                 collect_atoms_rec_until(r, lo, high, stop_lo, need_high);
             }
+            ALazySet::SetPred { base, pred } => {
+                collect_atoms_rec_until(base, lo, high, stop_lo, need_high);
+                if !atoms_covered(*lo, *high, stop_lo, need_high) {
+                    let mut atoms = Vec::new();
+                    // SAFETY: `pred` is alive for `'a`.
+                    unsafe { (*pred).collect_atoms(&mut atoms) };
+                    for a in atoms {
+                        if a.0 < 64 {
+                            *lo |= 1u64 << a.0;
+                        } else {
+                            *high = true;
+                        }
+                    }
+                }
+            }
         },
+        TAG_LAZY_FUNC => {
+            let lf = val.as_lazy_func();
+            let mut atoms = Vec::new();
+            lf.eval.domain().collect_atoms(&mut atoms);
+            lf.eval.collect_atoms(&mut atoms);
+            for (k, v) in lf.overrides.iter() {
+                k.collect_atoms(&mut atoms);
+                v.collect_atoms(&mut atoms);
+            }
+            for a in atoms {
+                if a.0 < 64 {
+                    *lo |= 1u64 << a.0;
+                } else {
+                    *high = true;
+                }
+            }
+        }
         _ => unreachable!(),
     }
+}
+
+fn collect_func_entries_tlc_order<'a>(
+    f: AVal<'a>,
+    shapes: &ShapeTable,
+) -> Vec<(AVal<'a>, AVal<'a>)> {
+    match f.tag() {
+        TAG_SEQ => f
+            .as_aval_slice()
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (AVal::int(i64::try_from(i + 1).unwrap_or(i64::MAX)), v))
+            .collect(),
+        TAG_DENSE_INT_FUNC => {
+            let df = f.as_dense_int_func();
+            df.vals
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (AVal::int(df.base + i64::try_from(i).unwrap_or(0)), v))
+                .collect()
+        }
+        TAG_RECORD => {
+            let vals = f.as_aval_slice();
+            shapes.with_fields(ShapeId(f.aux()), |fields| {
+                fields
+                    .iter()
+                    .zip(vals.iter())
+                    .map(|(&k, &v)| (AVal::str_id(k), v))
+                    .collect()
+            })
+        }
+        TAG_DENSE_ATOM_FUNC => {
+            let base = f.aux();
+            f.as_aval_slice()
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let aid = AtomId(base.saturating_add(u16::try_from(i).unwrap_or(0)));
+                    (AVal::atom(aid), v)
+                })
+                .collect()
+        }
+        TAG_SPARSE_ATOM_FUNC => f
+            .as_sparse_atom_entries()
+            .iter()
+            .map(|&(k, v)| (AVal::atom(k), v))
+            .collect(),
+        TAG_FUNC => AVal::func_entries_atom_first(f.as_func_entries())
+            .copied()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn func_tla_expr_eq_vals(
+    a: AVal<'_>,
+    b: AVal<'_>,
+    shapes: &ShapeTable,
+    span: Span,
+) -> EvalResult<bool> {
+    if a.tag() == TAG_LAZY_FUNC || b.tag() == TAG_LAZY_FUNC {
+        return a.to_value(shapes).tla_expr_eq(&b.to_value(shapes), span);
+    }
+    let ta = a.tag();
+    let tb = b.tag();
+    if (ta == TAG_SEQ || a.is_empty_seq_or_func()) && (tb == TAG_SEQ || b.is_empty_seq_or_func()) {
+        let sa: &[AVal<'_>] = if ta == TAG_SEQ {
+            a.as_aval_slice()
+        } else {
+            &[]
+        };
+        let sb: &[AVal<'_>] = if tb == TAG_SEQ {
+            b.as_aval_slice()
+        } else {
+            &[]
+        };
+        return AVal::aval_slice_tla_eq_with_defer(sa, sb, shapes, true, span);
+    }
+    if ta == TAG_RECORD && tb == TAG_RECORD {
+        let va = a.as_aval_slice();
+        let vb = b.as_aval_slice();
+        if va.len() != vb.len() {
+            for &x in va {
+                x.check_set_preds_in_val(shapes, span)?;
+            }
+            for &y in vb {
+                y.check_set_preds_in_val(shapes, span)?;
+            }
+            return Ok(false);
+        }
+        if a.aux() == b.aux() {
+            return AVal::aval_slice_tla_eq_with_defer(va, vb, shapes, true, span);
+        }
+        let mut key_mismatch = false;
+        let mut val_mismatch = false;
+        let mut key_mismatch_from: Option<usize> = None;
+        let mut post_mismatch_check: Vec<usize> = Vec::new();
+        let has_lazy = a.has_lazy_set() || b.has_lazy_set();
+        let mut err: Option<EvalError> = None;
+        shapes.with_fields(ShapeId(a.aux()), |fa| {
+            shapes.with_fields(ShapeId(b.aux()), |fb| {
+                let mut deferred: Vec<usize> = Vec::new();
+                for (i, ((&ka, &x), (&kb, &y))) in
+                    fa.iter().zip(va).zip(fb.iter().zip(vb)).enumerate()
+                {
+                    if ka != kb {
+                        key_mismatch = true;
+                        return;
+                    }
+                    if x.aval_pair_needs_defer(y, shapes, span) {
+                        deferred.push(i);
+                        continue;
+                    }
+                    match x.tla_expr_eq(y, shapes, span) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            val_mismatch = true;
+                            if has_lazy {
+                                for j in (i + 1)..fa.len() {
+                                    if fa[j] != fb[j] {
+                                        key_mismatch_from = Some(j);
+                                        return;
+                                    }
+                                    if !va[j].aval_pair_needs_defer(vb[j], shapes, span) {
+                                        post_mismatch_check.push(j);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            return;
+                        }
+                    }
+                }
+                for i in deferred {
+                    match va[i].tla_expr_eq(vb[i], shapes, span) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            val_mismatch = true;
+                            return;
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            return;
+                        }
+                    }
+                }
+            });
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if key_mismatch {
+            for &x in va {
+                x.check_set_preds_in_val(shapes, span)?;
+            }
+            for &y in vb {
+                y.check_set_preds_in_val(shapes, span)?;
+            }
+            return Ok(false);
+        }
+        if let Some(start) = key_mismatch_from {
+            for j in post_mismatch_check {
+                va[j].check_set_preds_in_val(shapes, span)?;
+                vb[j].check_set_preds_in_val(shapes, span)?;
+            }
+            for &x in &va[start..] {
+                x.check_set_preds_in_val(shapes, span)?;
+            }
+            for &y in &vb[start..] {
+                y.check_set_preds_in_val(shapes, span)?;
+            }
+            return Ok(false);
+        }
+        for j in post_mismatch_check {
+            va[j].check_set_preds_in_val(shapes, span)?;
+            vb[j].check_set_preds_in_val(shapes, span)?;
+        }
+        return Ok(!val_mismatch);
+    }
+    if (ta == TAG_DENSE_ATOM_FUNC || ta == TAG_SPARSE_ATOM_FUNC) && ta == tb {
+        if ta == TAG_DENSE_ATOM_FUNC {
+            let va = a.as_aval_slice();
+            let vb = b.as_aval_slice();
+            if va.len() != vb.len() || a.aux() != b.aux() {
+                for &x in va {
+                    x.check_set_preds_in_val(shapes, span)?;
+                }
+                for &y in vb {
+                    y.check_set_preds_in_val(shapes, span)?;
+                }
+                return Ok(false);
+            }
+            return AVal::aval_slice_tla_eq_with_defer(va, vb, shapes, true, span);
+        }
+        let sa = a.as_sparse_atom_entries();
+        let sb = b.as_sparse_atom_entries();
+        let check_sparse_set_preds = || -> EvalResult<()> {
+            for &(_, v) in sa {
+                v.check_set_preds_in_val(shapes, span)?;
+            }
+            for &(_, v) in sb {
+                v.check_set_preds_in_val(shapes, span)?;
+            }
+            Ok(())
+        };
+        if sa.len() != sb.len() {
+            check_sparse_set_preds()?;
+            return Ok(false);
+        }
+        let has_lazy = a.has_lazy_set() || b.has_lazy_set();
+        let mut deferred: Vec<usize> = Vec::new();
+        for (i, ((ka, va), (kb, vb))) in sa.iter().zip(sb.iter()).enumerate() {
+            if ka != kb {
+                check_sparse_set_preds()?;
+                return Ok(false);
+            }
+            if va.aval_pair_needs_defer(*vb, shapes, span) {
+                deferred.push(i);
+                continue;
+            }
+            if !va.tla_expr_eq(*vb, shapes, span)? {
+                if has_lazy {
+                    for (offset, ((kaj, vaj), (kbj, vbj))) in
+                        sa[i + 1..].iter().zip(&sb[i + 1..]).enumerate()
+                    {
+                        if kaj != kbj {
+                            for &(_, v) in &sa[i + 1 + offset..] {
+                                v.check_set_preds_in_val(shapes, span)?;
+                            }
+                            for &(_, v) in &sb[i + 1 + offset..] {
+                                v.check_set_preds_in_val(shapes, span)?;
+                            }
+                            break;
+                        }
+                        if !vaj.aval_pair_needs_defer(*vbj, shapes, span) {
+                            vaj.check_set_preds_in_val(shapes, span)?;
+                            vbj.check_set_preds_in_val(shapes, span)?;
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        for i in deferred {
+            if !sa[i].1.tla_expr_eq(sb[i].1, shapes, span)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if ta == TAG_DENSE_INT_FUNC && tb == TAG_DENSE_INT_FUNC {
+        let da = a.as_dense_int_func();
+        let db = b.as_dense_int_func();
+        if da.base != db.base || da.vals.len() != db.vals.len() {
+            for &x in da.vals {
+                x.check_set_preds_in_val(shapes, span)?;
+            }
+            for &y in db.vals {
+                y.check_set_preds_in_val(shapes, span)?;
+            }
+            return Ok(false);
+        }
+        return AVal::aval_slice_tla_eq_with_defer(da.vals, db.vals, shapes, true, span);
+    }
+    if (a.tag() == TAG_FUNC && AVal::func_entries_have_str_and_seq(a.as_func_entries()))
+        || (b.tag() == TAG_FUNC && AVal::func_entries_have_str_and_seq(b.as_func_entries()))
+    {
+        return Err(err_type_static(
+            "Attempted to check equality of string with non-string.",
+            span,
+        ));
+    }
+    let ea = collect_func_entries_tlc_order(a, shapes);
+    let eb = collect_func_entries_tlc_order(b, shapes);
+    let check_all_set_preds = || -> EvalResult<()> {
+        for &(k, v) in &ea {
+            k.check_set_preds_in_val(shapes, span)?;
+            v.check_set_preds_in_val(shapes, span)?;
+        }
+        for &(k, v) in &eb {
+            k.check_set_preds_in_val(shapes, span)?;
+            v.check_set_preds_in_val(shapes, span)?;
+        }
+        Ok(())
+    };
+    if ea.len() != eb.len() {
+        check_all_set_preds()?;
+        return Ok(false);
+    }
+    let has_lazy = a.has_lazy_set() || b.has_lazy_set();
+    let mut deferred_pairs: Vec<usize> = Vec::new();
+    let mut deferred_vals: Vec<usize> = Vec::new();
+    for (i, (&(ka, va), &(kb, vb))) in ea.iter().zip(eb.iter()).enumerate() {
+        if ka.aval_pair_needs_defer(kb, shapes, span) {
+            deferred_pairs.push(i);
+            continue;
+        }
+        if !ka.tla_expr_eq(kb, shapes, span)? {
+            check_all_set_preds()?;
+            return Ok(false);
+        }
+        if va.aval_pair_needs_defer(vb, shapes, span) {
+            deferred_vals.push(i);
+            continue;
+        }
+        if !va.tla_expr_eq(vb, shapes, span)? {
+            if has_lazy {
+                for (offset, (&(kaj, vaj), &(kbj, vbj))) in
+                    ea[i + 1..].iter().zip(&eb[i + 1..]).enumerate()
+                {
+                    if !kaj.aval_pair_needs_defer(kbj, shapes, span) {
+                        kaj.check_set_preds_in_val(shapes, span)?;
+                        kbj.check_set_preds_in_val(shapes, span)?;
+                        let keys_match = if kaj.has_lazy_set() || kbj.has_lazy_set() {
+                            kaj.tla_eq(kbj, shapes, span).unwrap_or(false)
+                        } else {
+                            kaj.eq_val(kbj, shapes)
+                        };
+                        if !keys_match {
+                            for &(k, v) in &ea[i + 1 + offset..] {
+                                k.check_set_preds_in_val(shapes, span)?;
+                                v.check_set_preds_in_val(shapes, span)?;
+                            }
+                            for &(k, v) in &eb[i + 1 + offset..] {
+                                k.check_set_preds_in_val(shapes, span)?;
+                                v.check_set_preds_in_val(shapes, span)?;
+                            }
+                            break;
+                        }
+                    }
+                    if !vaj.aval_pair_needs_defer(vbj, shapes, span) {
+                        vaj.check_set_preds_in_val(shapes, span)?;
+                        vbj.check_set_preds_in_val(shapes, span)?;
+                    }
+                }
+            }
+            return Ok(false);
+        }
+    }
+    for i in deferred_vals {
+        if !ea[i].1.tla_expr_eq(eb[i].1, shapes, span)? {
+            return Ok(false);
+        }
+    }
+    for i in deferred_pairs {
+        if !ea[i].0.tla_expr_eq(eb[i].0, shapes, span)? {
+            check_all_set_preds()?;
+            return Ok(false);
+        }
+        if !ea[i].1.tla_expr_eq(eb[i].1, shapes, span)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn aval_seq_as_utf16_str(v: AVal<'_>) -> Option<AVal<'static>> {
+    if v.is_empty_seq_or_func() {
+        return with_active_intern(|intern| AVal::str_id(intern.intern_str("")));
+    }
+    if v.tag() != TAG_SEQ {
+        return None;
+    }
+    let items = v.as_aval_slice();
+    with_active_intern(|intern| {
+        let mut units = Vec::with_capacity(items.len());
+        for &item in items {
+            if item.tag() != TAG_STR {
+                return None;
+            }
+            let slice = intern.get_str_utf16(StrId(item.aux()));
+            if slice.len() != 1 {
+                return None;
+            }
+            units.push(slice[0]);
+        }
+        Some(AVal::str_id(intern.intern_utf16_raw(&units)))
+    })?
+}
+
+fn cmp_aval_with_lazy_func(a: AVal<'_>, b: AVal<'_>, shapes: &ShapeTable) -> Ordering {
+    if a.tag() == TAG_LAZY_FUNC
+        && let Some(cv) = a.to_value(shapes).lazy_func_as_canonical_for_cmp()
+    {
+        let scratch = Bump::with_capacity_bytes(512);
+        if let Ok(ca) = AVal::from_value(&cv, shapes, &scratch) {
+            let cb = b.clone_in(&scratch);
+            return ca.cmp_val(cb, shapes);
+        }
+    }
+    if b.tag() == TAG_LAZY_FUNC
+        && let Some(cv) = b.to_value(shapes).lazy_func_as_canonical_for_cmp()
+    {
+        let scratch = Bump::with_capacity_bytes(512);
+        if let Ok(cb) = AVal::from_value(&cv, shapes, &scratch) {
+            let ca = a.clone_in(&scratch);
+            return ca.cmp_val(cb, shapes);
+        }
+    }
+    if a.tag() == TAG_LAZY_FUNC && b.tag() == TAG_LAZY_FUNC {
+        return a.to_value(shapes).cmp(&b.to_value(shapes));
+    }
+    a.tag().cmp(&b.tag())
 }
 
 #[cfg(test)]
@@ -9189,7 +20078,7 @@ mod tests {
         scratch.reset();
         assert_eq!(
             promoted
-                .apply_fast(AVal::int(2), &shapes, Span::default())
+                .apply_fast(AVal::int(2), &shapes, &dst, Span::default())
                 .unwrap()
                 .as_int(Span::default())
                 .unwrap(),
@@ -9370,7 +20259,7 @@ mod tests {
         assert!(!sparse.domain_contains(AVal::int(1), &shapes, sp).unwrap());
         let mut keys = Vec::new();
         sparse
-            .for_each_entry(&shapes, sp, |k, _| {
+            .for_each_entry(&shapes, &bump, sp, |k, _| {
                 keys.push(k.aux());
                 Ok(true)
             })
@@ -9411,13 +20300,12 @@ mod tests {
             bump.alloc_slice_copy(&[AVal::int(10), AVal::int(20)]),
             false,
         );
-        assert!(
-            seq.apply_int_fast(2, &shapes, sp)
-                .unwrap()
-                .eq_val(seq.apply_fast(AVal::int(2), &shapes, sp).unwrap(), &shapes)
-        );
+        assert!(seq.apply_int_fast(2, &shapes, &bump, sp).unwrap().eq_val(
+            seq.apply_fast(AVal::int(2), &shapes, &bump, sp).unwrap(),
+            &shapes
+        ));
         assert!(matches!(
-            seq.apply_int_fast(3, &shapes, sp).unwrap_err().kind,
+            seq.apply_int_fast(3, &shapes, &bump, sp).unwrap_err().kind,
             EvalErrorKind::IndexOutOfBounds { index: 3, len: 2 }
         ));
         let dense_neg = AVal::dense_int_func(
@@ -9425,14 +20313,13 @@ mod tests {
             bump.alloc_slice_copy(&[AVal::str_id(fa), AVal::str_id(fb)]),
             &bump,
         );
-        assert!(dense_neg.apply_int_fast(-1, &shapes, sp).unwrap().eq_val(
-            dense_neg.apply_fast(AVal::int(-1), &shapes, sp).unwrap(),
-            &shapes
-        ));
-        assert!(matches!(
-            dense_neg.apply_int_fast(5, &shapes, sp).unwrap_err().kind,
-            EvalErrorKind::EvalFailure { .. }
-        ));
+        let got_neg = dense_neg.apply_int_fast(-1, &shapes, &bump, sp).unwrap();
+        let exp_neg = dense_neg
+            .apply_fast(AVal::int(-1), &shapes, &bump, sp)
+            .unwrap();
+        assert!(got_neg.eq_val(exp_neg, &shapes));
+        let err_oob = dense_neg.apply_int_fast(5, &shapes, &bump, sp).unwrap_err();
+        assert!(matches!(err_oob.kind, EvalErrorKind::EvalFailure { .. }));
         let dense_atom = AVal::dense_atom_func(
             r1,
             bump.alloc_slice_copy(&[AVal::int(1), AVal::int(2)]),
@@ -9440,11 +20327,11 @@ mod tests {
         );
         assert_eq!(
             dense_atom
-                .apply_int_fast(1, &shapes, sp)
+                .apply_int_fast(1, &shapes, &bump, sp)
                 .unwrap_err()
                 .message(),
             dense_atom
-                .apply_fast(AVal::int(1), &shapes, sp)
+                .apply_fast(AVal::int(1), &shapes, &bump, sp)
                 .unwrap_err()
                 .message()
         );
@@ -9667,7 +20554,7 @@ mod tests {
         let mut dyn_entries = Vec::new();
         assert!(
             dyn_rec
-                .for_each_entry(&shapes, sp, |k, v| {
+                .for_each_entry(&shapes, &bump, sp, |k, v| {
                     dyn_entries.push((k.to_value(&shapes), v.as_int(sp).unwrap()));
                     Ok(true)
                 })
@@ -9681,7 +20568,7 @@ mod tests {
         let dense_int = AVal::dense_int_func(3, di_vals, &bump);
         let mut di_entries = Vec::new();
         dense_int
-            .for_each_entry(&shapes, sp, |k, v| {
+            .for_each_entry(&shapes, &bump, sp, |k, v| {
                 di_entries.push((k.as_int(sp).unwrap(), v.as_int(sp).unwrap()));
                 Ok(true)
             })
@@ -9740,7 +20627,7 @@ mod tests {
         .unwrap();
         assert!(
             f_tup
-                .apply_fast(seq_key_2, &shapes, sp)
+                .apply_fast(seq_key_2, &shapes, &bump, sp)
                 .unwrap()
                 .bitwise_eq(AVal::int(22))
         );
@@ -9754,7 +20641,7 @@ mod tests {
         );
         let mut ukeys = Vec::new();
         assert!(
-            f1.for_each_domain_union_key(f2, &shapes, sp, sp, |k| {
+            f1.for_each_domain_union_key(f2, &shapes, &bump, sp, sp, |k| {
                 ukeys.push(k.to_value(&shapes));
                 Ok(true)
             })
@@ -9762,29 +20649,29 @@ mod tests {
         );
         assert_eq!(ukeys, vec![Value::Atom(a1), Value::Atom(a2)]);
         assert!(
-            f1.for_each_domain_union_key(AVal::int(0), &shapes, sp, sp, |_| Ok(true))
+            f1.for_each_domain_union_key(AVal::int(0), &shapes, &bump, sp, sp, |_| Ok(true))
                 .is_err()
         );
-        assert!(f1.is_domain_subset_of(f2, &shapes, sp, sp).unwrap());
-        assert!(!f2.is_domain_subset_of(f1, &shapes, sp, sp).unwrap());
+        assert!(f1.is_domain_subset_of(f2, &shapes, &bump, sp, sp).unwrap());
+        assert!(!f2.is_domain_subset_of(f1, &shapes, &bump, sp, sp).unwrap());
         assert!(
             rec_one
-                .is_domain_subset_of(rec_one, &shapes, sp, sp)
+                .is_domain_subset_of(rec_one, &shapes, &bump, sp, sp)
                 .unwrap()
         );
         assert!(
             !rec_one
-                .is_domain_subset_of(rec_two, &shapes, sp, sp)
+                .is_domain_subset_of(rec_two, &shapes, &bump, sp, sp)
                 .unwrap()
         );
         assert!(
             AVal::empty_seq()
-                .is_domain_subset_of(AVal::int(0), &shapes, sp, sp)
+                .is_domain_subset_of(AVal::int(0), &shapes, &bump, sp, sp)
                 .is_err()
         );
         assert!(
             AVal::int(0)
-                .is_domain_subset_of(f1, &shapes, sp, sp)
+                .is_domain_subset_of(f1, &shapes, &bump, sp, sp)
                 .is_err()
         );
         let pair_set = AVal::make_set(
@@ -9865,25 +20752,34 @@ mod tests {
             AVal::make_func(&[(r_k1, AVal::str_id(StrId(20)))], &shapes, &bump, sp).unwrap();
         assert!(
             f_rec
-                .get_opt(r_k1_imm, &shapes, sp)
+                .get_opt(r_k1_imm, &shapes, &bump, sp)
                 .unwrap()
                 .unwrap()
                 .bitwise_eq(AVal::str_id(StrId(20)))
         );
-        assert!(f_rec.get_opt(r_k2, &shapes, sp).unwrap().is_none());
-        assert!(f_rec.get_opt(AVal::int(5), &shapes, sp).unwrap().is_none());
-        assert!(AVal::int(5).get_opt(r_k1, &shapes, sp).is_err());
+        assert!(f_rec.get_opt(r_k2, &shapes, &bump, sp).unwrap().is_none());
+        assert!(
+            f_rec
+                .get_opt(AVal::int(5), &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        assert!(AVal::int(5).get_opt(r_k1, &shapes, &bump, sp).is_err());
 
         let seq = AVal::make_seq(&[AVal::int(10), AVal::int(20)], &bump);
         assert!(
-            seq.get_opt(AVal::int(2), &shapes, sp)
+            seq.get_opt(AVal::int(2), &shapes, &bump, sp)
                 .unwrap()
                 .unwrap()
                 .bitwise_eq(AVal::int(20))
         );
-        assert!(seq.get_opt(AVal::int(3), &shapes, sp).unwrap().is_none());
         assert!(
-            seq.get_opt(AVal::str_id(StrId(1)), &shapes, sp)
+            seq.get_opt(AVal::int(3), &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            seq.get_opt(AVal::str_id(StrId(1)), &shapes, &bump, sp)
                 .unwrap()
                 .is_none()
         );
@@ -10195,56 +21091,62 @@ mod tests {
         .unwrap();
         assert!(
             f_small
-                .apply_fast(AVal::int(7), &shapes, span)
+                .apply_fast(AVal::int(7), &shapes, &bump, span)
                 .unwrap()
                 .eq_val(AVal::str_id(f_gen), &shapes)
         );
         assert!(
             f_small
-                .get_opt(AVal::int(8), &shapes, span)
+                .get_opt(AVal::int(8), &shapes, &bump, span)
                 .unwrap()
                 .is_none()
         );
         assert!(
             f_small
-                .apply_fast(AVal::str_id(f_first), &shapes, span)
+                .apply_fast(AVal::str_id(f_first), &shapes, &bump, span)
                 .unwrap()
                 .eq_val(AVal::int(11), &shapes)
         );
         assert!(
             f_small
-                .apply_fast(AVal::atom(a1), &shapes, span)
+                .apply_fast(AVal::atom(a1), &shapes, &bump, span)
                 .unwrap()
                 .eq_val(AVal::int(22), &shapes)
         );
         // Negative mutation check: bitset {1, 2} must still match pointer-tagged LazySet key {1, 2}.
         assert!(
             f_small
-                .apply_fast(AVal::int_set((1u64 << 1) | (1u64 << 2)), &shapes, span)
+                .apply_fast(
+                    AVal::int_set((1u64 << 1) | (1u64 << 2)),
+                    &shapes,
+                    &bump,
+                    span
+                )
                 .unwrap()
                 .eq_val(AVal::int(44), &shapes)
         );
         // Pointer-equal AND distinct-allocation 2-field immediate record lookup.
         assert!(
             f_small
-                .apply_fast(r0_a, &shapes, span)
+                .apply_fast(r0_a, &shapes, &bump, span)
                 .unwrap()
                 .eq_val(AVal::int(33), &shapes)
         );
         assert!(
             f_small
-                .apply_fast(r0_b, &shapes, span)
+                .apply_fast(r0_b, &shapes, &bump, span)
                 .unwrap()
                 .eq_val(AVal::int(33), &shapes)
         );
-        assert!(f_small.get_opt(r1, &shapes, span).unwrap().is_none());
+        assert!(f_small.get_opt(r1, &shapes, &bump, span).unwrap().is_none());
 
         // 2. func_without singleton TAG_SET fast path (hit, miss -> same pointer, and non-singleton).
+        let r2 = AVal::make_record_with_shape(rec_shape, &[AVal::int(9), AVal::int(9)], &bump);
         let f_recs = AVal::make_func(
             &[
                 (r0_a, AVal::int(100)),
                 (r1, AVal::int(200)),
-                (AVal::int(9), AVal::int(300)),
+                (r2, AVal::int(300)),
             ],
             &shapes,
             &bump,
@@ -10253,10 +21155,15 @@ mod tests {
         .unwrap();
         let rem_hit = AVal::canonicalize_sorted_unique_set(bump.alloc_slice_copy(&[r0_b]), &bump);
         let without_hit = f_recs.func_without(rem_hit, &shapes, &bump, span).unwrap();
-        assert!(without_hit.get_opt(r0_a, &shapes, span).unwrap().is_none());
         assert!(
             without_hit
-                .apply_fast(r1, &shapes, span)
+                .get_opt(r0_a, &shapes, &bump, span)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            without_hit
+                .apply_fast(r1, &shapes, &bump, span)
                 .unwrap()
                 .eq_val(AVal::int(200), &shapes)
         );
@@ -10272,13 +21179,13 @@ mod tests {
             .unwrap();
         assert!(
             without_multi
-                .get_opt(r0_a, &shapes, span)
+                .get_opt(r0_a, &shapes, &bump, span)
                 .unwrap()
                 .is_none()
         );
         assert!(
             without_multi
-                .apply_fast(AVal::int(9), &shapes, span)
+                .apply_fast(r2, &shapes, &bump, span)
                 .unwrap()
                 .eq_val(AVal::int(300), &shapes)
         );
@@ -10556,7 +21463,7 @@ mod tests {
         assert_eq!(dense64.aux(), 0);
         assert!(
             dense64
-                .apply_fast(AVal::atom(AtomId(63)), &shapes, sp)
+                .apply_fast(AVal::atom(AtomId(63)), &shapes, &bump, sp)
                 .unwrap()
                 .eq_val(AVal::int(126), &shapes)
         );
@@ -10612,7 +21519,7 @@ mod tests {
             AVal::make_func(&[(tup_with_lazy, AVal::int(10))], &shapes, &bump, sp).unwrap();
         assert!(
             f_lazy
-                .apply_fast(tup_explicit, &shapes, sp)
+                .apply_fast(tup_explicit, &shapes, &bump, sp)
                 .unwrap()
                 .eq_val(AVal::int(10), &shapes)
         );
@@ -10627,7 +21534,7 @@ mod tests {
             .unwrap();
         assert!(
             f_lazy_upd
-                .apply_fast(tup_with_lazy, &shapes, sp)
+                .apply_fast(tup_with_lazy, &shapes, &bump, sp)
                 .unwrap()
                 .eq_val(AVal::int(20), &shapes)
         );
@@ -10784,12 +21691,12 @@ mod tests {
             .unwrap();
         assert_eq!(unioned_lazy.cardinality(&shapes, &bump, sp).unwrap(), 1);
 
-        let rec_seq = AVal::make_record_with_shape(ShapeId(0), &[AVal::empty_seq()], &bump);
-        let lhs_u = AVal::make_set(&[rec_seq], &shapes, &bump, sp)
+        let rec_set = AVal::make_record_with_shape(ShapeId(0), &[AVal::int_set(0b100)], &bump);
+        let lhs_u = AVal::make_set(&[rec_set], &shapes, &bump, sp)
             .unwrap()
             .union_singleton(lazy_rec, &shapes, &bump, sp)
             .unwrap();
-        let rhs_u = AVal::make_set(&[rec_seq, exp_rec], &shapes, &bump, sp).unwrap();
+        let rhs_u = AVal::make_set(&[rec_set, exp_rec], &shapes, &bump, sp).unwrap();
         assert!(lhs_u.eq_val(rhs_u, &shapes));
         assert_eq!(
             fingerprint128_aval_nosym(lhs_u, &shapes).unwrap(),
@@ -10994,7 +21901,7 @@ mod tests {
         );
         assert!(
             func_val
-                .apply_fast(func_key_exp, &shapes, sp)
+                .apply_fast(func_key_exp, &shapes, &bump, sp)
                 .unwrap()
                 .eq_val(AVal::int(1), &shapes)
         );
@@ -11204,7 +22111,7 @@ mod tests {
         );
         assert_eq!(
             big_fn
-                .get_opt(lazy_sub_empty, &shapes, sp)
+                .get_opt(lazy_sub_empty, &shapes, &bump, sp)
                 .unwrap()
                 .unwrap()
                 .as_int(sp)
@@ -11216,7 +22123,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             big_fn_upd
-                .apply_fast(set_of_empty, &shapes, sp)
+                .apply_fast(set_of_empty, &shapes, &bump, sp)
                 .unwrap()
                 .as_int(sp)
                 .unwrap(),
@@ -11634,7 +22541,7 @@ mod tests {
         let fn_nat = AVal::make_func(&[(nat1, AVal::int(1))], &shapes, &bump, sp).unwrap();
         assert_eq!(
             fn_nat
-                .apply_fast(nat2, &shapes, sp)
+                .apply_fast(nat2, &shapes, &bump, sp)
                 .unwrap()
                 .as_int(sp)
                 .unwrap(),
@@ -11710,7 +22617,7 @@ mod tests {
             .unwrap();
         assert!(
             fn_nat_only
-                .apply_fast(nat, &shapes, sp)
+                .apply_fast(nat, &shapes, &bump, sp)
                 .unwrap()
                 .bitwise_eq(AVal::int(9))
         );
@@ -12080,7 +22987,7 @@ mod tests {
         assert_eq!(f_lazy.as_func_entries().len(), 2);
         assert!(
             f_lazy
-                .apply_fast(k_canon, &shapes, sp)
+                .apply_fast(k_canon, &shapes, &bump, sp)
                 .unwrap()
                 .eq_val(AVal::int(11), &shapes)
         );
@@ -12210,7 +23117,7 @@ mod tests {
         );
         assert!(
             f_rec_dup
-                .apply_fast(rec_fs_nat, &shapes, sp)
+                .apply_fast(rec_fs_nat, &shapes, &bump, sp)
                 .unwrap()
                 .eq_val(AVal::int(1), &shapes)
         );
@@ -12230,7 +23137,7 @@ mod tests {
         let f_fs25 = AVal::make_func(&[(fs25, AVal::int(99))], &shapes, &bump, sp).unwrap();
         assert!(
             f_fs25
-                .apply_fast(fs25, &shapes, sp)
+                .apply_fast(fs25, &shapes, &bump, sp)
                 .unwrap()
                 .eq_val(AVal::int(99), &shapes)
         );
@@ -12294,7 +23201,7 @@ mod tests {
         let func = AVal::finish_func_from_ordered_vec(f_pairs, s_filtered, &shapes, sp).unwrap();
         for &rec in &streamed {
             let want_b = rec.try_field_fast(fb, &shapes).expect("field b");
-            let got = func.apply_fast(rec, &shapes, sp).unwrap();
+            let got = func.apply_fast(rec, &shapes, &bump, sp).unwrap();
             assert!(got.eq_val(want_b, &shapes));
         }
     }
@@ -12365,5 +23272,5159 @@ mod tests {
             funcset_cardinality(AVal::empty_set(), AVal::empty_set(), &shapes, &bump, sp).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn m2_1_aval_any_real_infinity_and_ith_element() {
+        use crate::hir::BinOp;
+
+        let bump = Bump::with_capacity_bytes(65536);
+        let shapes = ShapeTable::empty();
+        let sp = Span::default();
+
+        // Any semantics
+        let any = AVal::make_builtin_set(BuiltinSet::Any, &bump);
+        assert!(any.contains_fast(AVal::int(7), &shapes, &bump, sp).unwrap());
+        assert!(any.contains_fast(any, &shapes, &bump, sp).unwrap());
+        assert!(!any.is_finite_set(&shapes, sp).unwrap());
+        let r13 = AVal::make_int_range(1, 3, &bump);
+        assert!(r13.is_subset_of(any, &shapes, &bump, sp).unwrap());
+        assert!(any.is_subset_of(any, &shapes, &bump, sp).is_err());
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        assert!(nat.is_subset_of(any, &shapes, &bump, sp).is_err());
+        assert!(any.tla_eq(any, &shapes, sp).is_err());
+        assert!(any.tla_eq(AVal::int(1), &shapes, sp).is_err());
+        assert!(
+            any.intersect(r13, &shapes, &bump, sp)
+                .unwrap()
+                .tla_eq(r13, &shapes, sp)
+                .unwrap()
+        );
+        assert!(
+            r13.set_diff(any, &shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+
+        // Real / Infinity round-trip + fingerprinting + arithmetic
+        let half = AVal::make_rational(2, 4, &bump, sp).unwrap();
+        let inf_pos = AVal::infinity(false);
+        let inf_neg = AVal::infinity(true);
+        assert_eq!(half.to_value(&shapes), Value::Real(1, 2));
+        assert_eq!(inf_pos.to_value(&shapes), Value::Infinity(false));
+        assert_eq!(inf_neg.to_value(&shapes), Value::Infinity(true));
+        let back = AVal::from_value(&Value::Real(3, 5), &shapes, &bump).unwrap();
+        assert_eq!(back.to_value(&shapes), Value::Real(3, 5));
+
+        let fp_half = fingerprint128_aval_slice(&[half], &shapes, None).unwrap();
+        let fp_back = fingerprint128_aval_slice(&[back], &shapes, None).unwrap();
+        let fp_inf = fingerprint128_aval_slice(&[inf_pos], &shapes, None).unwrap();
+        assert_ne!(fp_half, fp_back);
+        assert_ne!(fp_inf, fp_half);
+
+        let sum = half.arith_binop(BinOp::Add, back, &bump, sp).unwrap();
+        assert_eq!(sum.to_value(&shapes), Value::Real(11, 10));
+        assert!(half.arith_cmp(BinOp::Lt, back, sp).unwrap());
+        assert!(inf_pos.arith_cmp(BinOp::Gt, back, sp).unwrap());
+
+        let real_set = AVal::make_builtin_set(BuiltinSet::Real, &bump);
+        assert!(real_set.contains_fast(half, &shapes, &bump, sp).unwrap());
+        assert!(!real_set.contains_fast(inf_pos, &shapes, &bump, sp).unwrap());
+
+        // Non-enumerating ith_element on FuncSet
+        let fs = AVal::make_func_set(r13, AVal::make_int_range(1, 4, &bump), &shapes, &bump);
+        assert_eq!(fs.exact_cardinality_u128(&shapes, &bump, sp).unwrap(), 64);
+        let e0 = fs.ith_element(0, &shapes, &bump, sp).unwrap();
+        let e63 = fs.ith_element(63, &shapes, &bump, sp).unwrap();
+        assert!(fs.contains_fast(e0, &shapes, &bump, sp).unwrap());
+        assert!(fs.contains_fast(e63, &shapes, &bump, sp).unwrap());
+        assert!(!e0.eq_val(e63, &shapes));
+    }
+
+    #[test]
+    fn m3_2_aval_expr_comparability_atom_and_set_pred_arena_lifecycle() {
+        #[derive(Debug)]
+        struct EvenIntPred;
+        impl SetPredEval for EvenIntPred {
+            fn pred_holds(&self, elem: &Value, _span: Span) -> EvalResult<bool> {
+                match elem {
+                    Value::Int(n) => Ok(n % 2 == 0),
+                    _ => unreachable!("base membership rejects non-ints"),
+                }
+            }
+            fn identity_tag(&self) -> usize {
+                7
+            }
+        }
+        let sp = Span::default();
+        let shapes = ShapeTable::empty();
+        let mut bump = Bump::new();
+        let a0 = AVal::atom(AtomId(0));
+        let s0 = AVal::str_id(StrId(0));
+
+        assert!(!a0.eq_scalar_expr(AVal::int(1), &shapes, sp).unwrap());
+        assert!(matches!(
+            s0.eq_scalar_expr(AVal::int(1), &shapes, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            s0.in_int_set_mask_expr(0b11, &shapes, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(!a0.in_int_set_mask_expr(0b11, &shapes, sp).unwrap());
+        let seq = AVal::make_seq(&[AVal::int(10), AVal::int(20)], &bump);
+        assert!(matches!(
+            seq.domain_contains_expr(s0, &shapes, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(!seq.domain_contains_expr(a0, &shapes, sp).unwrap());
+
+        let pred_arc: Arc<dyn SetPredEval> = Arc::new(EvenIntPred);
+        {
+            let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+            let spred = AVal::make_set_pred(nat, Arc::clone(&pred_arc), &bump);
+            assert_eq!(Arc::strong_count(&pred_arc), 2);
+            assert!(
+                spred
+                    .contains_expr(AVal::int(4), &shapes, &bump, sp)
+                    .unwrap()
+            );
+            assert!(
+                !spred
+                    .contains_expr(AVal::int(3), &shapes, &bump, sp)
+                    .unwrap()
+            );
+            assert!(!spred.contains_expr(a0, &shapes, &bump, sp).unwrap());
+            let bump2 = Bump::new();
+            let cloned = spred.clone_in(&bump2);
+            assert_eq!(Arc::strong_count(&pred_arc), 3);
+            assert!(
+                cloned
+                    .contains_expr(AVal::int(6), &shapes, &bump2, sp)
+                    .unwrap()
+            );
+            let frozen = bump2.into_frozen();
+            assert_eq!(Arc::strong_count(&pred_arc), 3);
+            drop(frozen);
+            assert_eq!(Arc::strong_count(&pred_arc), 2);
+        }
+        bump.reset();
+        assert_eq!(Arc::strong_count(&pred_arc), 1);
+    }
+
+    #[derive(Debug)]
+    struct MockLazyFuncEval {
+        dom: Value,
+        offset: i64,
+        tag: usize,
+    }
+
+    impl crate::LazyFuncEval for MockLazyFuncEval {
+        fn domain(&self) -> &Value {
+            &self.dom
+        }
+
+        fn eval_at(&self, key: &Value, span: Span) -> EvalResult<Value> {
+            match key {
+                Value::Int(n) => Ok(Value::Int(n + self.offset)),
+                Value::Str(_) => Ok(Value::Int(self.offset)),
+                _ => Err(EvalError::new(
+                    EvalErrorKind::TypeError {
+                        message: format!("Expected Int key, got {key:?}"),
+                    },
+                    span,
+                )),
+            }
+        }
+
+        fn identity_tag(&self) -> usize {
+            self.tag
+        }
+    }
+
+    #[test]
+    fn aval_lazy_func_infinite_and_except_coverage() {
+        let intern = InternTable::new();
+        let f_a = intern.intern_str("a");
+        let shapes = ShapeTable::with_static_shapes(1, &[&[f_a]]);
+        let bump = Bump::new();
+        let sp = Span::default();
+
+        // Infinite domain LazyFunc: [n \in Nat |-> n + 10]
+        let nat_dom_val = Value::LazySet(Arc::new(crate::value::LazySet::Builtin(BuiltinSet::Nat)));
+        let inf_lf = Arc::new(LazyFunc::new(Arc::new(MockLazyFuncEval {
+            dom: nat_dom_val,
+            offset: 10,
+            tag: 101,
+        })));
+        let inf_aval = AVal::make_lazy_func(Arc::clone(&inf_lf), &bump);
+        assert_eq!(inf_aval.tag(), TAG_LAZY_FUNC);
+        assert!(inf_aval.is_func_like());
+        assert!(inf_aval.is_infinite_lazy_func());
+
+        // apply_fast & get_opt & domain
+        assert_eq!(
+            inf_aval
+                .apply_fast(AVal::int(5), &shapes, &bump, sp)
+                .unwrap()
+                .as_int(sp)
+                .unwrap(),
+            15
+        );
+        assert_eq!(
+            inf_aval
+                .get_opt(AVal::int(7), &shapes, &bump, sp)
+                .unwrap()
+                .unwrap()
+                .as_int(sp)
+                .unwrap(),
+            17
+        );
+        assert!(
+            inf_aval
+                .get_opt(AVal::int(-1), &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        let dom = inf_aval.domain(&shapes, &bump, sp).unwrap();
+        assert!(dom.contains_fast(AVal::int(0), &shapes, &bump, sp).unwrap());
+        assert!(
+            !dom.contains_fast(AVal::int(-1), &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        let apply_int = |f: AVal<'_>, k: AVal<'_>| {
+            f.apply_fast(k, &shapes, &bump, sp)
+                .unwrap()
+                .as_int(sp)
+                .unwrap()
+        };
+
+        // except_single_index & except_path
+        let updated = inf_aval
+            .except_single_index(
+                AVal::int(5),
+                |old| Ok(AVal::int(old.as_int(sp)? * 2)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        assert_eq!(apply_int(updated, AVal::int(5)), 30);
+        assert_eq!(apply_int(updated, AVal::int(6)), 16);
+        let path_upd = updated
+            .except_path(
+                &[ExceptStepVal::Key(AVal::int(6))],
+                |old| Ok(AVal::int(old.as_int(sp)? + 100)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        assert_eq!(apply_int(path_upd, AVal::int(6)), 116);
+
+        // except_single_field on Str-domain LazyFunc
+        let rec_dom = Value::Set([Value::Str(f_a)].into());
+        let rec_lf = Arc::new(LazyFunc::new(Arc::new(MockLazyFuncEval {
+            dom: rec_dom,
+            offset: 0,
+            tag: 102,
+        })));
+        let rec_fn_aval = AVal::make_lazy_func(rec_lf, &bump);
+        let rec_fn_upd = rec_fn_aval
+            .except_single_field(f_a, |_| Ok(AVal::int(99)), &shapes, &bump, sp)
+            .unwrap();
+        assert_eq!(apply_int(rec_fn_upd, AVal::str_id(f_a)), 99);
+    }
+
+    #[test]
+    fn aval_lazy_func_refcount_and_roundtrip_coverage() {
+        let intern = InternTable::new();
+        let f_a = intern.intern_str("a");
+        let shapes = ShapeTable::with_static_shapes(1, &[&[f_a]]);
+        let mut bump = Bump::new();
+        let sp = Span::default();
+
+        let nat_dom_val = Value::LazySet(Arc::new(crate::value::LazySet::Builtin(BuiltinSet::Nat)));
+        let inf_lf = Arc::new(LazyFunc::new(Arc::new(MockLazyFuncEval {
+            dom: nat_dom_val,
+            offset: 10,
+            tag: 101,
+        })));
+        let inf_aval = AVal::make_lazy_func(Arc::clone(&inf_lf), &bump);
+        let updated = inf_aval
+            .except_single_index(
+                AVal::int(5),
+                |old| Ok(AVal::int(old.as_int(sp)? * 2)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+
+        // FuncSet membership & InfiniteSet on fingerprint128_aval + Value roundtrip
+        let nat_dom_set = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let fs_nat_nat = AVal::make_func_set(nat_dom_set, nat_dom_set, &shapes, &bump);
+        assert!(matches!(
+            fs_nat_nat
+                .contains_fast(updated, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+        assert!(matches!(
+            fingerprint128_aval(inf_aval, &shapes, None)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+        let converted_val = updated.to_value(&shapes);
+        let rebuilt_aval = AVal::from_value(&converted_val, &shapes, &bump).unwrap();
+        assert_eq!(rebuilt_aval.tag(), TAG_LAZY_FUNC);
+        assert_eq!(
+            rebuilt_aval
+                .apply_fast(AVal::int(5), &shapes, &bump, sp)
+                .unwrap()
+                .as_int(sp)
+                .unwrap(),
+            30
+        );
+
+        // Bump clone_in, into_frozen, drop, and reset Arc strong_count refcount tracking
+        let bump2 = Bump::new();
+        {
+            let cloned = inf_aval.clone_in(&bump2);
+            assert!(Arc::strong_count(&inf_lf) >= 3);
+            let _ = cloned;
+        }
+        let frozen = bump2.into_frozen();
+        drop(frozen);
+        drop(converted_val);
+        let _ = rebuilt_aval;
+        // inf_aval + updated still hold refs in bump; after bump.reset() only inf_lf holds 1.
+        bump.reset();
+        assert_eq!(Arc::strong_count(&inf_lf), 1);
+    }
+
+    #[test]
+    fn aval_lazy_func_finite_eq_and_fp_coverage() {
+        let intern = InternTable::new();
+        let f_a = intern.intern_str("a");
+        let shapes = ShapeTable::with_static_shapes(1, &[&[f_a]]);
+        let bump = Bump::new();
+        let sp = Span::default();
+        let nat_dom_set = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let nat_dom_val = Value::LazySet(Arc::new(crate::value::LazySet::Builtin(BuiltinSet::Nat)));
+        let inf_lf = Arc::new(LazyFunc::new(Arc::new(MockLazyFuncEval {
+            dom: nat_dom_val,
+            offset: 10,
+            tag: 101,
+        })));
+        let inf_aval = AVal::make_lazy_func(Arc::clone(&inf_lf), &bump);
+
+        // Finite LazyFunc equality, tla_eq, tla_expr_eq, cmp_val, and fingerprint parity vs Seq
+        let fin_dom = Value::IntRange(1, 2);
+        let fin_lf = Arc::new(LazyFunc::new(Arc::new(MockLazyFuncEval {
+            dom: fin_dom,
+            offset: 10,
+            tag: 103,
+        })));
+        let fin_aval = AVal::make_lazy_func(Arc::clone(&fin_lf), &bump);
+        let fs_12_nat = AVal::make_func_set(
+            AVal::make_int_range(1, 2, &bump),
+            nat_dom_set,
+            &shapes,
+            &bump,
+        );
+        assert!(
+            fs_12_nat
+                .contains_fast(fin_aval, &shapes, &bump, sp)
+                .unwrap()
+        );
+        let seq_equiv = AVal::make_seq(&[AVal::int(11), AVal::int(12)], &bump);
+        assert!(fin_aval.eq_val(seq_equiv, &shapes));
+        assert!(fin_aval.tla_eq(seq_equiv, &shapes, sp).unwrap());
+        assert!(fin_aval.tla_expr_eq(seq_equiv, &shapes, sp).unwrap());
+        assert_eq!(fin_aval.cmp_val(seq_equiv, &shapes), Ordering::Equal);
+        assert_eq!(
+            fingerprint128_aval(fin_aval, &shapes, None).unwrap(),
+            fingerprint128_aval(seq_equiv, &shapes, None).unwrap()
+        );
+
+        // Infinite LazyFunc equality/tla_eq/tla_expr_eq errors InfiniteSet when canonicalization needed
+        assert!(matches!(
+            inf_aval.tla_eq(seq_equiv, &shapes, sp).unwrap_err().kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+        assert!(matches!(
+            inf_aval
+                .tla_expr_eq(seq_equiv, &shapes, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+    }
+
+    #[test]
+    fn aval_has_dynamic_text_ignores_static_lazy_and_detects_dynamic_inside_lazy() {
+        let intern = InternTable::from_seeded(&["static_s"], &["static_a"]);
+        let static_str_count = u16::try_from(intern.str_count()).unwrap();
+        let static_atom_count = u16::try_from(intern.atom_count()).unwrap();
+        let static_s = intern.intern_str("static_s");
+        let dyn_s = intern.intern_str("dyn_s");
+        let static_a = intern.intern_atom("static_a");
+        let dyn_a = intern.intern_atom("dyn_a");
+        let shapes = ShapeTable::empty();
+        let bump = Bump::new();
+        let sp = Span::default();
+
+        // Static LazySet values MUST return false for has_dynamic_text.
+        let static_set = AVal::make_set(&[AVal::int(1)], &shapes, &bump, sp).unwrap();
+        let static_subset = AVal::make_subset(static_set, &bump);
+        assert!(!static_subset.has_dynamic_text(&shapes, static_str_count, static_atom_count));
+        assert!(static_subset.has_dynamic_text_or_lazy(
+            &shapes,
+            static_str_count,
+            static_atom_count
+        ));
+
+        let static_str_set = AVal::make_set(&[AVal::str_id(static_s)], &shapes, &bump, sp).unwrap();
+        let static_str_subset = AVal::make_subset(static_str_set, &bump);
+        assert!(!static_str_subset.has_dynamic_text(&shapes, static_str_count, static_atom_count));
+
+        let static_atom_subset = AVal::make_subset(AVal::atom_set(1u64 << static_a.0), &bump);
+        assert!(!static_atom_subset.has_dynamic_text(&shapes, static_str_count, static_atom_count));
+
+        // Dynamic text/atoms inside LazySet MUST return true.
+        let dyn_str_set = AVal::make_set(&[AVal::str_id(dyn_s)], &shapes, &bump, sp).unwrap();
+        let dyn_str_subset = AVal::make_subset(dyn_str_set, &bump);
+        assert!(dyn_str_subset.has_dynamic_text(&shapes, static_str_count, static_atom_count));
+
+        let dyn_atom_subset = AVal::make_subset(AVal::atom_set(1u64 << dyn_a.0), &bump);
+        assert!(dyn_atom_subset.has_dynamic_text(&shapes, static_str_count, static_atom_count));
+
+        // Finite LazyFunc with static values returns false; dynamic override returns true.
+        let fin_lf = Arc::new(LazyFunc::new(Arc::new(MockLazyFuncEval {
+            dom: Value::IntRange(1, 2),
+            offset: 10,
+            tag: 104,
+        })));
+        let fin_lf_aval = AVal::make_lazy_func(fin_lf, &bump);
+        assert!(!fin_lf_aval.has_dynamic_text(&shapes, static_str_count, static_atom_count));
+
+        let dyn_lf_aval = fin_lf_aval
+            .except_single_index(
+                AVal::int(1),
+                |_| Ok(AVal::str_id(dyn_s)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        assert!(dyn_lf_aval.has_dynamic_text(&shapes, static_str_count, static_atom_count));
+    }
+
+    #[test]
+    fn tier2_next_is_spec_eval_err_tags_domain_and_preserves_seq_builtins() {
+        #[derive(Debug)]
+        struct InnerHeadErrEval(Value);
+        impl crate::value::LazyFuncEval for InnerHeadErrEval {
+            fn domain(&self) -> &Value {
+                &self.0
+            }
+            fn eval_at(&self, _key: &Value, span: Span) -> EvalResult<Value> {
+                Err(EvalError::new(
+                    EvalErrorKind::IndexOutOfBounds { index: 1, len: 0 },
+                    span,
+                ))
+            }
+            fn identity_tag(&self) -> usize {
+                999_001
+            }
+        }
+
+        let intern = InternTable::from_seeded(&["a", "b"], &["r1"]);
+        let sa = intern.intern_str("a");
+        let sb = intern.intern_str("b");
+        let r1 = intern.intern_atom("r1");
+        let shapes = ShapeTable::empty();
+        let bump = Bump::new();
+        let sp = Span::default();
+
+        // Value::apply / Value::field tag direct domain/index/field errors.
+        let v_seq = Value::Seq(Arc::from(vec![Value::Int(10), Value::Int(20)]));
+        let v_seq_oob = v_seq.apply(&Value::Int(99), sp).unwrap_err();
+        assert!(matches!(
+            v_seq_oob.kind,
+            EvalErrorKind::IndexOutOfBounds { index: 99, len: 2 }
+        ));
+        assert!(v_seq_oob.next_is_spec_eval_err);
+
+        let v_seq_type = v_seq.apply(&Value::Str(sa), sp).unwrap_err();
+        assert!(v_seq_type.next_is_spec_eval_err);
+
+        let v_non_func = Value::Int(1).apply(&Value::Int(1), sp).unwrap_err();
+        assert!(v_non_func.next_is_spec_eval_err);
+
+        let v_rec = Value::make_record(vec![(sa, Value::Int(1))]);
+        let v_rec_err = v_rec.field(sb, sp).unwrap_err();
+        assert!(v_rec_err.next_is_spec_eval_err);
+
+        let v_func = Value::make_func(vec![(Value::Atom(r1), Value::Int(1))], sp).unwrap();
+        let v_func_err = v_func.apply(&Value::Int(1), sp).unwrap_err();
+        assert!(v_func_err.next_is_spec_eval_err);
+
+        // Value::apply_lazy_func tags domain errors, but does NOT tag inner eval_at errors.
+        let lf = Value::LazyFunc(Arc::new(LazyFunc::new(Arc::new(InnerHeadErrEval(
+            Value::IntRange(1, 2),
+        )))));
+        assert!(
+            lf.apply(&Value::Int(99), sp)
+                .unwrap_err()
+                .next_is_spec_eval_err
+        );
+        let lf_inner = lf.apply(&Value::Int(1), sp).unwrap_err();
+        assert!(matches!(
+            lf_inner.kind,
+            EvalErrorKind::IndexOutOfBounds { index: 1, len: 0 }
+        ));
+        assert!(!lf_inner.next_is_spec_eval_err);
+
+        // AVal::apply_fast / apply_int_fast / field_slow / apply_other tag direct errors.
+        let a_seq = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(10), AVal::int(20)]),
+            false,
+        );
+        let a_oob_fast = a_seq
+            .apply_fast(AVal::int(99), &shapes, &bump, sp)
+            .unwrap_err();
+        assert!(matches!(
+            a_oob_fast.kind,
+            EvalErrorKind::IndexOutOfBounds { index: 99, len: 2 }
+        ));
+        assert!(a_oob_fast.next_is_spec_eval_err);
+
+        let a_oob_int = a_seq.apply_int_fast(99, &shapes, &bump, sp).unwrap_err();
+        assert!(matches!(
+            a_oob_int.kind,
+            EvalErrorKind::IndexOutOfBounds { index: 99, len: 2 }
+        ));
+        assert!(a_oob_int.next_is_spec_eval_err);
+
+        let a_rec = AVal::make_record_dynamic(&[(sa, AVal::int(1))], &shapes, &bump);
+        assert!(
+            a_rec
+                .field_fast(sb, &shapes, sp)
+                .unwrap_err()
+                .next_is_spec_eval_err
+        );
+        assert!(
+            AVal::int(1)
+                .apply_fast(AVal::int(1), &shapes, &bump, sp)
+                .unwrap_err()
+                .next_is_spec_eval_err
+        );
+
+        // AVal::seq_head / seq_tail / subseq must NOT set next_is_spec_eval_err.
+        let empty = AVal::empty_seq();
+        assert!(!empty.seq_head(sp).unwrap_err().next_is_spec_eval_err);
+        assert!(!empty.seq_tail(sp).unwrap_err().next_is_spec_eval_err);
+        assert!(!empty.subseq(1, 2, sp).unwrap_err().next_is_spec_eval_err);
+    }
+
+    #[test]
+    fn aval_large_set_pred_cardinality_empty_eq_and_funcset_streaming() {
+        #[derive(Debug)]
+        struct SmallRecPred(StrId, StrId);
+
+        impl super::SetPredEval for SmallRecPred {
+            fn pred_holds(&self, elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(matches!(
+                    elem,
+                    Value::Record(r)
+                        if r.iter().any(|(k, v)| *k == self.0 && *v == Value::Int(0))
+                            && r.iter().any(|(k, v)| *k == self.1 && matches!(v, Value::Int(b) if *b < 4))
+                ))
+            }
+
+            fn identity_tag(&self) -> usize {
+                0x6a6a
+            }
+        }
+
+        #[derive(Debug)]
+        struct AllTrueRecPred;
+
+        impl super::SetPredEval for AllTrueRecPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(true)
+            }
+
+            fn identity_tag(&self) -> usize {
+                0x6b6b
+            }
+        }
+
+        #[derive(Debug)]
+        struct AllFalseRecPred;
+
+        impl super::SetPredEval for AllFalseRecPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(false)
+            }
+
+            fn identity_tag(&self) -> usize {
+                0x6c6c
+            }
+        }
+
+        #[derive(Debug)]
+        struct TailZeroFuncPred;
+
+        impl super::SetPredEval for TailZeroFuncPred {
+            fn pred_holds(&self, elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(matches!(
+                    elem,
+                    Value::Seq(items) if items.len() == 21 && items[1..].iter().all(|v| *v == Value::Int(0))
+                ))
+            }
+
+            fn identity_tag(&self) -> usize {
+                0x6d6d
+            }
+        }
+
+        let intern = InternTable::new();
+        let sa = intern.intern_str("a");
+        let sb = intern.intern_str("b");
+        let shapes = ShapeTable::empty();
+        let bump = Bump::new();
+        let sp = Span::default();
+
+        let rng = AVal::make_int_range(0, 1000, &bump);
+        let base_rec = AVal::make_record_set(&[(sa, rng), (sb, rng)], &bump);
+        let sp_4 = AVal::make_set_pred(base_rec, Arc::new(SmallRecPred(sa, sb)), &bump);
+        assert!(sp_4.is_finite());
+        assert_eq!(sp_4.cardinality(&shapes, &bump, sp).unwrap(), 4);
+
+        let sp_all = AVal::make_set_pred(base_rec, Arc::new(AllTrueRecPred), &bump);
+        assert!(matches!(
+            sp_all
+                .tla_expr_eq(AVal::empty_set(), &shapes, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+        assert!(matches!(
+            sp_all.cardinality(&shapes, &bump, sp).unwrap_err().kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+
+        let sp_none = AVal::make_set_pred(base_rec, Arc::new(AllFalseRecPred), &bump);
+        assert!(sp_none.tla_expr_eq(AVal::empty_set(), &shapes, sp).unwrap());
+        assert!(sp_none.eq_val(AVal::empty_set(), &shapes));
+        assert_eq!(sp_none.cardinality(&shapes, &bump, sp).unwrap(), 0);
+
+        let dom21 = AVal::make_int_range(1, 21, &bump);
+        let cod01 = AVal::make_set(&[AVal::int(0), AVal::int(1)], &shapes, &bump, sp).unwrap();
+        let fs21 = AVal::make_func_set(dom21, cod01, &shapes, &bump);
+        let sp_fs = AVal::make_set_pred(fs21, Arc::new(TailZeroFuncPred), &bump);
+        assert!(sp_fs.is_finite());
+        assert_eq!(sp_fs.cardinality(&shapes, &bump, sp).unwrap(), 2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn get_opt_expr_enforces_domain_type_comparability() {
+        let intern = InternTable::new();
+        let sa = intern.intern_str("a");
+        let s_bad = intern.intern_str("bad");
+        let shapes = ShapeTable::with_static_shapes(1, &[&[sa]]);
+        let bump = Bump::new();
+        let sp = Span::default();
+
+        let str_bad = AVal::str_id(s_bad);
+        let atom0 = AVal::atom(AtomId(0));
+
+        // 1. TAG_SEQ: non-empty rejects Str, allows Atom & empty seq returns None
+        let seq = AVal::make_seq(&[AVal::int(10)], &bump);
+        assert_eq!(
+            seq.get_opt_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap()
+                .map(|v| v.to_value(&shapes)),
+            Some(Value::Int(10))
+        );
+        assert!(
+            seq.get_opt_expr(AVal::int(2), &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            seq.get_opt_expr(atom0, &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            seq.get_opt_expr(str_bad, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let empty_seq = AVal::make_seq(&[], &bump);
+        assert!(
+            empty_seq
+                .get_opt_expr(str_bad, &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. TAG_DENSE_INT_FUNC: non-empty rejects Str and Func keys, allows Atom
+        let dense_int =
+            AVal::make_func(&[(AVal::int(1), AVal::int(1))], &shapes, &bump, sp).unwrap();
+        assert_eq!(
+            dense_int
+                .get_opt_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap()
+                .map(|v| v.to_value(&shapes)),
+            Some(Value::Int(1))
+        );
+        assert!(
+            dense_int
+                .get_opt_expr(atom0, &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        let other_fn =
+            AVal::make_func(&[(AVal::int(2), AVal::int(1))], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            dense_int
+                .get_opt_expr(other_fn, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            dense_int
+                .get_opt_expr(str_bad, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let empty_dense_int = AVal::dense_int_func(1, &[], &bump);
+        assert!(
+            empty_dense_int
+                .get_opt_expr(str_bad, &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. TAG_RECORD: non-empty rejects Int, allows Atom, empty record returns None
+        let rec_vals = bump.alloc_slice_copy(&[AVal::int(42)]);
+        let rec = AVal::from_record_slice(ShapeId(0), rec_vals, false);
+        assert_eq!(
+            rec.get_opt_expr(AVal::str_id(sa), &shapes, &bump, sp)
+                .unwrap()
+                .map(|v| v.to_value(&shapes)),
+            Some(Value::Int(42))
+        );
+        assert!(
+            rec.get_opt_expr(str_bad, &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rec.get_opt_expr(atom0, &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            rec.get_opt_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // 4. TAG_FUNC (small <= 16 and large > 16): mismatched non-Atom key raises TypeError
+        let small_func = AVal::make_func(
+            &[(AVal::make_seq(&[AVal::int(1)], &bump), AVal::int(99))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(
+            small_func
+                .get_opt_expr(atom0, &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            small_func
+                .get_opt_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let big_entries: Vec<(AVal<'_>, AVal<'_>)> = (0..20)
+            .map(|i| (AVal::make_seq(&[AVal::int(i)], &bump), AVal::int(i)))
+            .collect();
+        let big_func = AVal::make_func(&big_entries, &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            big_func
+                .get_opt_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let empty_func = AVal::make_func(&[], &shapes, &bump, sp).unwrap();
+        assert!(
+            empty_func
+                .get_opt_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. TAG_LAZY_FUNC: mismatched key raises TypeError via domain().contains_expr
+        let lf = AVal::make_lazy_func(
+            Arc::new(LazyFunc::new(Arc::new(MockLazyFuncEval {
+                dom: Value::IntRange(1, 3),
+                offset: 5,
+                tag: 1,
+            }))),
+            &bump,
+        );
+        assert_eq!(
+            lf.get_opt_expr(AVal::int(2), &shapes, &bump, sp)
+                .unwrap()
+                .map(|v| v.to_value(&shapes)),
+            Some(Value::Int(7))
+        );
+        assert!(matches!(
+            lf.get_opt_expr(str_bad, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter2_large_aval_nested_comparability_miss_paths() {
+        let intern = InternTable::new();
+        let s_a = intern.intern_str("a");
+        let s_b = intern.intern_str("b");
+        let s_bad = intern.intern_str("bad");
+        let bump = Bump::new();
+        let shapes = ShapeTable::with_static_shapes(3, &[&[s_a, s_b]]);
+        let rec_shape = ShapeId(0);
+        let sp = Span::default();
+
+        // 1. >16 TAG_SET of Seqs: miss <<10, 99>> detects interior <<10, "a">> (while <<99, 2>> is Ok(false))
+        let mut seq_items: Vec<AVal<'_>> = (0..20)
+            .map(|j| AVal::make_seq(&[AVal::int(j), AVal::int(2)], &bump))
+            .collect();
+        seq_items.push(AVal::make_seq(&[AVal::int(10), AVal::str_id(s_a)], &bump));
+        let seq_set = AVal::make_set(&seq_items, &shapes, &bump, sp).unwrap();
+        let miss_seq_hit_prefix = AVal::make_seq(&[AVal::int(10), AVal::int(99)], &bump);
+        assert!(matches!(
+            seq_set
+                .contains_expr(miss_seq_hit_prefix, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let miss_seq_disjoint = AVal::make_seq(&[AVal::int(99), AVal::int(2)], &bump);
+        assert!(
+            !seq_set
+                .contains_expr(miss_seq_disjoint, &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        // 2. union_expr on >16 TAG_SET of Seqs rejects interior mismatch
+        let lhs_seq_set = AVal::make_set(&seq_items[..20], &shapes, &bump, sp).unwrap();
+        let rhs_seq_set = AVal::make_set(&seq_items[20..], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            lhs_seq_set
+                .union_expr(rhs_seq_set, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // 3. >16 TAG_SET of Records: miss on field 0 still checks interior field 1
+        let mut rec_items: Vec<AVal<'_>> = (0..20)
+            .map(|j| {
+                let vals = bump.alloc_slice_copy(&[AVal::int(j), AVal::int(2)]);
+                AVal::from_record_slice(rec_shape, vals, false)
+            })
+            .collect();
+        let bad_rec_vals = bump.alloc_slice_copy(&[AVal::int(10), AVal::str_id(s_bad)]);
+        rec_items.push(AVal::from_record_slice(rec_shape, bad_rec_vals, false));
+        let rec_set = AVal::make_set(&rec_items, &shapes, &bump, sp).unwrap();
+        let miss_rec_vals = bump.alloc_slice_copy(&[AVal::int(10), AVal::int(99)]);
+        let miss_rec = AVal::from_record_slice(rec_shape, miss_rec_vals, false);
+        assert!(matches!(
+            rec_set
+                .contains_expr(miss_rec, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // 4. >16 TAG_SET of Sets: miss {99} still checks interior {"a"}
+        let mut sos_items: Vec<AVal<'_>> = (0..20)
+            .map(|j| AVal::make_set(&[AVal::int(j)], &shapes, &bump, sp).unwrap())
+            .collect();
+        sos_items.push(AVal::make_set(&[AVal::str_id(s_a)], &shapes, &bump, sp).unwrap());
+        let sos_set = AVal::make_set(&sos_items, &shapes, &bump, sp).unwrap();
+        let miss_sos = AVal::make_set(&[AVal::int(99)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            sos_set
+                .contains_expr(miss_sos, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // 5. >16 TAG_FUNC with nested tuple keys: both get_opt_expr and domain_contains_expr catch TypeError on miss
+        let func_entries: Vec<(AVal<'_>, AVal<'_>)> =
+            seq_items.iter().map(|&k| (k, AVal::int(1))).collect();
+        let hetero_func = AVal::make_func(&func_entries, &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            hetero_func
+                .get_opt_expr(miss_seq_hit_prefix, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            hetero_func
+                .domain_contains_expr(miss_seq_hit_prefix, &shapes, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // 6. Homogeneous >16 scalar TAG_SET preserve fast path cleanly
+        let int_items: Vec<AVal<'_>> = (0..25).map(AVal::int).collect();
+        let int_set = AVal::make_set(&int_items, &shapes, &bump, sp).unwrap();
+        assert!(
+            !int_set
+                .contains_expr(AVal::int(99), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            int_set
+                .contains_expr(AVal::int(15), &shapes, &bump, sp)
+                .unwrap()
+        );
+        let str_items: Vec<AVal<'_>> = (0..25)
+            .map(|i| AVal::str_id(intern.intern_str(&format!("s{i}"))))
+            .collect();
+        let str_set = AVal::make_set(&str_items, &shapes, &bump, sp).unwrap();
+        assert!(
+            !str_set
+                .contains_expr(AVal::str_id(s_bad), &shapes, &bump, sp)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter2b_aval_domain_hetero_keys_and_intersect_set_diff_expr_parity() {
+        let intern = InternTable::new();
+        let s_a = intern.intern_str("a");
+        let shapes = ShapeTable::empty();
+        let bump = Bump::new();
+        let sp = Span::default();
+
+        // 1. AVal::domain on TAG_FUNC with heterogeneous tuple keys rejects with TypeError.
+        let k1 = AVal::make_seq(&[AVal::int(1), AVal::int(2)], &bump);
+        let k2 = AVal::make_seq(&[AVal::int(1), AVal::str_id(s_a)], &bump);
+        let hetero_fn = AVal::make_func(
+            &[(k1, AVal::int(1)), (k2, AVal::int(1))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            hetero_fn.domain(&shapes, &bump, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // Even when a function value contains a LazySet (so has_lazy_set() is true on TAG_FUNC),
+        // AVal::domain must still validate key comparability.
+        let lazy_val = AVal::make_subset(AVal::int_set(0b10), &bump);
+        let hetero_lazy_val_fn = AVal::make_func(
+            &[(AVal::int(1), lazy_val), (AVal::str_id(s_a), lazy_val)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            hetero_lazy_val_fn
+                .domain(&shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // Homogeneous tuple keys succeed cleanly.
+        let k3 = AVal::make_seq(&[AVal::int(2), AVal::int(3)], &bump);
+        let homog_fn = AVal::make_func(
+            &[(k1, AVal::int(1)), (k3, AVal::int(2))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let dom = homog_fn.domain(&shapes, &bump, sp).unwrap();
+        assert_eq!(dom.cardinality(&shapes, &bump, sp).unwrap(), 2);
+
+        // 2. intersect_expr and set_diff_expr enforce TLC element comparability.
+        let int12 = AVal::int_set(0b110);
+        let str_a = AVal::make_set(&[AVal::str_id(s_a)], &shapes, &bump, sp).unwrap();
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        assert!(matches!(
+            int12
+                .intersect_expr(str_a, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            nat.intersect_expr(str_a, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            int12
+                .set_diff_expr(str_a, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(
+            int12
+                .intersect_expr(AVal::empty_set(), &shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+        assert_eq!(
+            int12
+                .set_diff_expr(AVal::empty_set(), &shapes, &bump, sp)
+                .unwrap()
+                .cardinality(&shapes, &bump, sp)
+                .unwrap(),
+            2
+        );
+
+        let set_k1 = AVal::make_set(&[k1], &shapes, &bump, sp).unwrap();
+        let set_k2 = AVal::make_set(&[k2], &shapes, &bump, sp).unwrap();
+        let k_diff_head = AVal::make_seq(&[AVal::int(2), AVal::int(2)], &bump);
+        let set_k_diff_head = AVal::make_set(&[k_diff_head], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            set_k1
+                .intersect_expr(set_k2, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            set_k1
+                .set_diff_expr(set_k2, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(
+            set_k_diff_head
+                .intersect_expr(set_k2, &shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+        assert_eq!(
+            set_k_diff_head
+                .set_diff_expr(set_k2, &shapes, &bump, sp)
+                .unwrap()
+                .cardinality(&shapes, &bump, sp)
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn f6_iter3_aval_subset_atom_and_cross_str_and_lazy_set_ops() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let sp = Span::default();
+        let bump = Bump::new();
+        let s_a = intern.intern_str("a");
+        let s_b = intern.intern_str("b");
+        let s_joined = intern.intern_str("ab");
+        let mv = AVal::atom(intern.intern_atom("mv"));
+        let shapes = ShapeTable::with_static_shapes(3, &[&[s_a]]);
+
+        // Finding 2: Atom \in SUBSET S raises TypeError, while Union succeeds if mv is in the other branch.
+        let one_set = AVal::make_set(&[AVal::int(1)], &shapes, &bump, sp).unwrap();
+        let empty_set = AVal::make_set(&[], &shapes, &bump, sp).unwrap();
+        let sub_one = AVal::make_subset(one_set, &bump);
+        let sub_empty = AVal::make_subset(empty_set, &bump);
+        let sub_nat = AVal::make_subset(AVal::make_builtin_set(BuiltinSet::Nat, &bump), &bump);
+        let str_a_set = AVal::make_set_enum(&[AVal::str_id(s_a)], &shapes, &bump, sp).unwrap();
+        let mv_set = AVal::make_set(&[mv], &shapes, &bump, sp).unwrap();
+
+        for sub in [sub_one, sub_empty, sub_nat] {
+            assert!(matches!(
+                sub.contains_expr(mv, &shapes, &bump, sp).unwrap_err().kind,
+                EvalErrorKind::TypeError { .. }
+            ));
+        }
+        let sub_union_str = sub_one.union_expr(str_a_set, &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            sub_union_str
+                .contains_expr(mv, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(
+            sub_one
+                .union_expr(mv_set, &shapes, &bump, sp)
+                .unwrap()
+                .contains_expr(mv, &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            mv_set
+                .union_expr(sub_one, &shapes, &bump, sp)
+                .unwrap()
+                .contains_expr(mv, &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        // Finding 3a: String membership against Cross uses UTF-16 code units with InternTable active.
+        let two_set = AVal::make_set(&[AVal::int(2)], &shapes, &bump, sp).unwrap();
+        let cross_12 = AVal::make_cross(&[one_set, two_set], &bump, sp).unwrap();
+        assert!(
+            !cross_12
+                .contains_expr(AVal::str_id(s_a), &shapes, &bump, sp)
+                .unwrap()
+        );
+        let str_b_set = AVal::make_set(&[AVal::str_id(s_b)], &shapes, &bump, sp).unwrap();
+        let cross_ab = AVal::make_cross(&[str_a_set, str_b_set], &bump, sp).unwrap();
+        assert!(
+            cross_ab
+                .contains_expr(AVal::str_id(s_joined), &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        // Finding 3b: ALazySet \cap and \ preserve lazy checks against incompatible finite sets.
+        let cross_cap_str = cross_12
+            .intersect_expr(str_a_set, &shapes, &bump, sp)
+            .unwrap();
+        assert!(!cross_cap_str.contains_expr(mv, &shapes, &bump, sp).unwrap());
+        assert_eq!(cross_cap_str.cardinality(&shapes, &bump, sp).unwrap(), 0);
+        let cross_diff_str = cross_12
+            .set_diff_expr(str_a_set, &shapes, &bump, sp)
+            .unwrap();
+        assert!(
+            !cross_diff_str
+                .contains_expr(mv, &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(matches!(
+            cross_diff_str
+                .cardinality(&shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        let func_set = AVal::make_func_set(one_set, two_set, &shapes, &bump);
+        let func_diff_str = func_set
+            .set_diff_expr(str_a_set, &shapes, &bump, sp)
+            .unwrap();
+        assert!(!func_diff_str.contains_expr(mv, &shapes, &bump, sp).unwrap());
+
+        let rec_set = AVal::make_record_set(&[(s_a, one_set)], &bump);
+        let rec_diff_str = rec_set
+            .set_diff_expr(str_a_set, &shapes, &bump, sp)
+            .unwrap();
+        assert!(!rec_diff_str.contains_expr(mv, &shapes, &bump, sp).unwrap());
+    }
+
+    #[test]
+    fn f6_iter4_aval_union_ordering_error_propagation_and_empty_subset() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let sp = Span::default();
+        let bump = Bump::new();
+        let s_a = intern.intern_str("a");
+        let mv = AVal::atom(intern.intern_atom("mv"));
+        let shapes = ShapeTable::with_static_shapes(3, &[&[s_a]]);
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let one_set = AVal::make_set(&[AVal::int(1)], &shapes, &bump, sp).unwrap();
+        let two_set = AVal::make_set(&[AVal::int(2)], &shapes, &bump, sp).unwrap();
+        let str_a_set = AVal::make_set_enum(&[AVal::str_id(s_a)], &shapes, &bump, sp).unwrap();
+        let mv_set = AVal::make_set(&[mv], &shapes, &bump, sp).unwrap();
+        let sub_one = AVal::make_subset(one_set, &bump);
+        let sub_nat = AVal::make_subset(nat, &bump);
+
+        // Finding 1: concrete sets precede ALazySet, and errors are not suppressed.
+        let nat_cup_str = nat.union_expr(str_a_set, &shapes, &bump, sp).unwrap();
+        let str_cup_nat = str_a_set.union_expr(nat, &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            nat_cup_str
+                .contains_expr(AVal::int(5), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            str_cup_nat
+                .contains_expr(AVal::int(5), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(
+            nat_cup_str
+                .contains_expr(AVal::str_id(s_a), &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        let cross = AVal::make_cross(&[one_set, two_set], &bump, sp).unwrap();
+        let tup = AVal::make_seq(&[AVal::int(1), AVal::int(2)], &bump);
+        assert!(matches!(
+            cross
+                .union_expr(str_a_set, &shapes, &bump, sp)
+                .unwrap()
+                .contains_expr(tup, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        let rec_set = AVal::make_record_set(&[(s_a, one_set)], &bump);
+        let rec = AVal::make_record_with_shape(ShapeId(0), &[AVal::int(1)], &bump);
+        assert!(matches!(
+            rec_set
+                .union_expr(str_a_set, &shapes, &bump, sp)
+                .unwrap()
+                .contains_expr(rec, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        let func_set = AVal::make_func_set(one_set, two_set, &shapes, &bump);
+        let func = AVal::make_func(&[(AVal::int(1), AVal::int(2))], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            func_set
+                .union_expr(str_a_set, &shapes, &bump, sp)
+                .unwrap()
+                .contains_expr(func, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        assert!(matches!(
+            sub_one
+                .union_expr(nat, &shapes, &bump, sp)
+                .unwrap()
+                .contains_expr(AVal::int(5), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(
+            nat.union_expr(sub_one, &shapes, &bump, sp)
+                .unwrap()
+                .contains_expr(AVal::int(5), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            sub_nat
+                .union_expr(mv_set, &shapes, &bump, sp)
+                .unwrap()
+                .contains_expr(mv, &shapes, &bump, sp)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn f6_iter4_aval_empty_subset_nonset() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let sp = Span::default();
+        let bump = Bump::new();
+        let s_a = intern.intern_str("a");
+        let shapes = ShapeTable::with_static_shapes(3, &[&[s_a]]);
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let one_set = AVal::make_set(&[AVal::int(1)], &shapes, &bump, sp).unwrap();
+        let sub_one = AVal::make_subset(one_set, &bump);
+
+        // Finding 2: empty LHS short-circuits before other.ensure_is_set, including SUBSET {} \subseteq SUBSET 1.
+        let empty = AVal::empty_set();
+        assert!(
+            empty
+                .is_subset_of(AVal::int(1), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            empty
+                .is_subset_of_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            empty
+                .is_subset_of_expr(AVal::str_id(s_a), &shapes, &bump, sp)
+                .unwrap()
+        );
+        let sub_nonset = AVal::make_subset(AVal::int(1), &bump);
+        assert!(sub_nonset.contains_expr(empty, &shapes, &bump, sp).unwrap());
+        assert!(
+            sub_nonset
+                .contains_expr(one_set, &shapes, &bump, sp)
+                .is_err()
+        );
+        let sub_empty = AVal::make_subset(empty, &bump);
+        assert!(
+            sub_empty
+                .is_subset_of(sub_nonset, &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            sub_empty
+                .is_subset_of_expr(sub_nonset, &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            sub_one
+                .is_subset_of_expr(sub_nonset, &shapes, &bump, sp)
+                .is_err()
+        );
+        let empty_cross_nat = AVal::make_cross(&[empty, nat], &bump, sp).unwrap();
+        assert!(
+            empty_cross_nat
+                .is_subset_of_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            AVal::int(1)
+                .is_subset_of_expr(AVal::empty_set(), &shapes, &bump, sp)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter5_aval_cross_record_order_subset_intersect_diff_and_str_seq() {
+        #[derive(Debug)]
+        struct FalsePred;
+        impl SetPredEval for FalsePred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(false)
+            }
+            fn identity_tag(&self) -> usize {
+                1
+            }
+            fn collect_atoms(&self, _out: &mut Vec<AtomId>) {}
+        }
+
+        #[derive(Debug)]
+        struct OnePred;
+        impl SetPredEval for OnePred {
+            fn pred_holds(&self, elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(matches!(elem, Value::Int(1)))
+            }
+            fn identity_tag(&self) -> usize {
+                2
+            }
+            fn collect_atoms(&self, _out: &mut Vec<AtomId>) {}
+        }
+
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let sp = Span::default();
+        let bump = Bump::new();
+        let sa = intern.intern_str("a");
+        let sb = intern.intern_str("b");
+        let sab = intern.intern_str("ab");
+        let sempty = intern.intern_str("");
+        let shapes = ShapeTable::with_static_shapes(4, &[&[sa, sb]]);
+        let empty = AVal::empty_set();
+        let one = AVal::int(1);
+        let one_set = AVal::make_set(&[one], &shapes, &bump, sp).unwrap();
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+
+        // Finding 1: declaration-order Cross & RecordSet is_empty_set / lazy_is_empty_cross
+        let nat_x_empty = AVal::make_cross(&[nat, empty], &bump, sp).unwrap();
+        let empty_x_nat = AVal::make_cross(&[empty, nat], &bump, sp).unwrap();
+        assert!(!nat_x_empty.is_empty_set(&shapes));
+        assert!(empty_x_nat.is_empty_set(&shapes));
+        assert!(
+            nat_x_empty
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .is_err()
+        );
+        assert!(
+            empty_x_nat
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        let rec_nat_empty = AVal::make_record_set(&[(sa, nat), (sb, empty)], &bump);
+        let rec_bnat_aempty = AVal::make_record_set(&[(sb, nat), (sa, empty)], &bump);
+        let rec_bempty_anat = AVal::make_record_set(&[(sb, empty), (sa, nat)], &bump);
+        assert!(!rec_nat_empty.is_empty_set(&shapes));
+        assert!(!rec_bnat_aempty.is_empty_set(&shapes));
+        assert!(rec_bempty_anat.is_empty_set(&shapes));
+        assert!(
+            rec_nat_empty
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .is_err()
+        );
+        assert!(
+            rec_bnat_aempty
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .is_err()
+        );
+        assert!(
+            rec_bempty_anat
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        let fs_empty_cross = AVal::make_func_set(one_set, empty_x_nat, &shapes, &bump);
+        assert!(fs_empty_cross.is_empty_set(&shapes));
+        assert!(
+            fs_empty_cross
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        // Finding 2: empty-resulting SetPred & large Diff
+        let rng1m = AVal::make_int_range(1, 1_000_005, &bump);
+        let sp_large_false = AVal::make_set_pred(rng1m, Arc::new(FalsePred), &bump);
+        assert!(
+            sp_large_false
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .unwrap()
+        );
+        let sp_false = AVal::make_set_pred(
+            AVal::make_int_range(1, 10, &bump),
+            Arc::new(FalsePred),
+            &bump,
+        );
+        assert!(sp_false.is_subset_of(one, &shapes, &bump, sp).unwrap());
+        assert!(sp_false.is_subset_of_expr(one, &shapes, &bump, sp).unwrap());
+        let sp_one = AVal::make_set_pred(rng1m, Arc::new(OnePred), &bump);
+        assert!(sp_one.is_subset_of_expr(one, &shapes, &bump, sp).is_err());
+        let sp_nat_false = AVal::make_set_pred(nat, Arc::new(FalsePred), &bump);
+        assert!(
+            sp_nat_false
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .is_err()
+        );
+
+        let sub25 = AVal::make_subset(AVal::make_int_range(1, 25, &bump), &bump);
+        let sub26 = AVal::make_subset(AVal::make_int_range(1, 26, &bump), &bump);
+        let diff_sub25 = sub25.set_diff_expr(sub25, &shapes, &bump, sp).unwrap();
+        let diff_sub25_26 = sub25.set_diff_expr(sub26, &shapes, &bump, sp).unwrap();
+        let diff_sub26_25 = sub26.set_diff_expr(sub25, &shapes, &bump, sp).unwrap();
+        assert!(
+            diff_sub25
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            diff_sub25_26
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            diff_sub26_25
+                .is_subset_of_expr(one, &shapes, &bump, sp)
+                .is_err()
+        );
+
+        // Finding 3: intersect / set_diff short-circuits
+        assert!(
+            empty
+                .intersect_expr(one, &shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+        assert!(
+            one.intersect_expr(empty, &shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+        assert!(
+            empty
+                .set_diff_expr(one, &shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+        assert!(one.set_diff_expr(empty, &shapes, &bump, sp).is_err());
+        assert!(
+            one.intersect_expr(sp_false, &shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+        assert!(nat_x_empty.intersect_expr(one, &shapes, &bump, sp).is_err());
+        assert!(
+            empty_x_nat
+                .intersect_expr(one, &shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+        let diff_false_1 = sp_false.set_diff_expr(one, &shapes, &bump, sp).unwrap();
+        assert!(diff_false_1.tla_expr_eq(empty, &shapes, sp).unwrap());
+
+        // Finding 4: LazySet::Seq, asymmetric Seq=Str, Set membership, Head/Tail/Append, Func apply
+        let seq_empty = AVal::make_seq_set(empty, &bump);
+        let str_ab_set =
+            AVal::make_set(&[AVal::str_id(sa), AVal::str_id(sb)], &shapes, &bump, sp).unwrap();
+        let seq_ab = AVal::make_seq_set(str_ab_set, &bump);
+        let seq_nat = AVal::make_seq_set(nat, &bump);
+        assert!(
+            seq_empty
+                .contains_expr(AVal::str_id(sempty), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            seq_ab
+                .contains_expr(AVal::str_id(sab), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            seq_nat
+                .contains_expr(AVal::str_id(sempty), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            seq_nat
+                .contains_expr(AVal::str_id(sa), &shapes, &bump, sp)
+                .is_err()
+        );
+
+        assert!(
+            AVal::str_id(sab)
+                .str_or_seq_head(&intern, sp)
+                .unwrap()
+                .eq_val(AVal::str_id(sa), &shapes)
+        );
+        assert!(
+            AVal::str_id(sab)
+                .str_or_seq_tail(&intern, sp)
+                .unwrap()
+                .eq_val(AVal::str_id(sb), &shapes)
+        );
+        assert!(
+            AVal::str_id(sa)
+                .str_or_seq_append(AVal::str_id(sb), &bump, &intern, sp)
+                .unwrap()
+                .eq_val(AVal::str_id(sab), &shapes)
+        );
+        assert!(
+            AVal::str_id(sa)
+                .str_or_seq_append(one, &bump, &intern, sp)
+                .is_err()
+        );
+
+        let tup_a = AVal::make_seq(&[AVal::str_id(sa)], &bump);
+        let set_tup_a = AVal::make_set_enum(&[tup_a], &shapes, &bump, sp).unwrap();
+        let set_str_a = AVal::make_set_enum(&[AVal::str_id(sa)], &shapes, &bump, sp).unwrap();
+        assert!(tup_a.tla_expr_eq(AVal::str_id(sa), &shapes, sp).unwrap());
+        assert!(AVal::str_id(sa).tla_expr_eq(tup_a, &shapes, sp).is_err());
+        assert!(
+            set_tup_a
+                .contains_expr(AVal::str_id(sa), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(set_str_a.contains_expr(tup_a, &shapes, &bump, sp).is_err());
+        assert!(set_tup_a.tla_expr_eq(set_str_a, &shapes, sp).unwrap());
+        assert!(set_str_a.tla_expr_eq(set_tup_a, &shapes, sp).is_err());
+
+        let tup_ab = AVal::make_seq(&[AVal::str_id(sa), AVal::str_id(sb)], &bump);
+        let fn_ab = AVal::make_func(&[(tup_ab, AVal::int(10))], &shapes, &bump, sp).unwrap();
+        assert!(
+            fn_ab
+                .apply_fast(AVal::str_id(sab), &shapes, &bump, sp)
+                .unwrap()
+                .eq_val(AVal::int(10), &shapes)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter5b_aval_func_str_seq_except_eq_and_diff_empty() {
+        #[derive(Debug)]
+        struct InfCrossStrFunc {
+            dom: Value,
+        }
+        impl crate::LazyFuncEval for InfCrossStrFunc {
+            fn domain(&self) -> &Value {
+                &self.dom
+            }
+            fn eval_at(&self, _key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(Value::Int(1))
+            }
+            fn identity_tag(&self) -> usize {
+                0xF65C
+            }
+            fn collect_atoms(&self, _out: &mut Vec<AtomId>) {}
+        }
+
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let sp = Span::default();
+        let bump = Bump::new();
+        let sa = intern.intern_str("a");
+        let sb = intern.intern_str("b");
+        let sab = intern.intern_str("ab");
+        let sxy = intern.intern_str("xy");
+        let sc = intern.intern_str("c");
+        let sd = intern.intern_str("d");
+        let scd = intern.intern_str("cd");
+        let sempty = intern.intern_str("");
+        let shapes = ShapeTable::with_static_shapes(4, &[&[sab], &[sempty], &[scd]]);
+        let empty = AVal::empty_set();
+
+        // M3, M4, E14, E16: LambdaFunc EXCEPT !["ab"] updates key to "ab", while materialized FcnRcdValue rejects it (Finding 2).
+        let tup_ab = AVal::make_seq(&[AVal::str_id(sa), AVal::str_id(sb)], &bump);
+        let tup_cd = AVal::make_seq(&[AVal::str_id(sc), AVal::str_id(sd)], &bump);
+        let fn_ab_mat =
+            AVal::make_func(&[(tup_ab, AVal::str_id(sab))], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            fn_ab_mat
+                .except_single_index(
+                    AVal::str_id(sab),
+                    |_| Ok(AVal::str_id(sxy)),
+                    &shapes,
+                    &bump,
+                    sp
+                )
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let mut fn_ab_vec = BumpVec::with_capacity(&bump, 1);
+        fn_ab_vec.push((tup_ab, AVal::str_id(sab)));
+        let dom_ab_unnorm = AVal::make_set_enum(&[tup_ab], &shapes, &bump, sp).unwrap();
+        let fn_ab =
+            AVal::normalize_lambda_func_vec(fn_ab_vec, Some(dom_ab_unnorm), &shapes, sp).unwrap();
+        let exc_ab = fn_ab
+            .except_single_index(
+                AVal::str_id(sab),
+                |old| {
+                    assert!(old.eq_val(AVal::str_id(sab), &shapes));
+                    Ok(AVal::str_id(sxy))
+                },
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        assert!(
+            exc_ab
+                .apply_fast(AVal::str_id(sab), &shapes, &bump, sp)
+                .unwrap()
+                .eq_val(AVal::str_id(sxy), &shapes)
+        );
+        assert!(exc_ab.apply_fast(tup_ab, &shapes, &bump, sp).is_err());
+
+        // Multi-level EXCEPT
+        let dom_cd_unnorm = AVal::make_set_enum(&[tup_cd], &shapes, &bump, sp).unwrap();
+        let mut inner_vec = BumpVec::with_capacity(&bump, 1);
+        inner_vec.push((tup_cd, AVal::int(1)));
+        let inner_fn =
+            AVal::normalize_lambda_func_vec(inner_vec, Some(dom_cd_unnorm), &shapes, sp).unwrap();
+        let mut nested_vec = BumpVec::with_capacity(&bump, 1);
+        nested_vec.push((tup_ab, inner_fn));
+        let nested_fn =
+            AVal::normalize_lambda_func_vec(nested_vec, Some(dom_ab_unnorm), &shapes, sp).unwrap();
+        let nested_exc = nested_fn
+            .except_path(
+                &[
+                    ExceptStepVal::Key(AVal::str_id(sab)),
+                    ExceptStepVal::Key(AVal::str_id(scd)),
+                ],
+                |_| Ok(AVal::int(99)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        assert_eq!(
+            nested_exc
+                .apply_fast(AVal::str_id(sab), &shapes, &bump, sp)
+                .unwrap()
+                .apply_fast(AVal::str_id(scd), &shapes, &bump, sp)
+                .unwrap()
+                .as_int(sp)
+                .unwrap(),
+            99
+        );
+
+        // M5, E15: LazyFunc overrides
+        let inf_dom = Value::cross(
+            vec![
+                Value::LazySet(Arc::new(LazySet::Builtin(BuiltinSet::Str))),
+                Value::make_set(vec![Value::Str(sb)], sp).unwrap(),
+            ],
+            sp,
+        )
+        .unwrap();
+        let lf = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(InfCrossStrFunc {
+                dom: inf_dom,
+            }))),
+            &bump,
+        );
+        let lf_tup_exc = lf
+            .except_single_index(tup_ab, |_| Ok(AVal::int(77)), &shapes, &bump, sp)
+            .unwrap();
+        assert_eq!(
+            lf_tup_exc
+                .apply_fast(AVal::str_id(sab), &shapes, &bump, sp)
+                .unwrap()
+                .as_int(sp)
+                .unwrap(),
+            77
+        );
+        let lf_str_exc = lf
+            .except_single_index(AVal::str_id(sab), |_| Ok(AVal::int(88)), &shapes, &bump, sp)
+            .unwrap();
+        assert_eq!(
+            lf_str_exc
+                .apply_fast(AVal::str_id(sab), &shapes, &bump, sp)
+                .unwrap()
+                .as_int(sp)
+                .unwrap(),
+            88
+        );
+        assert!(matches!(
+            lf_str_exc
+                .apply_fast(tup_ab, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // M6, E12, asymmetric Func equality
+        let fn_tup_1 = AVal::make_func(&[(tup_ab, AVal::int(1))], &shapes, &bump, sp).unwrap();
+        let rec_str_1 =
+            AVal::make_func(&[(AVal::str_id(sab), AVal::int(1))], &shapes, &bump, sp).unwrap();
+        assert!(fn_tup_1.tla_expr_eq(rec_str_1, &shapes, sp).unwrap());
+        assert!(matches!(
+            rec_str_1
+                .tla_expr_eq(fn_tup_1, &shapes, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let fn_empty_tup =
+            AVal::make_func(&[(AVal::empty_seq(), AVal::int(1))], &shapes, &bump, sp).unwrap();
+        let rec_empty_str =
+            AVal::make_func(&[(AVal::str_id(sempty), AVal::int(1))], &shapes, &bump, sp).unwrap();
+        assert!(
+            fn_empty_tup
+                .tla_expr_eq(rec_empty_str, &shapes, sp)
+                .unwrap()
+        );
+        assert!(
+            rec_empty_str
+                .tla_expr_eq(fn_empty_tup, &shapes, sp)
+                .is_err()
+        );
+
+        // M1, M2, E9, E10, Diff(SUBSET (1..25+), ...) & FuncSet Diff emptiness
+        let sub25 = AVal::make_subset(AVal::make_int_range(1, 25, &bump), &bump);
+        let sub26 = AVal::make_subset(AVal::make_int_range(1, 26, &bump), &bump);
+        let diff_sub25 = sub25.set_diff_expr(sub25, &shapes, &bump, sp).unwrap();
+        let diff_sub26 = sub26.set_diff_expr(sub26, &shapes, &bump, sp).unwrap();
+        let diff_sub26_25 = sub26.set_diff_expr(sub25, &shapes, &bump, sp).unwrap();
+        let single_empty = AVal::make_set(&[empty], &shapes, &bump, sp).unwrap();
+        for d in [diff_sub25, diff_sub26] {
+            assert!(d.is_empty_set(&shapes));
+            assert!(d.tla_expr_eq(empty, &shapes, sp).unwrap());
+            assert!(d.tla_eq(empty, &shapes, sp).unwrap());
+            assert_eq!(d.cardinality(&shapes, &bump, sp).unwrap(), 0);
+            assert_eq!(d.exact_cardinality_u128(&shapes, &bump, sp).unwrap(), 0);
+            let sub_d = AVal::make_subset(d, &bump);
+            assert!(sub_d.tla_expr_eq(single_empty, &shapes, sp).unwrap());
+        }
+        assert!(
+            diff_sub25
+                .contains_expr(AVal::int(1), &shapes, &bump, sp)
+                .is_err()
+        );
+        assert!(!diff_sub26_25.is_empty_set(&shapes));
+        assert!(diff_sub26_25.tla_expr_eq(empty, &shapes, sp).is_err());
+        assert!(diff_sub26_25.cardinality(&shapes, &bump, sp).is_err());
+
+        let fs25 = AVal::make_func_set(
+            AVal::make_int_range(1, 25, &bump),
+            AVal::make_int_range(1, 2, &bump),
+            &shapes,
+            &bump,
+        );
+        let diff_fs25 = fs25.set_diff_expr(fs25, &shapes, &bump, sp).unwrap();
+        assert!(diff_fs25.is_empty_set(&shapes));
+        assert!(diff_fs25.tla_expr_eq(empty, &shapes, sp).unwrap());
+        assert_eq!(diff_fs25.cardinality(&shapes, &bump, sp).unwrap(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn f6_iter5c_aval_multi_key_func_mixed_str_seq_except_domain_and_sets() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let sp = Span::default();
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+
+        let s_a = intern.intern_str("a");
+        let s_b = intern.intern_str("b");
+        let s_c = intern.intern_str("c");
+        let s_z = intern.intern_str("z");
+        let s_ab = intern.intern_str("ab");
+        let s_cb = intern.intern_str("cb");
+        let s_xy = intern.intern_str("xy");
+        let s_zw = intern.intern_str("zw");
+        let s_zz = intern.intern_str("zz");
+        let s_pq = intern.intern_str("pq");
+
+        let tup_ab = AVal::make_seq(&[AVal::str_id(s_a), AVal::str_id(s_b)], &bump);
+        let tup_cb = AVal::make_seq(&[AVal::str_id(s_c), AVal::str_id(s_b)], &bump);
+        let tup_zz = AVal::make_seq(&[AVal::str_id(s_z), AVal::str_id(s_z)], &bump);
+
+        let f_mat = AVal::make_func(
+            &[(tup_ab, AVal::str_id(s_ab)), (tup_cb, AVal::str_id(s_cb))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            f_mat
+                .except_single_index(
+                    AVal::str_id(s_ab),
+                    |_| Ok(AVal::str_id(s_xy)),
+                    &shapes,
+                    &bump,
+                    sp
+                )
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let cross_dom = AVal::make_cross(
+            &[
+                AVal::make_set(&[AVal::str_id(s_a), AVal::str_id(s_c)], &shapes, &bump, sp)
+                    .unwrap(),
+                AVal::make_set(&[AVal::str_id(s_b)], &shapes, &bump, sp).unwrap(),
+            ],
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let mut f_vec = BumpVec::with_capacity(&bump, 2);
+        f_vec.push((tup_ab, AVal::str_id(s_ab)));
+        f_vec.push((tup_cb, AVal::str_id(s_cb)));
+        let f = AVal::normalize_lambda_func_vec(f_vec, Some(cross_dom), &shapes, sp).unwrap();
+
+        // Partial EXCEPT replacing 1st key with Str("ab") creates mixed (Str, Seq) Func entries.
+        let g = f
+            .except_single_index(
+                AVal::str_id(s_ab),
+                |_| Ok(AVal::str_id(s_xy)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+
+        let dom_g = g.domain(&shapes, &bump, sp).unwrap();
+        let expected_dom =
+            AVal::make_set_enum(&[AVal::str_id(s_ab), tup_cb], &shapes, &bump, sp).unwrap();
+        assert!(dom_g.tla_expr_eq(expected_dom, &shapes, sp).unwrap());
+        assert_eq!(dom_g.cardinality(&shapes, &bump, sp).unwrap(), 2);
+
+        for k in [AVal::str_id(s_ab), tup_ab, AVal::str_id(s_cb), tup_cb] {
+            assert!(g.domain_contains_expr(k, &shapes, sp).unwrap());
+            assert!(dom_g.contains_expr(k, &shapes, &bump, sp).unwrap());
+        }
+        assert!(
+            !g.domain_contains_expr(AVal::str_id(s_zz), &shapes, sp)
+                .unwrap()
+        );
+        assert!(!g.domain_contains_expr(tup_zz, &shapes, sp).unwrap());
+
+        assert!(
+            g.apply_fast(AVal::str_id(s_ab), &shapes, &bump, sp)
+                .unwrap()
+                .bitwise_eq(AVal::str_id(s_xy))
+        );
+        assert!(
+            g.apply_fast(AVal::str_id(s_cb), &shapes, &bump, sp)
+                .unwrap()
+                .bitwise_eq(AVal::str_id(s_cb))
+        );
+        assert!(matches!(
+            g.apply_fast(tup_ab, &shapes, &bump, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            g.apply_fast(tup_cb, &shapes, &bump, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            g.get_opt_expr(tup_cb, &shapes, &bump, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(
+            g.get_opt_expr(tup_zz, &shapes, &bump, sp)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            g.tla_expr_eq(g, &shapes, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            g.tla_expr_eq(f, &shapes, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // Partial EXCEPT replacing 2nd key with Str("cb").
+        let g2 = f
+            .except_single_index(
+                AVal::str_id(s_cb),
+                |_| Ok(AVal::str_id(s_zw)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        assert_eq!(
+            g2.domain(&shapes, &bump, sp)
+                .unwrap()
+                .cardinality(&shapes, &bump, sp)
+                .unwrap(),
+            2
+        );
+        assert!(g2.domain_contains_expr(tup_ab, &shapes, sp).unwrap());
+        assert!(matches!(
+            g2.apply_fast(tup_ab, &shapes, &bump, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // Multi-step all-Str EXCEPT produces pure Str-domain Func.
+        let g_all_str = g
+            .except_single_index(
+                AVal::str_id(s_cb),
+                |_| Ok(AVal::str_id(s_zw)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        let pure_str_dom = AVal::make_set_enum(
+            &[AVal::str_id(s_ab), AVal::str_id(s_cb)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(
+            g_all_str
+                .domain(&shapes, &bump, sp)
+                .unwrap()
+                .tla_expr_eq(pure_str_dom, &shapes, sp)
+                .unwrap()
+        );
+        assert!(matches!(
+            g_all_str
+                .apply_fast(tup_cb, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::EvalFailure { .. } | EvalErrorKind::TypeError { .. }
+        ));
+
+        // OOB Str EXCEPT passes; Seq EXCEPT on mixed g fails with TypeError.
+        assert!(
+            g.except_single_index(
+                AVal::str_id(s_zz),
+                |_| Ok(AVal::str_id(s_pq)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .is_ok()
+        );
+        for bad_tup in [tup_ab, tup_cb, tup_zz] {
+            assert!(matches!(
+                g.except_single_index(bad_tup, |_| Ok(AVal::str_id(s_pq)), &shapes, &bump, sp)
+                    .unwrap_err()
+                    .kind,
+                EvalErrorKind::TypeError { .. }
+            ));
+        }
+
+        // Mixed (Str, Seq) SetEnum order, >16 binary search path, and deduplication.
+        let str_then_tup_unnorm =
+            AVal::make_set_enum(&[AVal::str_id(s_ab), tup_cb], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            str_then_tup_unnorm
+                .contains_expr(tup_cb, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(
+            str_then_tup_unnorm
+                .contains_expr(AVal::str_id(s_ab), &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        let str_then_tup =
+            AVal::make_set_enum(&[AVal::str_id(s_ab), tup_cb], &shapes, &bump, sp).unwrap();
+        assert_eq!(str_then_tup.cardinality(&shapes, &bump, sp).unwrap(), 2);
+        assert!(
+            str_then_tup
+                .contains_expr(tup_cb, &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(matches!(
+            str_then_tup
+                .contains_expr(AVal::str_id(s_ab), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let bad_unnorm =
+            AVal::make_set_enum(&[tup_cb, AVal::str_id(s_ab)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            bad_unnorm.cardinality(&shapes, &bump, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let dedup = AVal::make_set_enum(&[AVal::str_id(s_ab), tup_ab], &shapes, &bump, sp).unwrap();
+        assert_eq!(dedup.cardinality(&shapes, &bump, sp).unwrap(), 1);
+
+        // >16 entries binary search path for mixed (Str, Seq) SetEnum and Func.
+        let s_aa = intern.intern_str("aa");
+        let mut big_set_elems = vec![AVal::str_id(s_aa)];
+        let mut big_func_entries = BumpVec::with_capacity(&bump, 20);
+        for i in 0..20u8 {
+            let ch = char::from(b'a' + i);
+            let si = intern.intern_str(&ch.to_string());
+            let ti = AVal::make_seq(&[AVal::str_id(si), AVal::str_id(s_b)], &bump);
+            big_set_elems.push(ti);
+            big_func_entries.push((ti, AVal::int(i64::from(i))));
+        }
+        let big_set_unnorm = AVal::make_set_enum(&big_set_elems, &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            big_set_unnorm
+                .contains_expr(big_set_elems[15], &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(
+            big_set_unnorm
+                .contains_expr(AVal::str_id(s_aa), &shapes, &bump, sp)
+                .unwrap()
+        );
+        let big_set = AVal::make_set_enum(&big_set_elems, &shapes, &bump, sp).unwrap();
+        assert_eq!(big_set.cardinality(&shapes, &bump, sp).unwrap(), 21);
+        assert!(
+            big_set
+                .contains_expr(big_set_elems[15], &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(matches!(
+            big_set
+                .contains_expr(AVal::str_id(s_aa), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let big_dom = AVal::make_set_enum(&big_set_elems[1..], &shapes, &bump, sp).unwrap();
+        let big_func =
+            AVal::normalize_lambda_func_vec(big_func_entries, Some(big_dom), &shapes, sp).unwrap();
+        let big_g = big_func
+            .except_single_index(
+                AVal::str_id(s_ab),
+                |_| Ok(AVal::int(999)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        assert!(
+            big_g
+                .domain_contains_expr(big_set_elems[15], &shapes, sp)
+                .unwrap()
+        );
+        assert!(
+            big_g
+                .apply_fast(AVal::str_id(s_ab), &shapes, &bump, sp)
+                .unwrap()
+                .bitwise_eq(AVal::int(999))
+        );
+        assert!(matches!(
+            big_g
+                .apply_fast(big_set_elems[15], &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn f6_iter6_findings1_to_7_aval_parity() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let sp = Span::default();
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+
+        let s_a = intern.intern_str("a");
+        let s_b = intern.intern_str("b");
+        let s_c = intern.intern_str("c");
+        let s_ab = intern.intern_str("ab");
+        let s_cb = intern.intern_str("cb");
+        let s_de = intern.intern_str("de");
+        let s_xy = intern.intern_str("xy");
+
+        let tup_ab = AVal::make_seq(&[AVal::str_id(s_a), AVal::str_id(s_b)], &bump);
+        let tup_cb = AVal::make_seq(&[AVal::str_id(s_c), AVal::str_id(s_b)], &bump);
+
+        // Finding 1 & 4: union_singleton & union_singleton_lhs & union_expr asymmetric (Str, Seq).
+        let s_tup_ab = AVal::make_set_enum(&[tup_ab], &shapes, &bump, sp).unwrap();
+        let s_tup_cb = AVal::make_set_enum(&[tup_cb], &shapes, &bump, sp).unwrap();
+        let s_str_ab = AVal::make_set_enum(&[AVal::str_id(s_ab)], &shapes, &bump, sp).unwrap();
+        assert_eq!(
+            s_tup_ab
+                .union_singleton(AVal::str_id(s_ab), &shapes, &bump, sp)
+                .unwrap()
+                .cardinality(&shapes, &bump, sp)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            tup_ab
+                .union_singleton_lhs(s_str_ab, &shapes, &bump, sp)
+                .unwrap()
+                .cardinality(&shapes, &bump, sp)
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            s_str_ab
+                .union_singleton(tup_ab, &shapes, &bump, sp)
+                .and_then(|v| v.cardinality(&shapes, &bump, sp))
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            AVal::str_id(s_ab)
+                .union_singleton_lhs(s_tup_ab, &shapes, &bump, sp)
+                .and_then(|v| v.cardinality(&shapes, &bump, sp))
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            s_tup_cb
+                .union_singleton(AVal::str_id(s_ab), &shapes, &bump, sp)
+                .and_then(|v| v.cardinality(&shapes, &bump, sp))
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let s_ab_cb =
+            AVal::make_set_enum(&[AVal::str_id(s_ab), tup_cb], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            s_ab_cb
+                .union_singleton(AVal::str_id(s_de), &shapes, &bump, sp)
+                .and_then(|v| v.cardinality(&shapes, &bump, sp))
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // Finding 2: FcnLambdaValue EXCEPT vs FcnRcdValue EXCEPT & canonicalize_finite_lazy_sets.
+        let cross_dom = AVal::make_cross(
+            &[
+                AVal::make_set(&[AVal::str_id(s_a), AVal::str_id(s_c)], &shapes, &bump, sp)
+                    .unwrap(),
+                AVal::make_set(&[AVal::str_id(s_b)], &shapes, &bump, sp).unwrap(),
+            ],
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let mut f_vec = BumpVec::with_capacity(&bump, 2);
+        f_vec.push((tup_ab, AVal::str_id(s_ab)));
+        f_vec.push((tup_cb, AVal::str_id(s_cb)));
+        let f_lam = AVal::normalize_lambda_func_vec(f_vec, Some(cross_dom), &shapes, sp).unwrap();
+        let g_lam = f_lam
+            .except_single_index(
+                AVal::str_id(s_ab),
+                |_| Ok(AVal::str_id(s_xy)),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        assert!(matches!(
+            g_lam
+                .canonicalize_finite_lazy_sets(&bump, &shapes, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let f_mat = AVal::make_func(&[(tup_ab, AVal::str_id(s_ab))], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            f_mat
+                .except_single_index(
+                    AVal::str_id(s_ab),
+                    |_| Ok(AVal::str_id(s_xy)),
+                    &shapes,
+                    &bump,
+                    sp
+                )
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // Finding 3: Heterogeneous SetEnum Unnorm deferral.
+        let het_a1 =
+            AVal::make_set_enum(&[AVal::str_id(s_a), AVal::int(1)], &shapes, &bump, sp).unwrap();
+        assert!(
+            het_a1
+                .contains_expr(AVal::str_id(s_a), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(matches!(
+            het_a1
+                .contains_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            het_a1.cardinality(&shapes, &bump, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let single_a = AVal::make_set_enum(&[AVal::str_id(s_a)], &shapes, &bump, sp).unwrap();
+        assert!(
+            single_a
+                .is_subset_of_expr(het_a1, &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            single_a
+                .intersect_expr(het_a1, &shapes, &bump, sp)
+                .unwrap()
+                .tla_expr_eq(single_a, &shapes, sp)
+                .unwrap()
+        );
+
+        // Finding 7 + try_func_with / try_func_without: func_combine, validate_func_with_key{_rev}, func_without.
+        let f_str =
+            AVal::make_func(&[(AVal::str_id(s_ab), AVal::int(1))], &shapes, &bump, sp).unwrap();
+        let g_tup1 = AVal::make_func(&[(tup_ab, AVal::int(2))], &shapes, &bump, sp).unwrap();
+        let g_tup2 = AVal::make_func(
+            &[(tup_ab, AVal::int(2)), (tup_cb, AVal::int(2))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let fg1 = f_str.func_combine(g_tup1, &shapes, &bump, sp).unwrap();
+        assert!(fg1.tla_expr_eq(f_str, &shapes, sp).unwrap());
+        let fg2 = f_str.func_combine(g_tup2, &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            fg2.domain(&shapes, &bump, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            g_tup1
+                .func_combine(f_str, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            f_str
+                .validate_func_with_key(tup_ab, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let vk_rev = f_str
+            .validate_func_with_key_rev(tup_ab, &shapes, &bump, sp)
+            .unwrap();
+        let fw_rev = f_str
+            .func_with_validated_rev(vk_rev, AVal::int(2), &shapes, &bump, sp)
+            .unwrap();
+        assert_eq!(
+            fw_rev
+                .domain(&shapes, &bump, sp)
+                .unwrap()
+                .cardinality(&shapes, &bump, sp)
+                .unwrap(),
+            1
+        );
+        let fresh_str_ab = AVal::make_set_enum(&[AVal::str_id(s_ab)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            g_tup1
+                .func_without(fresh_str_ab, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let fwo_tup_from_norm = g_tup1.func_without(s_str_ab, &shapes, &bump, sp).unwrap();
+        assert!(
+            fwo_tup_from_norm
+                .domain(&shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+        let fresh_tup_ab = AVal::make_set_enum(&[tup_ab], &shapes, &bump, sp).unwrap();
+        let fwo_empty = f_str
+            .func_without(fresh_tup_ab, &shapes, &bump, sp)
+            .unwrap();
+        assert!(
+            fwo_empty
+                .domain(&shapes, &bump, sp)
+                .unwrap()
+                .is_empty_set(&shapes)
+        );
+        assert!(matches!(
+            f_str
+                .func_without(s_tup_ab, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn f6_iter6b_unnorm_flag_sharing_and_str_seq_guards() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let sp = Span::default();
+        let bump = Bump::new();
+        let bump2 = Bump::new();
+        let shapes = ShapeTable::empty();
+
+        let s_a = intern.intern_str("a");
+        let s_b = intern.intern_str("b");
+        let s_ab = intern.intern_str("ab");
+        let tup_ab = AVal::make_seq(&[AVal::str_id(s_a), AVal::str_id(s_b)], &bump);
+
+        // Single-element Str literal produces Unnorm; normalization flips shared flag across clones.
+        let s_str = AVal::make_set_enum(&[AVal::str_id(s_ab)], &shapes, &bump, sp).unwrap();
+        assert!(s_str.should_build_lazy_func(&shapes));
+        let s_str_clone = s_str.clone_in(&bump2);
+        assert!(matches!(
+            s_str_clone
+                .contains_expr(tup_ab, &shapes, &bump2, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        s_str.ensure_set_normalized(&shapes, &bump, sp).unwrap();
+        assert!(
+            s_str_clone
+                .contains_expr(tup_ab, &shapes, &bump2, sp)
+                .unwrap()
+        );
+
+        let f_rec =
+            AVal::make_func(&[(AVal::str_id(s_ab), AVal::int(1))], &shapes, &bump, sp).unwrap();
+        assert!(f_rec.domain_has_str_or_seq());
+        let f_int = AVal::make_func(&[(AVal::int(1), AVal::int(2))], &shapes, &bump, sp).unwrap();
+        assert!(!f_int.domain_has_str_or_seq());
+        assert!(tup_ab.contains_str_or_seq());
+        assert!(!AVal::int(1).contains_str_or_seq());
+
+        // Regression test (`FastParityR14` / `r14_valid_lazyset_membership_ok`):
+        // finite `LazyFunc` over string `Unnorm` domain checks `RecordSet` membership properly.
+        let rec_shapes = ShapeTable::with_static_shapes(1, &[&[s_a]]);
+        let eval_b = Arc::new(LazyFunc::new(Arc::new(MockLazyFuncEval {
+            dom: AVal::make_set_enum(&[AVal::str_id(s_b)], &rec_shapes, &bump, sp)
+                .unwrap()
+                .to_value(&rec_shapes),
+            offset: 1,
+            tag: 901,
+        })));
+        let f_lazy_b = AVal::make_lazy_func(eval_b, &bump);
+        let eval_a = Arc::new(LazyFunc::new(Arc::new(MockLazyFuncEval {
+            dom: AVal::make_set_enum(&[AVal::str_id(s_a)], &rec_shapes, &bump, sp)
+                .unwrap()
+                .to_value(&rec_shapes),
+            offset: 1,
+            tag: 902,
+        })));
+        let f_lazy_a = AVal::make_lazy_func(eval_a, &bump);
+        let one_set = AVal::int_set(0b10);
+        assert!(
+            !f_lazy_b
+                .in_record_set_shape_expr(ShapeId(0), &[one_set], &rec_shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            f_lazy_a
+                .in_record_set_shape_expr(ShapeId(0), &[one_set], &rec_shapes, &bump, sp)
+                .unwrap()
+        );
+        let rec_set = AVal::lazy_set_ptr_with_shapes(
+            bump.alloc_one(ALazySet::RecordSet {
+                shape: Some(ShapeId(0)),
+                fields: bump.alloc_slice_copy(&[(s_a, one_set)]),
+            }),
+            &rec_shapes,
+            false,
+        );
+        assert!(
+            !rec_set
+                .contains_expr(f_lazy_b, &rec_shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            rec_set
+                .contains_expr(f_lazy_a, &rec_shapes, &bump, sp)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn f6_iter7_findings_aval_tests() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let sp = Span::default();
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+
+        let s_a = intern.intern_str("a");
+        let s_b = intern.intern_str("b");
+        let str_ab = intern.intern_str("ab");
+        let tup_ab = AVal::make_seq(&[AVal::str_id(s_a), AVal::str_id(s_b)], &bump);
+
+        // Finding 1: AVal::from_value preserves Value::Set([Unnorm]) without premature normalization.
+        let val_unnorm_ab = Value::make_set_enum(vec![Value::Str(str_ab)], sp).unwrap();
+        let val_nested = Value::make_set_enum(vec![val_unnorm_ab], sp).unwrap();
+        let aval_nested = AVal::from_value(&val_nested, &shapes, &bump).unwrap();
+        let inner = aval_nested.as_aval_slice()[0];
+        assert!(matches!(
+            inner
+                .contains_expr(tup_ab, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let canon_nested = aval_nested
+            .canonicalize_const_op_funcs(&bump, &shapes, sp)
+            .unwrap();
+        assert!(
+            canon_nested.as_aval_slice()[0]
+                .contains_expr(tup_ab, &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        let val_het = Value::make_set_enum(vec![Value::Str(s_a), Value::Int(1)], sp).unwrap();
+        let val_het_nested = Value::make_set_enum(vec![val_het], sp).unwrap();
+        let aval_het_nested = AVal::from_value(&val_het_nested, &shapes, &bump).unwrap();
+        let aval_het_canon = aval_het_nested
+            .canonicalize_const_op_funcs(&bump, &shapes, sp)
+            .unwrap();
+        assert!(
+            aval_het_canon.as_aval_slice()[0]
+                .contains_expr(AVal::str_id(s_a), &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(matches!(
+            aval_het_canon.as_aval_slice()[0]
+                .contains_expr(AVal::int(1), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // Finding 2 & 4: contains_expr checks Unnorm ahead of Nat; -terse normalizes Unnorm.
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let unnorm_a = AVal::make_set_enum(&[AVal::str_id(s_a)], &shapes, &bump, sp).unwrap();
+        let nat_cup_a = nat.union_expr(unnorm_a, &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            nat_cup_a
+                .contains_expr(AVal::int(5), &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let aval_het =
+            AVal::make_set_enum(&[AVal::str_id(s_a), AVal::int(1)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            aval_het
+                .try_format_tla_with_terse(&intern, &shapes, true, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+    }
+
+    #[test]
+    fn f6_iter7_findings_aval_subset_tests() {
+        #[derive(Debug)]
+        struct ConstPred(bool);
+        impl super::SetPredEval for ConstPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(self.0)
+            }
+            fn identity_tag(&self) -> usize {
+                0x7101 + usize::from(self.0)
+            }
+            fn const_pred_result(&self, _span: Span) -> Option<EvalResult<bool>> {
+                Some(Ok(self.0))
+            }
+        }
+
+        let sp = Span::default();
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+
+        // Finding 5 & 6: SetPred over Nat (InfiniteSet) and SetPred over SUBSET (1..30) on subseteq.
+        let inf_pred = AVal::make_set_pred(nat, Arc::new(ConstPred(false)), &bump);
+        assert!(matches!(
+            inf_pred.is_finite_set(&shapes, sp).unwrap_err().kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+        let one_set = AVal::int_set(0b10);
+        let set_of_one_set = AVal::make_set_enum(&[one_set], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            inf_pred
+                .is_subset_of_expr(one_set, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+        let sub30 = AVal::make_subset(AVal::make_int_range(1, 30, &bump), &bump);
+        let sub30_false = AVal::make_set_pred(sub30, Arc::new(ConstPred(false)), &bump);
+        assert!(
+            sub30_false
+                .is_subset_of_expr(one_set, &shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            sub30_false
+                .is_subset_of(one_set, &shapes, &bump, sp)
+                .unwrap()
+        );
+        let sub30_true = AVal::make_set_pred(sub30, Arc::new(ConstPred(true)), &bump);
+        assert!(
+            !sub30_true
+                .is_subset_of_expr(set_of_one_set, &shapes, &bump, sp)
+                .unwrap()
+        );
+
+        let mut corpus_items = vec![Value::empty_seq()];
+        for mask in 0i64..16 {
+            let entries: Vec<(Value, Value)> = (0i64..5)
+                .map(|idx| (Value::Int(idx), Value::Int((mask >> idx) & 1)))
+                .collect();
+            corpus_items.push(Value::make_func(entries, sp).unwrap());
+        }
+        let f6 = Value::make_func(
+            (0i64..6)
+                .map(|idx| (Value::Int(idx), Value::Int(0)))
+                .collect(),
+            sp,
+        )
+        .unwrap();
+        corpus_items.push(f6.clone());
+        let aval_corpus =
+            AVal::from_value(&Value::make_set(corpus_items, sp).unwrap(), &shapes, &bump).unwrap();
+        let aval_f6 = AVal::from_value(&f6, &shapes, &bump).unwrap();
+        assert!(
+            aval_corpus
+                .contains_expr(aval_f6, &shapes, &bump, sp)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn f6_iter10_aval_empty_func_vs_empty_seq() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let shapes = ShapeTable::empty();
+        let bump = Bump::new();
+        let sp = Span::default();
+        let ka = intern.intern_str("a");
+
+        let empty_fn = AVal::make_func(&[], &shapes, &bump, sp).unwrap();
+        let empty_seq = AVal::empty_seq();
+        assert_eq!(empty_fn.tag(), TAG_FUNC);
+        assert!(empty_fn.eq_val(empty_seq, &shapes));
+        assert!(empty_fn.tla_eq(empty_seq, &shapes, sp).unwrap());
+        assert!(empty_fn.tla_expr_eq(empty_seq, &shapes, sp).unwrap());
+        assert_eq!(empty_fn.cmp_val(empty_seq, &shapes), Ordering::Equal);
+        assert_eq!(
+            fingerprint128_aval(empty_fn, &shapes, None).unwrap(),
+            fingerprint128_aval(empty_seq, &shapes, None).unwrap()
+        );
+        assert_eq!(empty_fn.str_or_seq_len(&intern, sp).unwrap(), 0);
+        assert!(
+            empty_fn
+                .append(AVal::int(1), &bump, sp)
+                .unwrap()
+                .eq_val(AVal::make_seq(&[AVal::int(1)], &bump), &shapes)
+        );
+        assert!(empty_fn.seq_head(sp).is_err());
+        assert!(empty_fn.seq_tail(sp).is_err());
+
+        assert!(
+            empty_fn
+                .except_single_index(AVal::str_id(ka), Ok, &shapes, &bump, sp)
+                .unwrap()
+                .eq_val(empty_fn, &shapes)
+        );
+        assert!(
+            empty_fn
+                .except_single_field(ka, Ok, &shapes, &bump, sp)
+                .unwrap()
+                .eq_val(empty_fn, &shapes)
+        );
+        assert!(matches!(
+            empty_seq
+                .except_single_index(AVal::str_id(ka), Ok, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            empty_seq
+                .except_single_field(ka, Ok, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        let fs = AVal::make_func_set(
+            AVal::empty_set(),
+            AVal::make_set(&[AVal::int(1)], &shapes, &bump, sp).unwrap(),
+            &shapes,
+            &bump,
+        );
+        let mut streamed = Vec::new();
+        fs.for_each_elem(&shapes, &bump, sp, |v| {
+            streamed.push(v);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(streamed.len(), 1);
+        assert_eq!(streamed[0].tag(), TAG_FUNC);
+        assert!(matches!(
+            streamed[0].to_value(&shapes),
+            Value::Func(ref e) if e.is_empty()
+        ));
+    }
+
+    #[test]
+    fn f6_iter11_aval_func_without_empty_and_str_eq_symmetry() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let shapes = ShapeTable::empty();
+        let bump = Bump::new();
+        let sp = Span::default();
+        let sa = intern.intern_str("a");
+        let sb = intern.intern_str("b");
+        let sempty = intern.intern_str("");
+
+        // 1. AVal::func_without on empty_seq returns empty_func (TAG_FUNC), not TAG_SEQ,
+        //    so downstream out-of-domain EXCEPT succeeds for both empty and non-empty keys_set.
+        let eseq = AVal::empty_seq();
+        let set_a = AVal::make_set(&[AVal::str_id(sa)], &shapes, &bump, sp).unwrap();
+        let wo_empty = eseq
+            .func_without(AVal::empty_set(), &shapes, &bump, sp)
+            .unwrap();
+        let wo_a = eseq.func_without(set_a, &shapes, &bump, sp).unwrap();
+        assert_eq!(wo_empty.tag(), TAG_FUNC);
+        assert_eq!(wo_a.tag(), TAG_FUNC);
+        assert!(
+            wo_empty
+                .except_single_index(AVal::str_id(sb), |_| Ok(AVal::int(2)), &shapes, &bump, sp)
+                .unwrap()
+                .eq_val(AVal::empty_func(), &shapes)
+        );
+        assert!(
+            wo_a.except_single_index(AVal::str_id(sb), |_| Ok(AVal::int(2)), &shapes, &bump, sp)
+                .unwrap()
+                .eq_val(AVal::empty_func(), &shapes)
+        );
+
+        // 2. Empty func vs "" is symmetrically TypeError in scalar and set equality
+        //    (covering both TAG_STR_SET with StrId < 64 and TAG_SET fallback).
+        let ef = AVal::empty_func();
+        let empty_str = AVal::str_id(sempty);
+        assert!(matches!(
+            ef.tla_expr_eq(empty_str, &shapes, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            empty_str.tla_expr_eq(ef, &shapes, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        let set_ef = AVal::make_set(&[ef], &shapes, &bump, sp).unwrap();
+        let str_set = AVal::make_set(&[empty_str], &shapes, &bump, sp).unwrap();
+        assert_eq!(str_set.tag(), TAG_STR_SET);
+        assert!(matches!(
+            set_ef.tla_expr_eq(str_set, &shapes, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            str_set.tla_expr_eq(set_ef, &shapes, sp).unwrap_err().kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+
+        // High StrId (>= 64) producing TAG_SET rather than TAG_STR_SET also rejects symmetrically.
+        {
+            let high_intern = InternTable::new();
+            let _high_guard = crate::intern::InternTableGuard::push(&high_intern);
+            for i in 0..70 {
+                let _ = high_intern.intern_str(&format!("pad_{i}"));
+            }
+            let high_empty = high_intern.intern_str("");
+            assert!(high_empty.0 >= 64);
+            let high_set_str =
+                AVal::make_set(&[AVal::str_id(high_empty)], &shapes, &bump, sp).unwrap();
+            assert_eq!(high_set_str.tag(), TAG_SET);
+            assert!(matches!(
+                set_ef
+                    .tla_expr_eq(high_set_str, &shapes, sp)
+                    .unwrap_err()
+                    .kind,
+                EvalErrorKind::TypeError { .. }
+            ));
+            assert!(matches!(
+                high_set_str
+                    .tla_expr_eq(set_ef, &shapes, sp)
+                    .unwrap_err()
+                    .kind,
+                EvalErrorKind::TypeError { .. }
+            ));
+        }
+
+        // 3. aval_seq_as_utf16_str maps both empty_seq and empty_func to "" (Minor Finding 2).
+        let mapped_seq = aval_seq_as_utf16_str(eseq).expect("empty_seq -> empty str");
+        let mapped_func = aval_seq_as_utf16_str(ef).expect("empty_func -> empty str");
+        assert!(mapped_seq.eq_val(empty_str, &shapes));
+        assert!(mapped_func.eq_val(empty_str, &shapes));
+    }
+
+    #[test]
+    fn f6_iter12_concat_str_avals_and_is_str() {
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+        let sp = Span::default();
+
+        let s_empty = AVal::str_id(intern.intern_str(""));
+        let s_a = AVal::str_id(intern.intern_str("a"));
+        let s_bc = AVal::str_id(intern.intern_str("bc"));
+        let expected_abc = AVal::str_id(intern.intern_str("abc"));
+        let seq_1 = AVal::make_seq(&[AVal::int(1)], &bump);
+        let empty_seq = AVal::empty_seq();
+
+        assert!(s_empty.is_str());
+        assert!(s_a.is_str());
+        assert!(!seq_1.is_str());
+        assert!(!empty_seq.is_str());
+        assert!(!AVal::int(0).is_str());
+
+        let r0 = AVal::concat_str_avals(&[], s_empty, &intern, sp).unwrap();
+        assert!(r0.eq_val(s_empty, &shapes));
+
+        let r1 = AVal::concat_str_avals(&[s_empty, s_a, s_empty], s_bc, &intern, sp).unwrap();
+        assert!(r1.eq_val(expected_abc, &shapes));
+
+        // Unpaired surrogate preservation
+        let hi_sur = AVal::str_id(intern.intern_utf16_raw(&[0xD800]));
+        let lo_sur = AVal::str_id(intern.intern_utf16_raw(&[0xDC00]));
+        let r_sur = AVal::concat_str_avals(&[hi_sur], lo_sur, &intern, sp).unwrap();
+        assert!(r_sur.is_str());
+        assert_eq!(
+            intern.get_str_utf16(StrId(r_sur.aux())),
+            vec![0xD800, 0xDC00]
+        );
+
+        // Type mismatch errors
+        assert!(matches!(
+            AVal::concat_str_avals(&[s_a], empty_seq, &intern, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(matches!(
+            AVal::concat_str_avals(&[seq_1], s_a, &intern, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+    }
+
+    #[test]
+    fn f6_iter13_aval_compound_exceeds_enum_limit_and_lazy_func_domain_fallback() {
+        use crate::LazyFuncEval;
+        #[derive(Debug)]
+        struct TestLazyFunc(Value);
+        impl LazyFuncEval for TestLazyFunc {
+            fn domain(&self) -> &Value {
+                &self.0
+            }
+            fn eval_at(&self, _key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(Value::Int(1))
+            }
+            fn identity_tag(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+        }
+
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+        let sp = Span::default();
+
+        let r25 = AVal::make_int_range(1, 25, &bump);
+        let big_sub = AVal::make_subset(r25, &bump);
+        let elem_99 = AVal::make_set(&[AVal::int(99)], &shapes, &bump, sp).unwrap();
+        let s99 = AVal::make_set(&[elem_99], &shapes, &bump, sp).unwrap();
+
+        let big_union = big_sub.union(s99, &shapes, &bump, sp).unwrap();
+        let big_diff = big_sub.set_diff(s99, &shapes, &bump, sp).unwrap();
+        let big_inter_enum = big_sub.intersect(s99, &shapes, &bump, sp).unwrap();
+        let big_inter_unenum = big_sub
+            .intersect(
+                AVal::make_subset(AVal::make_int_range(2, 26, &bump), &bump),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        let sub_of_union = AVal::make_subset(big_union, &bump);
+        let fs_of_union =
+            AVal::make_func_set(big_union, AVal::make_int_range(0, 1, &bump), &shapes, &bump);
+
+        assert!(big_union.exceeds_enum_limit(&shapes, &bump, sp).unwrap());
+        assert!(big_diff.exceeds_enum_limit(&shapes, &bump, sp).unwrap());
+        assert!(
+            !big_inter_enum
+                .exceeds_enum_limit(&shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(
+            big_inter_unenum
+                .exceeds_enum_limit(&shapes, &bump, sp)
+                .unwrap()
+        );
+        assert!(sub_of_union.exceeds_enum_limit(&shapes, &bump, sp).unwrap());
+        assert!(fs_of_union.exceeds_enum_limit(&shapes, &bump, sp).unwrap());
+
+        let lf_big_sub = AVal::make_lazy_func(
+            Arc::new(LazyFunc::new(Arc::new(TestLazyFunc(Value::make_subset(
+                Value::IntRange(1, 25),
+            ))))),
+            &bump,
+        );
+        assert!(!lf_big_sub.is_infinite_lazy_func());
+        assert!(lf_big_sub.lazy_func_needs_lazy_domain_fallback());
+        assert!(lf_big_sub.is_lazy_func_exceeding_enum_limit(sp).unwrap());
+
+        let lf_small = AVal::make_lazy_func(
+            Arc::new(LazyFunc::new(Arc::new(TestLazyFunc(Value::IntRange(1, 3))))),
+            &bump,
+        );
+        assert!(!lf_small.lazy_func_needs_lazy_domain_fallback());
+        assert!(!lf_small.is_lazy_func_exceeding_enum_limit(sp).unwrap());
+        assert!(!AVal::int(7).lazy_func_needs_lazy_domain_fallback());
+        assert!(!AVal::int(7).is_lazy_func_exceeding_enum_limit(sp).unwrap());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter14_aval_funcset_unenum_domain_setpred_cap_and_compound() {
+        #[derive(Debug)]
+        struct ConstLazyFn {
+            domain: Value,
+            val: Value,
+        }
+        impl crate::LazyFuncEval for ConstLazyFn {
+            fn domain(&self) -> &Value {
+                &self.domain
+            }
+            fn eval_at(&self, _key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(self.val.clone())
+            }
+            fn identity_tag(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+            fn try_eval_constant(
+                &self,
+                _sample_key: &Value,
+                _span: Span,
+            ) -> Option<EvalResult<Value>> {
+                Some(Ok(self.val.clone()))
+            }
+        }
+
+        #[derive(Debug)]
+        struct ConstFalsePred;
+        impl SetPredEval for ConstFalsePred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(false)
+            }
+            fn identity_tag(&self) -> usize {
+                0xF614_1001
+            }
+            fn const_pred_result(&self, _span: Span) -> Option<EvalResult<bool>> {
+                Some(Ok(false))
+            }
+        }
+
+        #[derive(Debug)]
+        struct EqSetPred(Value);
+        impl SetPredEval for EqSetPred {
+            fn pred_holds(&self, elem: &Value, span: Span) -> EvalResult<bool> {
+                elem.tla_expr_eq(&self.0, span)
+            }
+            fn identity_tag(&self) -> usize {
+                0xF614_1002
+            }
+        }
+
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+        let sp = Span::default();
+
+        let sub25_val = Value::make_subset(Value::IntRange(1, 25));
+        let sub25 = AVal::make_subset(AVal::make_int_range(1, 25, &bump), &bump);
+        let sub26 = AVal::make_subset(AVal::make_int_range(1, 26, &bump), &bump);
+        let big_rng_val = Value::IntRange(1, 5_000_000);
+        let big_rng = AVal::make_int_range(1, 5_000_000, &bump);
+        let one_set = AVal::int_set(0b10);
+        let two_set = AVal::int_set(0b100);
+        let pair_set = AVal::make_int_range(1, 2, &bump);
+
+        assert!(big_rng.should_build_lazy_func(&shapes));
+        assert!(!AVal::make_int_range(1, 100, &bump).should_build_lazy_func(&shapes));
+
+        for (dom_av, dom_val) in [(sub25, sub25_val.clone()), (big_rng, big_rng_val)] {
+            let fs_empty = AVal::make_func_set(dom_av, AVal::empty_set(), &shapes, &bump);
+            assert!(
+                fs_empty
+                    .enumerate_slice(&shapes, &bump, sp)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                fs_empty
+                    .tla_expr_eq(AVal::empty_set(), &shapes, sp)
+                    .unwrap()
+            );
+
+            let f_const = AVal::make_lazy_func(
+                Arc::new(LazyFunc::new(Arc::new(ConstLazyFn {
+                    domain: dom_val,
+                    val: Value::Int(1),
+                }))),
+                &bump,
+            );
+            assert!(!fs_empty.contains_expr(f_const, &shapes, &bump, sp).unwrap());
+
+            let fs_sing = AVal::make_func_set(dom_av, one_set, &shapes, &bump);
+            let elems = fs_sing.enumerate_slice(&shapes, &bump, sp).unwrap();
+            assert_eq!(elems.len(), 1);
+            assert!(fs_sing.contains_expr(f_const, &shapes, &bump, sp).unwrap());
+            assert!(
+                !AVal::make_func_set(dom_av, two_set, &shapes, &bump)
+                    .contains_expr(f_const, &shapes, &bump, sp)
+                    .unwrap()
+            );
+            assert!(f_const.tla_expr_eq(elems[0], &shapes, sp).unwrap());
+            assert!(f_const.eq_val(elems[0], &shapes));
+            assert_eq!(f_const.cmp_val(elems[0], &shapes), Ordering::Equal);
+
+            let set_of_f = AVal::make_set_enum(&[f_const], &shapes, &bump, sp).unwrap();
+            assert!(fs_sing.tla_expr_eq(set_of_f, &shapes, sp).unwrap());
+
+            let fs_pair = AVal::make_func_set(dom_av, pair_set, &shapes, &bump);
+            assert!(matches!(
+                fs_pair
+                    .enumerate_slice(&shapes, &bump, sp)
+                    .unwrap_err()
+                    .kind,
+                EvalErrorKind::InfiniteSet { .. }
+            ));
+        }
+
+        // Bug 2: SetPred enumeration cap 63 on SUBSET(1..26).
+        let sp_sub26_false = AVal::make_set_pred(sub26, Arc::new(ConstFalsePred), &bump);
+        assert!(
+            sp_sub26_false
+                .enumerate_slice(&shapes, &bump, sp)
+                .unwrap()
+                .is_empty()
+        );
+        let sp_sub26_empty =
+            AVal::make_set_pred(sub26, Arc::new(EqSetPred(Value::empty_set())), &bump);
+        let mut count = 0usize;
+        sp_sub26_empty
+            .for_each_elem(&shapes, &bump, sp, |el| {
+                assert!(el.is_empty_set(&shapes));
+                count += 1;
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Bug 3: SetPred over Union, Intersect, Diff containing SUBSET(1..25) / SUBSET(1..12).
+        let set_99 = AVal::make_set(&[AVal::int(99)], &shapes, &bump, sp).unwrap();
+        let small_99 = AVal::make_set(&[set_99], &shapes, &bump, sp).unwrap();
+        let union_sub12 = AVal::make_subset(AVal::make_int_range(1, 12, &bump), &bump)
+            .union(small_99, &shapes, &bump, sp)
+            .unwrap();
+        let sp_union12 = AVal::make_set_pred(
+            union_sub12,
+            Arc::new(EqSetPred(Value::Set(Arc::from([Value::Int(99)])))),
+            &bump,
+        );
+        let union_elems = sp_union12.enumerate_slice(&shapes, &bump, sp).unwrap();
+        assert_eq!(union_elems.len(), 1);
+        assert!(union_elems[0].tla_expr_eq(set_99, &shapes, sp).unwrap());
+
+        let union_sub25 = sub25.union(small_99, &shapes, &bump, sp).unwrap();
+        let mut first_elem = None;
+        AVal::make_set_pred(union_sub25, Arc::new(EqSetPred(Value::empty_set())), &bump)
+            .for_each_elem(&shapes, &bump, sp, |el| {
+                first_elem = Some(el);
+                Ok(false)
+            })
+            .unwrap();
+        assert!(first_elem.unwrap().is_empty_set(&shapes));
+
+        let inter_25 = sub25
+            .intersect(
+                AVal::make_set(&[AVal::empty_set(), set_99], &shapes, &bump, sp).unwrap(),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        let sp_inter25 =
+            AVal::make_set_pred(inter_25, Arc::new(EqSetPred(Value::empty_set())), &bump);
+        let inter_elems = sp_inter25.enumerate_slice(&shapes, &bump, sp).unwrap();
+        assert_eq!(inter_elems.len(), 1);
+        assert!(
+            inter_elems[0]
+                .tla_expr_eq(AVal::empty_set(), &shapes, sp)
+                .unwrap()
+        );
+
+        let diff_sub12 = AVal::make_subset(AVal::make_int_range(1, 12, &bump), &bump)
+            .set_diff(
+                AVal::make_set(&[AVal::int_set(0b10)], &shapes, &bump, sp).unwrap(),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        let sp_diff12 =
+            AVal::make_set_pred(diff_sub12, Arc::new(EqSetPred(Value::empty_set())), &bump);
+        let diff_elems = sp_diff12.enumerate_slice(&shapes, &bump, sp).unwrap();
+        assert_eq!(diff_elems.len(), 1);
+        assert!(
+            diff_elems[0]
+                .tla_expr_eq(AVal::empty_set(), &shapes, sp)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter15_aval_funcset_setpred_union_empty_cross_and_cross_eq() {
+        #[derive(Debug)]
+        struct ConstLazyFn {
+            domain: Value,
+            val: Value,
+        }
+        impl crate::LazyFuncEval for ConstLazyFn {
+            fn domain(&self) -> &Value {
+                &self.domain
+            }
+            fn eval_at(&self, _key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(self.val.clone())
+            }
+            fn identity_tag(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+            fn try_eval_constant(
+                &self,
+                _sample_key: &Value,
+                _span: Span,
+            ) -> Option<EvalResult<Value>> {
+                Some(Ok(self.val.clone()))
+            }
+        }
+
+        #[derive(Debug)]
+        struct EqPred(Value);
+        impl SetPredEval for EqPred {
+            fn pred_holds(&self, elem: &Value, span: Span) -> EvalResult<bool> {
+                elem.tla_expr_eq(&self.0, span)
+            }
+            fn identity_tag(&self) -> usize {
+                0xF615_1001
+            }
+        }
+
+        #[derive(Debug)]
+        struct LeTwoPred;
+        impl SetPredEval for LeTwoPred {
+            fn pred_holds(&self, elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(matches!(elem, Value::Int(n) if *n <= 2))
+            }
+            fn identity_tag(&self) -> usize {
+                0xF615_1002
+            }
+        }
+
+        #[derive(Debug)]
+        struct TruePred;
+        impl SetPredEval for TruePred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(true)
+            }
+            fn identity_tag(&self) -> usize {
+                0xF615_1003
+            }
+        }
+
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+        let sp = Span::default();
+        let big_rng_val = Value::IntRange(1, 5_000_000);
+        let big_rng = AVal::make_int_range(1, 5_000_000, &bump);
+        let d_filt = AVal::make_set_pred(big_rng, Arc::new(EqPred(Value::Int(1))), &bump);
+        let c_filt = AVal::make_set_pred(big_rng, Arc::new(LeTwoPred), &bump);
+        let pair_set = AVal::make_int_range(1, 2, &bump);
+
+        // Bug 1 (P2b, P2f): [D -> {1, 2}] and [D -> C] enumerate & compute cardinality.
+        for cod in [pair_set, c_filt] {
+            let fs = AVal::make_func_set(d_filt, cod, &shapes, &bump);
+            assert!(!funcset_exceeds_enum_limit(d_filt, cod, &shapes, &bump, sp).unwrap());
+            assert_eq!(fs.cardinality(&shapes, &bump, sp).unwrap(), 2);
+            let elems = fs.enumerate_slice(&shapes, &bump, sp).unwrap();
+            assert_eq!(elems.len(), 2);
+        }
+        let sub_d = AVal::make_subset(d_filt, &bump);
+        assert!(!subset_base_exceeds_enum_limit(d_filt, &shapes, &bump, sp).unwrap());
+        assert_eq!(sub_d.cardinality(&shapes, &bump, sp).unwrap(), 2);
+
+        let d_true = AVal::make_set_pred(big_rng, Arc::new(TruePred), &bump);
+        assert!(funcset_exceeds_enum_limit(d_true, pair_set, &shapes, &bump, sp).unwrap());
+        assert!(matches!(
+            AVal::make_func_set(d_true, pair_set, &shapes, &bump)
+                .enumerate_slice(&shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+
+        // Bug 2 sibling: Cross == Cross & RecordSet == RecordSet structural equality.
+        let one_set = AVal::int_set(0b10);
+        let two_set = AVal::int_set(0b100);
+        let big_cross_1 = AVal::make_cross(&[big_rng, one_set], &bump, sp).unwrap();
+        let big_cross_1_b = AVal::make_cross(&[big_rng, one_set], &bump, sp).unwrap();
+        let big_cross_2 = AVal::make_cross(&[big_rng, two_set], &bump, sp).unwrap();
+        assert!(big_cross_1.tla_expr_eq(big_cross_1_b, &shapes, sp).unwrap());
+        assert!(!big_cross_1.tla_expr_eq(big_cross_2, &shapes, sp).unwrap());
+
+        // Bug 3 (P10): SetPred over Union containing {} \X Nat in either order.
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let empty_x_nat = AVal::make_cross(&[AVal::empty_set(), nat], &bump, sp).unwrap();
+        let u_big = big_rng.union(empty_x_nat, &shapes, &bump, sp).unwrap();
+        let u_small_first = empty_x_nat
+            .union(AVal::make_int_range(1, 3, &bump), &shapes, &bump, sp)
+            .unwrap();
+        assert!(!u_big.is_finite());
+        assert!(u_big.is_finite_or_empty_cross(&shapes));
+        assert!(!u_small_first.is_finite());
+        assert!(u_small_first.is_finite_or_empty_cross(&shapes));
+        assert_eq!(u_small_first.cardinality(&shapes, &bump, sp).unwrap(), 3);
+        let u_empty_union = empty_x_nat
+            .union(AVal::empty_set(), &shapes, &bump, sp)
+            .unwrap();
+        assert!(!u_empty_union.is_finite());
+        assert!(u_empty_union.is_finite_or_empty_cross(&shapes));
+        assert!(matches!(
+            u_empty_union
+                .cardinality(&shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+        let sp_u_big = AVal::make_set_pred(u_big, Arc::new(EqPred(Value::Int(1))), &bump);
+        assert_eq!(
+            sp_u_big.enumerate_slice(&shapes, &bump, sp).unwrap().len(),
+            1
+        );
+        let sp_u_small = AVal::make_set_pred(u_small_first, Arc::new(EqPred(Value::Int(1))), &bump);
+        assert_eq!(
+            sp_u_small
+                .enumerate_slice(&shapes, &bump, sp)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Bug 4 (P14d): [D -> ({} \X Nat)] membership raises TypeError for non-tuple 1, false for <<1, 2>>.
+        let fs_empty_cross = AVal::make_func_set(big_rng, empty_x_nat, &shapes, &bump);
+        let lf_int = AVal::make_lazy_func(
+            Arc::new(LazyFunc::new(Arc::new(ConstLazyFn {
+                domain: big_rng_val.clone(),
+                val: Value::Int(1),
+            }))),
+            &bump,
+        );
+        let lf_tup = AVal::make_lazy_func(
+            Arc::new(LazyFunc::new(Arc::new(ConstLazyFn {
+                domain: big_rng_val,
+                val: Value::Seq(Arc::from([Value::Int(1), Value::Int(2)])),
+            }))),
+            &bump,
+        );
+        assert!(matches!(
+            fs_empty_cross
+                .contains_expr(lf_int, &shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::TypeError { .. }
+        ));
+        assert!(
+            !fs_empty_cross
+                .contains_expr(lf_tup, &shapes, &bump, sp)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter15_aval_gate_retry_extensionality_and_empty_cross() {
+        #[derive(Debug)]
+        struct ConstLazyFn {
+            domain: Value,
+            val: Value,
+        }
+        impl crate::LazyFuncEval for ConstLazyFn {
+            fn domain(&self) -> &Value {
+                &self.domain
+            }
+            fn eval_at(&self, _key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(self.val.clone())
+            }
+            fn identity_tag(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+            fn try_eval_constant(
+                &self,
+                _sample_key: &Value,
+                _span: Span,
+            ) -> Option<EvalResult<Value>> {
+                Some(Ok(self.val.clone()))
+            }
+        }
+
+        #[derive(Debug)]
+        struct IdLazyFn {
+            domain: Value,
+        }
+        impl crate::LazyFuncEval for IdLazyFn {
+            fn domain(&self) -> &Value {
+                &self.domain
+            }
+            fn eval_at(&self, key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(key.clone())
+            }
+            fn identity_tag(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+        }
+
+        #[derive(Debug)]
+        struct EqPred(Value);
+        impl SetPredEval for EqPred {
+            fn pred_holds(&self, elem: &Value, span: Span) -> EvalResult<bool> {
+                elem.tla_expr_eq(&self.0, span)
+            }
+            fn identity_tag(&self) -> usize {
+                0xF615_3001
+            }
+        }
+
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+        let sp = Span::default();
+        let big_rng_val = Value::IntRange(1, 5_000_000);
+        let d1_val = Value::make_set_pred(big_rng_val, Arc::new(EqPred(Value::Int(1))));
+        let f1_val = Value::LazyFunc(Arc::new(LazyFunc::new(Arc::new(ConstLazyFn {
+            domain: d1_val.clone(),
+            val: Value::Int(1),
+        }))))
+        .except_at(
+            &[ExceptPathKey::Index(vec![Value::Int(1)])],
+            |_| Ok(Value::Int(2)),
+            sp,
+        )
+        .unwrap();
+        let f2_val = Value::LazyFunc(Arc::new(LazyFunc::new(Arc::new(ConstLazyFn {
+            domain: d1_val,
+            val: Value::Int(2),
+        }))));
+        let f1 = AVal::from_value(&f1_val, &shapes, &bump).unwrap();
+        let f2 = AVal::from_value(&f2_val, &shapes, &bump).unwrap();
+        let f3 = AVal::make_seq(&[AVal::int(2)], &bump);
+
+        assert!(f1.tla_expr_eq(f2, &shapes, sp).unwrap());
+        assert!(f1.tla_eq(f2, &shapes, sp).unwrap());
+        assert!(f1.eq_val(f2, &shapes));
+        assert!(f1.eq_val(f3, &shapes));
+        assert_eq!(f1.cmp_val(f2, &shapes), Ordering::Equal);
+        assert_eq!(f1.cmp_val(f3, &shapes), Ordering::Equal);
+        assert_eq!(
+            fingerprint128_aval(f1, &shapes, None).unwrap(),
+            fingerprint128_aval(f2, &shapes, None).unwrap()
+        );
+        assert_eq!(
+            fingerprint128_aval(f1, &shapes, None).unwrap(),
+            fingerprint128_aval(f3, &shapes, None).unwrap()
+        );
+        let pair_set = AVal::make_set(&[f1, f2], &shapes, &bump, sp).unwrap();
+        assert_eq!(pair_set.cardinality(&shapes, &bump, sp).unwrap(), 1);
+
+        // P16c + A2c
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let empty_x_nat = AVal::make_cross(&[AVal::empty_set(), nat], &bump, sp).unwrap();
+        let u_nonempty = empty_x_nat
+            .union(AVal::make_int_range(1, 3, &bump), &shapes, &bump, sp)
+            .unwrap();
+        let lf_u = AVal::make_lazy_func(
+            Arc::new(LazyFunc::new(Arc::new(IdLazyFn {
+                domain: u_nonempty.to_value(&shapes),
+            }))),
+            &bump,
+        );
+        let seq_123 = AVal::make_seq(&[AVal::int(1), AVal::int(2), AVal::int(3)], &bump);
+        assert!(lf_u.tla_expr_eq(seq_123, &shapes, sp).unwrap());
+        let fs_empty_cross = AVal::make_func_set(
+            empty_x_nat,
+            AVal::make_int_range(1, 2, &bump),
+            &shapes,
+            &bump,
+        );
+        assert_eq!(
+            fs_empty_cross
+                .enumerate_slice(&shapes, &bump, sp)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            fs_empty_cross
+                .cardinality(&shapes, &bump, sp)
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+
+        // Auditor Caveat 1: FuncSet and SUBSET over SetPred wrapping Union(..., {} \X Nat).
+        let big_rng = AVal::make_int_range(1, 5_000_000, &bump);
+        let u_big = big_rng.union(empty_x_nat, &shapes, &bump, sp).unwrap();
+        let d_union_sp = AVal::make_set_pred(u_big, Arc::new(EqPred(Value::Int(1))), &bump);
+        let two_rng = AVal::make_int_range(1, 2, &bump);
+        let fs_union_sp = AVal::make_func_set(d_union_sp, two_rng, &shapes, &bump);
+        assert!(!funcset_exceeds_enum_limit(d_union_sp, two_rng, &shapes, &bump, sp).unwrap());
+        assert_eq!(fs_union_sp.cardinality(&shapes, &bump, sp).unwrap(), 2);
+        assert_eq!(
+            fs_union_sp
+                .enumerate_slice(&shapes, &bump, sp)
+                .unwrap()
+                .len(),
+            2
+        );
+        let sub_union_sp = AVal::make_subset(d_union_sp, &bump);
+        assert!(!subset_base_exceeds_enum_limit(d_union_sp, &shapes, &bump, sp).unwrap());
+        assert_eq!(sub_union_sp.cardinality(&shapes, &bump, sp).unwrap(), 2);
+        assert_eq!(
+            sub_union_sp
+                .enumerate_slice(&shapes, &bump, sp)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter16_aval_streaming_scoped_choose_union_and_checkpoint() {
+        #[derive(Debug)]
+        struct EqValPred(Value);
+        impl SetPredEval for EqValPred {
+            fn pred_holds(&self, elem: &Value, span: Span) -> EvalResult<bool> {
+                elem.tla_expr_eq(&self.0, span)
+            }
+            fn identity_tag(&self) -> usize {
+                0xF616_2001
+            }
+        }
+
+        let bump = Bump::new();
+        let shapes = ShapeTable::empty();
+        let sp = Span::default();
+
+        // Bug 1: AVal SUBSET(1..30) and SUBSET(1..100) streaming; nested Cross streaming.
+        let sub30 = AVal::make_subset(AVal::make_int_range(1, 30, &bump), &bump);
+        assert!(sub30.enumerate_slice(&shapes, &bump, sp).is_err());
+        let mut saw_30 = false;
+        sub30
+            .for_each_elem_scoped(&shapes, &bump, sp, |iter_bump, el| {
+                if el.contains_fast(AVal::int(30), &shapes, iter_bump, sp)? {
+                    saw_30 = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .unwrap();
+        assert!(saw_30);
+
+        let nested_cross = AVal::make_cross(
+            &[
+                AVal::make_cross(
+                    &[
+                        AVal::make_int_range(1, 2000, &bump),
+                        AVal::make_int_range(1, 2000, &bump),
+                    ],
+                    &bump,
+                    sp,
+                )
+                .unwrap(),
+                AVal::make_set(&[AVal::int(1)], &shapes, &bump, sp).unwrap(),
+            ],
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let mut saw_nested = false;
+        nested_cross
+            .for_each_elem_scoped(&shapes, &bump, sp, |_, el| {
+                let outer = el.as_seq(sp)?;
+                let inner = outer[0].as_seq(sp)?;
+                if inner[0].eq_val(AVal::int(1), &shapes)
+                    && inner[1].eq_val(AVal::int(2), &shapes)
+                    && outer[1].eq_val(AVal::int(1), &shapes)
+                {
+                    saw_nested = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .unwrap();
+        assert!(saw_nested);
+
+        // O(1) memory verification across 100,000 tuples with for_each_elem_scoped + Bump::checkpoint/restore.
+        let big_cross = AVal::make_cross(
+            &[
+                AVal::make_int_range(1, 500, &bump),
+                AVal::make_int_range(1, 200, &bump),
+            ],
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let used_before = bump.used_bytes();
+        let mut count = 0usize;
+        big_cross
+            .for_each_elem_scoped(&shapes, &bump, sp, |_, el| {
+                let cp = bump.checkpoint();
+                let _cloned = el.clone_in(&bump);
+                count += 1;
+                // SAFETY: `_cloned` does not outlive this iteration.
+                unsafe { bump.restore(cp) };
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(count, 100_000);
+        assert!(
+            bump.used_bytes() <= used_before + 1024,
+            "scoped iteration + checkpoint restore leaked bump bytes: before={used_before}, after={}",
+            bump.used_bytes()
+        );
+
+        // Bug 2: AVal CHOOSE parity (Cross >1M fails, SUBSET(1..25) & SetPred succeed).
+        let cross_5m = AVal::make_cross(
+            &[
+                AVal::make_int_range(1, 5_000_000, &bump),
+                AVal::make_int_range(1, 5_000_000, &bump),
+            ],
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            cross_5m
+                .for_each_choose_elem(&shapes, &bump, sp, |_| Ok(false))
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+        let sub25 = AVal::make_subset(AVal::make_int_range(1, 25, &bump), &bump);
+        assert!(
+            sub25
+                .for_each_choose_elem_scoped(&shapes, &bump, sp, |_, el| {
+                    Ok(!el.is_empty_set(&shapes))
+                })
+                .is_ok()
+        );
+        let sp_42 = AVal::make_set_pred(
+            AVal::make_int_range(1, 5_000_000, &bump),
+            Arc::new(EqValPred(Value::Int(42))),
+            &bump,
+        );
+        let mut chose_42 = None;
+        sp_42
+            .for_each_choose_elem(&shapes, &bump, sp, |el| {
+                chose_42 = Some(el);
+                Ok(false)
+            })
+            .unwrap();
+        assert!(chose_42.is_some_and(|v| v.eq_val(AVal::int(42), &shapes)));
+
+        // Bug 4: Union of multiple empty crosses in AVal.
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let str_set = AVal::make_builtin_set(BuiltinSet::Str, &bump);
+        let ec_nat = AVal::make_cross(&[AVal::empty_set(), nat], &bump, sp).unwrap();
+        let ec_str = AVal::make_cross(&[AVal::empty_set(), str_set], &bump, sp).unwrap();
+        let u_multi = ec_nat.union(ec_str, &shapes, &bump, sp).unwrap();
+        assert!(u_multi.allows_empty_cross_enum(&shapes, sp));
+        assert_eq!(u_multi.cardinality(&shapes, &bump, sp).unwrap(), 0);
+        let fs_multi =
+            AVal::make_func_set(u_multi, AVal::make_int_range(1, 2, &bump), &shapes, &bump);
+        assert_eq!(fs_multi.cardinality(&shapes, &bump, sp).unwrap(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot restore an immortal Bump arena")]
+    fn f6_iter17_bump_restore_immortal_panics() {
+        let imm = Bump::new_immortal();
+        let cp = imm.checkpoint();
+        // SAFETY: Intentionally testing immortal arena assert! panic guard.
+        unsafe { imm.restore(cp) };
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter17_aval_streaming_union_bump_restore_and_sym_fp() {
+        #[derive(Debug)]
+        struct ConstFn(Value, Value);
+        impl crate::LazyFuncEval for ConstFn {
+            fn domain(&self) -> &Value {
+                &self.0
+            }
+            fn eval_at(&self, _key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(self.1.clone())
+            }
+            fn identity_tag(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+            fn permute(&self, perm: &Perm) -> Option<Arc<dyn crate::LazyFuncEval>> {
+                Some(Arc::new(ConstFn(
+                    self.0.permute(perm),
+                    self.1.permute(perm),
+                )))
+            }
+            fn try_eval_constant(
+                &self,
+                _sample_key: &Value,
+                _span: Span,
+            ) -> Option<EvalResult<Value>> {
+                Some(Ok(self.1.clone()))
+            }
+        }
+        let shapes = ShapeTable::empty();
+        let bump = Bump::with_capacity_bytes(64 * 1024);
+        let sp = Span::default();
+
+        // Bug 3: AVal Union streaming over SUBSET(1..25) \cup {{100}} and (1..5000)\X(1..5000) \cup {<<1,2>>}.
+        let sub25 = AVal::make_subset(AVal::make_int_range(1, 25, &bump), &bump);
+        let s100 = AVal::make_set(
+            &[AVal::make_set(&[AVal::int(100)], &shapes, &bump, sp).unwrap()],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let u_sub25 = sub25.union(s100, &shapes, &bump, sp).unwrap();
+        let mut saw_empty = false;
+        u_sub25
+            .for_each_elem_scoped(&shapes, &bump, sp, |_, el| {
+                if el.is_empty_set(&shapes) {
+                    saw_empty = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .unwrap();
+        assert!(saw_empty);
+
+        let cross_5k = AVal::make_cross(
+            &[
+                AVal::make_int_range(1, 5000, &bump),
+                AVal::make_int_range(1, 5000, &bump),
+            ],
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let tup12 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(1), AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        let u_cross = cross_5k
+            .union(
+                AVal::make_set(&[tup12], &shapes, &bump, sp).unwrap(),
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+        let mut saw_tup = false;
+        u_cross
+            .for_each_elem(&shapes, &bump, sp, |el| {
+                if el.eq_val(tup12, &shapes) {
+                    saw_tup = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .unwrap();
+        assert!(saw_tup);
+
+        // Deduplication across Union branches in scoped and unscoped modes.
+        let u_dedup = AVal::make_int_range(1, 3, &bump)
+            .union(AVal::make_int_range(2, 4, &bump), &shapes, &bump, sp)
+            .unwrap();
+        let mut seen = Vec::new();
+        u_dedup
+            .for_each_elem_scoped(&shapes, &bump, sp, |_, el| {
+                seen.push(el.as_int(sp)?);
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(seen, vec![1, 2, 3, 4]);
+
+        // Invalid ({} \X Nat) \cup {} still fails.
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let ec_nat = AVal::make_cross(&[AVal::empty_set(), nat], &bump, sp).unwrap();
+        let u_bad = AVal::lazy_set_ptr(
+            bump.alloc_one(ALazySet::Union(
+                bump.alloc_slice_copy(&[ec_nat, AVal::empty_set()]),
+            )),
+            false,
+        );
+        assert!(matches!(
+            u_bad
+                .for_each_elem_scoped(&shapes, &bump, sp, |_, _| Ok(true))
+                .unwrap_err()
+                .kind,
+            EvalErrorKind::InfiniteSet { .. }
+        ));
+
+        // Bug 2: AVal symmetry fingerprinting does not double-permute LazyFunc over oversized domain.
+        let intern = InternTable::new();
+        let a1 = intern.intern_atom("a1");
+        let a2 = intern.intern_atom("a2");
+        let cross_5m_1 = Value::cross(
+            vec![
+                Value::IntRange(1, 5_000_000),
+                Value::make_set(vec![Value::Int(1)], sp).unwrap(),
+            ],
+            sp,
+        )
+        .unwrap();
+        let lf1 = Value::LazyFunc(Arc::new(LazyFunc::with_overrides(
+            Arc::new(ConstFn(cross_5m_1.clone(), Value::Atom(a1))),
+            vec![(
+                Value::Seq(Arc::from([Value::Int(1), Value::Int(1)])),
+                Value::Atom(a2),
+            )],
+        )));
+        let lf2 = Value::LazyFunc(Arc::new(LazyFunc::with_overrides(
+            Arc::new(ConstFn(cross_5m_1, Value::Atom(a2))),
+            vec![(
+                Value::Seq(Arc::from([Value::Int(1), Value::Int(1)])),
+                Value::Atom(a1),
+            )],
+        )));
+        let av1 = AVal::from_value(&lf1, &shapes, &bump).unwrap();
+        let av2 = AVal::from_value(&lf2, &shapes, &bump).unwrap();
+        let perm_map = [a2, a1];
+        let mut h1 = FastHasher128::new();
+        feed_fp_sym_checked::<false>(av1, &shapes, &[], 0, false, &mut h1).unwrap();
+        let mut h2 = FastHasher128::new();
+        feed_fp_sym_checked::<true>(av2, &shapes, &perm_map, 0b11, false, &mut h2).unwrap();
+        assert_eq!(h1.finish(), h2.finish());
+
+        // Iter 17c: AVal fingerprinting parity for unenumerable LazyFunc with nested finite LazySet domain.
+        let m1 = intern.intern_atom("m1");
+        let m2 = intern.intern_atom("m2");
+        let m3 = intern.intern_atom("m3");
+        let s_set =
+            Value::make_set(vec![Value::Atom(m1), Value::Atom(m2), Value::Atom(m3)], sp).unwrap();
+        let inner_cross = Value::cross(vec![s_set, Value::make_int_range(1, 2)], sp).unwrap();
+        let inner_canon = inner_cross.to_canonical().unwrap();
+        let big = Value::make_int_range(1, 5_000_000);
+        let lf_pre = Value::LazyFunc(Arc::new(LazyFunc::new(Arc::new(ConstFn(
+            Value::cross(vec![big.clone(), inner_cross], sp).unwrap(),
+            Value::Atom(m2),
+        )))));
+        let lf_post = Value::LazyFunc(Arc::new(LazyFunc::new(Arc::new(ConstFn(
+            Value::cross(vec![big, inner_canon], sp).unwrap(),
+            Value::Atom(m2),
+        )))));
+        let av_pre = AVal::from_value(&lf_pre, &shapes, &bump).unwrap();
+        let av_post = AVal::from_value(&lf_post, &shapes, &bump).unwrap();
+        assert_eq!(
+            fingerprint128_aval_nosym(av_pre, &shapes).unwrap(),
+            fingerprint128_aval_nosym(av_post, &shapes).unwrap()
+        );
+        let perm_id = [AtomId(0), AtomId(1), m1, m2, m3];
+        let perm_swap = [AtomId(0), AtomId(1), m1, m3, m2];
+        let mut s_pre = FastHasher128::new();
+        let mut s_post = FastHasher128::new();
+        feed_fp_sym_checked::<true>(av_pre, &shapes, &perm_id, 0, false, &mut s_pre).unwrap();
+        feed_fp_sym_checked::<true>(av_post, &shapes, &perm_id, 0, false, &mut s_post).unwrap();
+        assert_eq!(s_pre.finish(), s_post.finish());
+        let mut s_pre_sw = FastHasher128::new();
+        let mut s_post_sw = FastHasher128::new();
+        feed_fp_sym_checked::<true>(av_pre, &shapes, &perm_swap, u64::MAX, false, &mut s_pre_sw)
+            .unwrap();
+        feed_fp_sym_checked::<true>(
+            av_post,
+            &shapes,
+            &perm_swap,
+            u64::MAX,
+            false,
+            &mut s_post_sw,
+        )
+        .unwrap();
+        assert_eq!(s_pre_sw.finish(), s_post_sw.finish());
+    }
+
+    #[test]
+    fn f6_iter17d_aval_unenum_setpred_cross_record_and_fast_fp() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Debug)]
+        struct CountingAValPred {
+            tag: usize,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl super::SetPredEval for CountingAValPred {
+            fn pred_holds(&self, elem: &Value, _span: Span) -> EvalResult<bool> {
+                self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(matches!(elem, Value::Int(n) if *n <= 2))
+            }
+
+            fn identity_tag(&self) -> usize {
+                self.tag
+            }
+        }
+
+        let intern = InternTable::new();
+        let m1 = intern.intern_atom("m1");
+        let m2 = intern.intern_atom("m2");
+        let fa = intern.intern_str("a");
+        let fb = intern.intern_str("b");
+        let shapes = ShapeTable::empty();
+        let bump = Bump::new();
+        let sp = Span::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let s_atoms =
+            AVal::make_set(&[AVal::atom(m1), AVal::atom(m2)], &shapes, &bump, sp).unwrap();
+        let big_range = AVal::make_int_range(1, 5_000_000, &bump);
+        let sp_le2 = AVal::make_set_pred(
+            big_range,
+            Arc::new(CountingAValPred {
+                tag: 0x17da,
+                calls: Arc::clone(&calls),
+            }),
+            &bump,
+        );
+
+        let nested_cross = AVal::make_cross(&[s_atoms, sp_le2], &bump, sp).unwrap();
+        assert!(nested_cross.exceeds_enum_limit(&shapes, &bump, sp).unwrap());
+
+        let nested_rec = AVal::make_record_set(&[(fa, s_atoms), (fb, sp_le2)], &bump);
+        assert!(nested_rec.exceeds_enum_limit(&shapes, &bump, sp).unwrap());
+
+        let empty_cross = AVal::make_cross(&[AVal::empty_set(), sp_le2], &bump, sp).unwrap();
+        assert!(!empty_cross.exceeds_enum_limit(&shapes, &bump, sp).unwrap());
+        assert_eq!(
+            empty_cross
+                .exact_cardinality_u128(&shapes, &bump, sp)
+                .unwrap(),
+            0
+        );
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+
+        // Canonicalization and both sym/nosym fingerprinting must stay O(1) without scanning 5M.
+        let canon = nested_cross
+            .canonicalize_finite_lazy_sets(&bump, &shapes, sp)
+            .unwrap();
+        assert_eq!(canon.tag(), TAG_LAZY_SET);
+        let fp_nosym = fingerprint128_aval_nosym(canon, &shapes).unwrap();
+        let mut h_sym = FastHasher128::new();
+        let perm_swap = [m2, m1];
+        feed_fp_sym_checked::<true>(canon, &shapes, &perm_swap, 0b11, false, &mut h_sym).unwrap();
+        assert_eq!(fp_nosym, h_sym.finish());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+
+        assert_eq!(
+            nested_cross
+                .exact_cardinality_u128(&shapes, &bump, sp)
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            nested_rec
+                .exact_cardinality_u128(&shapes, &bump, sp)
+                .unwrap(),
+            4
+        );
+    }
+
+    #[test]
+    fn f6_iter19c_aval_compound_equality_defers_unenum_lazy() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Debug)]
+        struct CountingAValPred(usize, Arc<AtomicUsize>);
+        impl SetPredEval for CountingAValPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                self.1.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(true)
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+        }
+
+        let intern = InternTable::new();
+        let fa = intern.intern_str("a");
+        let fz = intern.intern_str("z");
+        let shapes = ShapeTable::with_static_shapes(0, &[&[fa, fz]]);
+        let bump = Bump::with_capacity_bytes(64 * 1024);
+        let sp = Span::default();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let big_range = AVal::make_int_range(1, 5_000_000, &bump);
+        let sp1 = AVal::make_set_pred(
+            big_range,
+            Arc::new(CountingAValPred(0x19c3, Arc::clone(&calls))),
+            &bump,
+        );
+        let sp2 = AVal::make_set_pred(
+            big_range,
+            Arc::new(CountingAValPred(0x19c4, Arc::clone(&calls))),
+            &bump,
+        );
+
+        let t1 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[sp1, AVal::int(0)]),
+            bump.is_immortal(),
+        );
+        let t2 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[sp2, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        assert!(!t1.tla_expr_eq(t2, &shapes, sp).unwrap());
+        assert!(!t1.tla_eq(t2, &shapes, sp).unwrap());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+
+        let r1 = AVal::from_record_slice(
+            ShapeId(0),
+            bump.alloc_slice_copy(&[sp1, AVal::int(0)]),
+            bump.is_immortal(),
+        );
+        let r2 = AVal::from_record_slice(
+            ShapeId(0),
+            bump.alloc_slice_copy(&[sp2, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        assert!(!r1.tla_expr_eq(r2, &shapes, sp).unwrap());
+        assert!(!r1.tla_eq(r2, &shapes, sp).unwrap());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+
+        let nt1 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[t1, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let t2_same_scalar = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[sp2, AVal::int(0)]),
+            bump.is_immortal(),
+        );
+        let nt2 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[t2_same_scalar, AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        assert!(!nt1.tla_expr_eq(nt2, &shapes, sp).unwrap());
+        assert!(!nt1.tla_eq(nt2, &shapes, sp).unwrap());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+
+        // TypeError/InfiniteSet preservation.
+        let bad_t1 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[
+                AVal::make_set(&[AVal::int(1)], &shapes, &bump, sp).unwrap(),
+                AVal::int(1),
+            ]),
+            bump.is_immortal(),
+        );
+        let bad_t2 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(1), AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        assert!(matches!(
+            bad_t1.tla_expr_eq(bad_t2, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::TypeError { .. })
+        ));
+        let bad_lazy_t1 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[sp1, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        assert!(bad_lazy_t1.tla_expr_eq(bad_t2, &shapes, sp).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter19d_aval_compound_defer_preserves_type_and_enum_errors() {
+        #[derive(Debug)]
+        struct NoopAValPred(usize);
+        impl SetPredEval for NoopAValPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(true)
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+        }
+
+        #[derive(Debug)]
+        struct ConstAValLazyFunc(usize, Value, Value);
+        impl crate::LazyFuncEval for ConstAValLazyFunc {
+            fn domain(&self) -> &Value {
+                &self.1
+            }
+            fn eval_at(&self, _key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(self.2.clone())
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+            fn try_eval_constant(
+                &self,
+                _sample_key: &Value,
+                _span: Span,
+            ) -> Option<EvalResult<Value>> {
+                Some(Ok(self.2.clone()))
+            }
+        }
+
+        let intern = InternTable::new();
+        let fa = intern.intern_str("a");
+        let shapes = ShapeTable::with_static_shapes(0, &[]);
+        let bump = Bump::with_capacity_bytes(64 * 1024);
+        let sp = Span::default();
+        let big_range = AVal::make_int_range(1, 5_000_000, &bump);
+        let sp1 = AVal::make_set_pred(big_range, Arc::new(NoopAValPred(0x19d5)), &bump);
+
+        // Finding 2 (T5): <<{{SetPred}}, 1>> = <<{1}, 2>> preserves TypeError / InfiniteSet.
+        let nested_set_t1 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[
+                AVal::make_set(&[sp1], &shapes, &bump, sp).unwrap(),
+                AVal::int(1),
+            ]),
+            bump.is_immortal(),
+        );
+        let flat_set_t2 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[
+                AVal::make_set(&[AVal::int(1)], &shapes, &bump, sp).unwrap(),
+                AVal::int(2),
+            ]),
+            bump.is_immortal(),
+        );
+        assert!(nested_set_t1.tla_expr_eq(flat_set_t2, &shapes, sp).is_err());
+        assert!(!nested_set_t1.tla_eq(flat_set_t2, &shapes, sp).unwrap());
+
+        // Finding 2 (T7): <<SetPred, 1>> = <<{}, 2>> preserves ExceedsEnumLimit / InfiniteSet.
+        let lazy_t1 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[sp1, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let empty_set_t2 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::empty_set(), AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        assert!(lazy_t1.tla_expr_eq(empty_set_t2, &shapes, sp).is_err());
+        assert!(lazy_t1.tla_eq(empty_set_t2, &shapes, sp).is_err());
+
+        // Finding 2 (A6_StateVar_Negated): <<[k \in 1..5M |-> "abc"], 1>> = <<[k \in 1..5M |-> 1], 2>>
+        let dom5m = Value::IntRange(1, 5_000_000);
+        let lf_str = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(ConstAValLazyFunc(
+                0x19d3,
+                dom5m.clone(),
+                Value::Str(fa),
+            )))),
+            &bump,
+        );
+        let lf_int = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(ConstAValLazyFunc(
+                0x19d4,
+                dom5m,
+                Value::Int(1),
+            )))),
+            &bump,
+        );
+        let a6_t1 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[lf_str, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let a6_t2 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[lf_int, AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        assert!(matches!(
+            a6_t1.tla_expr_eq(a6_t2, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::TypeError { .. })
+        ));
+        assert!(!a6_t1.tla_eq(a6_t2, &shapes, sp).unwrap());
+
+        // Finding 2 (A4Func01): <<[k \in {0,1} |-> SetPred], 1>> = <<[k \in {0,1} |-> "abc"], 2>>
+        // and non-contiguous <<[k \in {0,2} |-> SetPred], 1>> = <<[k \in {0,2} |-> "abc"], 2>>.
+        for second_key in [1i64, 2i64] {
+            let func_setpred = AVal::make_func(
+                &[(AVal::int(0), sp1), (AVal::int(second_key), sp1)],
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+            let func_str = AVal::make_func(
+                &[
+                    (AVal::int(0), AVal::str_id(fa)),
+                    (AVal::int(second_key), AVal::str_id(fa)),
+                ],
+                &shapes,
+                &bump,
+                sp,
+            )
+            .unwrap();
+            let a4_t1 = AVal::from_seq_slice(
+                bump.alloc_slice_copy(&[func_setpred, AVal::int(1)]),
+                bump.is_immortal(),
+            );
+            let a4_t2 = AVal::from_seq_slice(
+                bump.alloc_slice_copy(&[func_str, AVal::int(2)]),
+                bump.is_immortal(),
+            );
+            assert!(matches!(
+                a4_t1.tla_expr_eq(a4_t2, &shapes, sp),
+                Err(ref e) if matches!(e.kind, EvalErrorKind::TypeError { .. })
+            ));
+            assert!(!a4_t1.tla_eq(a4_t2, &shapes, sp).unwrap());
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter19e_aval_atom_setpred_and_func_pair_order_parity() {
+        #[derive(Debug)]
+        struct ConstAValPred(usize, bool);
+        impl SetPredEval for ConstAValPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(self.1)
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+        }
+
+        #[derive(Debug)]
+        struct IdAValLazyFunc(usize, Value);
+        impl crate::LazyFuncEval for IdAValLazyFunc {
+            fn domain(&self) -> &Value {
+                &self.1
+            }
+            fn eval_at(&self, key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(key.clone())
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+        }
+
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let m1 = AVal::atom(intern.intern_atom("m1"));
+        let m2 = AVal::atom(intern.intern_atom("m2"));
+        let m3 = AVal::atom(intern.intern_atom("m3"));
+        let fa = intern.intern_str("a");
+        let fb = intern.intern_str("b");
+        let fc = intern.intern_str("c");
+        let sa = AVal::str_id(fa);
+        let sb = AVal::str_id(fb);
+        let shapes = ShapeTable::with_static_shapes(0, &[]);
+        let bump = Bump::with_capacity_bytes(64 * 1024);
+        let sp = Span::default();
+
+        let big_range = AVal::make_int_range(1, 5_000_000, &bump);
+        let sp_pos = AVal::make_set_pred(big_range, Arc::new(ConstAValPred(0x19e5, true)), &bump);
+        let sp_empty =
+            AVal::make_set_pred(big_range, Arc::new(ConstAValPred(0x19e6, false)), &bump);
+        let sp_small = AVal::make_set_pred(
+            AVal::make_int_range(1, 5, &bump),
+            Arc::new(ConstAValPred(0x19e7, true)),
+            &bump,
+        );
+
+        // Finding 1: SetPred vs Atom via tla_expr_eq, eq_scalar_expr, tla_eq (D1..D3, N7, N7b).
+        assert!(matches!(
+            sp_pos.tla_expr_eq(m1, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            m1.tla_expr_eq(sp_pos, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            sp_pos.eq_scalar_expr(m1, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            sp_pos.tla_eq(m1, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let n7_lhs = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[sp_pos, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let n7_rhs = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[m1, AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        assert!(matches!(
+            n7_lhs.tla_expr_eq(n7_rhs, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            n7_rhs.tla_expr_eq(n7_lhs, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // Empty/small SetPred and LazyFunc vs Atom return Ok(false) (N7c).
+        assert!(!sp_empty.eq_scalar_expr(m1, &shapes, sp).unwrap());
+        assert!(!sp_small.eq_scalar_expr(m1, &shapes, sp).unwrap());
+        let lf_5m = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(IdAValLazyFunc(
+                0x19e8,
+                Value::IntRange(1, 5_000_000),
+            )))),
+            &bump,
+        );
+        assert!(!lf_5m.eq_scalar_expr(m1, &shapes, sp).unwrap());
+        let n7c_lhs = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[lf_5m, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        assert!(!n7c_lhs.tla_expr_eq(n7_rhs, &shapes, sp).unwrap());
+
+        // Finding 2: D4 / A8 (DenseAtomFunc vs SparseAtomFunc).
+        let d4_a = AVal::make_func(&[(m1, sa), (m2, sa)], &shapes, &bump, sp).unwrap();
+        let d4_b = AVal::make_func(
+            &[(m1, AVal::int(1)), (m3, AVal::int(1))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            d4_a.tla_expr_eq(d4_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::TypeError { .. })
+        ));
+        let a8_a = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[d4_a, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let a8_b = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[d4_b, AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        assert!(matches!(
+            a8_a.tla_expr_eq(a8_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::TypeError { .. })
+        ));
+
+        // D5: same value type on shared key, mismatch on second key -> Ok(false).
+        let d5_b = AVal::make_func(&[(m1, sb), (m3, sb)], &shapes, &bump, sp).unwrap();
+        assert!(!d4_a.tla_expr_eq(d5_b, &shapes, sp).unwrap());
+
+        // D6: [1 -> "a", 2 -> "a"] = [1 -> 1, 3 -> 1] -> TypeError.
+        let d6_a = AVal::make_func(
+            &[(AVal::int(1), sa), (AVal::int(2), sa)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let d6_b = AVal::make_func(
+            &[(AVal::int(1), AVal::int(1)), (AVal::int(3), AVal::int(1))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            d6_a.tla_expr_eq(d6_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::TypeError { .. })
+        ));
+
+        // D7, F3, F1 -> Ok(false).
+        let d7_a = AVal::make_func(&[(AVal::int(1), sa)], &shapes, &bump, sp).unwrap();
+        let d7_b = AVal::make_func(&[(AVal::int(2), AVal::int(1))], &shapes, &bump, sp).unwrap();
+        assert!(!d7_a.tla_expr_eq(d7_b, &shapes, sp).unwrap());
+        let f3_a = AVal::make_func(
+            &[(AVal::int(2), sa), (AVal::int(3), sa)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(!f3_a.tla_expr_eq(d6_b, &shapes, sp).unwrap());
+        let f1_a = AVal::make_func(&[(m1, sa)], &shapes, &bump, sp).unwrap();
+        let f1_b = AVal::make_func(&[(AVal::int(1), AVal::int(1))], &shapes, &bump, sp).unwrap();
+        assert!(!f1_a.tla_expr_eq(f1_b, &shapes, sp).unwrap());
+
+        // F2 & N7e: unenumerable SetPred codomain raises InfiniteSet.
+        let f2_a = AVal::make_func(&[(AVal::int(1), sp_pos)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            f2_a.tla_expr_eq(d7_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let n7e_func_lhs = AVal::make_func(&[(m1, sp_pos)], &shapes, &bump, sp).unwrap();
+        let n7e_func_rhs = AVal::make_func(&[(AVal::int(1), sa)], &shapes, &bump, sp).unwrap();
+        let n7e_a = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[n7e_func_lhs, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let n7e_b = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[n7e_func_rhs, AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        assert!(matches!(
+            n7e_a.tla_expr_eq(n7e_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // T8: << <<SetPred, 1>>, 1 >> = << "a", 2 >> raises InfiniteSet (Seq vs Str len mismatch).
+        let t8_inner = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[sp_pos, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let t8_lhs = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[t8_inner, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let t8_rhs = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[sa, AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        assert!(matches!(
+            t8_lhs.tla_expr_eq(t8_rhs, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // Mixed Atom + Int keys sort Atom before Int matching TLC.
+        let mix_a = AVal::make_func(&[(m1, sa), (AVal::int(1), sa)], &shapes, &bump, sp).unwrap();
+        let mix_b = AVal::make_func(
+            &[(m1, AVal::int(1)), (AVal::int(2), AVal::int(1))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            mix_a.tla_expr_eq(mix_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::TypeError { .. })
+        ));
+        let mix_c = AVal::make_func(
+            &[(AVal::int(1), AVal::int(1)), (m2, AVal::int(1))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(!mix_a.tla_expr_eq(mix_c, &shapes, sp).unwrap());
+
+        // Record shared first field with incompatible values raises TypeError.
+        let rec_a = AVal::make_func(&[(sa, sa), (sb, AVal::int(1))], &shapes, &bump, sp).unwrap();
+        let rec_b = AVal::make_func(
+            &[(sa, AVal::int(1)), (AVal::str_id(fc), AVal::int(1))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            rec_a.tla_expr_eq(rec_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::TypeError { .. })
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter19f_aval_val_mismatch_before_setpred_and_controls() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Debug)]
+        struct ConstAValPred(usize, bool);
+        impl SetPredEval for ConstAValPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(self.1)
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingAValPred(usize, Arc<AtomicUsize>);
+        impl SetPredEval for CountingAValPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                self.1.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(true)
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+        }
+
+        #[derive(Debug)]
+        struct ConstAValLazyFunc(usize, Value, Value);
+        impl crate::LazyFuncEval for ConstAValLazyFunc {
+            fn domain(&self) -> &Value {
+                &self.1
+            }
+            fn eval_at(&self, _key: &Value, _span: Span) -> EvalResult<Value> {
+                Ok(self.2.clone())
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+            fn try_eval_constant(
+                &self,
+                _sample_key: &Value,
+                _span: Span,
+            ) -> Option<EvalResult<Value>> {
+                Some(Ok(self.2.clone()))
+            }
+        }
+
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let m1 = AVal::atom(intern.intern_atom("m1"));
+        let m2 = AVal::atom(intern.intern_atom("m2"));
+        let m3 = AVal::atom(intern.intern_atom("m3"));
+        let fa = intern.intern_str("a");
+        let fb = intern.intern_str("b");
+        let fc = intern.intern_str("c");
+        let sa = AVal::str_id(fa);
+        let sb = AVal::str_id(fb);
+        let sc = AVal::str_id(fc);
+        let sx = AVal::str_id(intern.intern_str("x"));
+        let shapes = ShapeTable::with_static_shapes(0, &[]);
+        let bump = Bump::with_capacity_bytes(64 * 1024);
+        let sp = Span::default();
+
+        let big_range = AVal::make_int_range(1, 5_000_000, &bump);
+        let sp_pos = AVal::make_set_pred(big_range, Arc::new(ConstAValPred(0x19f7, true)), &bump);
+        let sp_empty =
+            AVal::make_set_pred(big_range, Arc::new(ConstAValPred(0x19f8, false)), &bump);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sp_cnt1 = AVal::make_set_pred(
+            big_range,
+            Arc::new(CountingAValPred(0x19f9, Arc::clone(&calls))),
+            &bump,
+        );
+        let sp_cnt2 = AVal::make_set_pred(
+            big_range,
+            Arc::new(CountingAValPred(0x19fa, Arc::clone(&calls))),
+            &bump,
+        );
+
+        // P4 & N6_Func_SP2_SameType1: TAG_DENSE_INT_FUNC & TAG_FUNC value mismatch before SetPred.
+        let p4_a = AVal::make_func(
+            &[(AVal::int(1), AVal::int(1)), (AVal::int(2), sp_pos)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let p4_b = AVal::make_func(
+            &[(AVal::int(1), AVal::int(2)), (AVal::int(2), sa)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            p4_a.tla_expr_eq(p4_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let n6_func_a = AVal::make_func(
+            &[(AVal::int(1), AVal::int(99)), (AVal::int(2), sp_pos)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let n6_func_b = AVal::make_func(
+            &[(AVal::int(1), AVal::int(1)), (AVal::int(2), AVal::int(2))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            n6_func_a.tla_expr_eq(n6_func_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        // Non-contiguous integer keys -> TAG_FUNC.
+        let p4_sparse_a = AVal::make_func(
+            &[(AVal::int(1), AVal::int(1)), (AVal::int(3), sp_pos)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let p4_sparse_b = AVal::make_func(
+            &[(AVal::int(1), AVal::int(2)), (AVal::int(3), sa)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            p4_sparse_a.tla_expr_eq(p4_sparse_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // P5 & N6_AtomFunc_SP2_SameType1: TAG_DENSE_ATOM_FUNC and TAG_SPARSE_ATOM_FUNC.
+        let p5_dense_a =
+            AVal::make_func(&[(m1, AVal::int(1)), (m2, sp_pos)], &shapes, &bump, sp).unwrap();
+        let p5_dense_b =
+            AVal::make_func(&[(m1, AVal::int(2)), (m2, sa)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            p5_dense_a.tla_expr_eq(p5_dense_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let p5_sparse_a =
+            AVal::make_func(&[(m1, AVal::int(1)), (m3, sp_pos)], &shapes, &bump, sp).unwrap();
+        let p5_sparse_b =
+            AVal::make_func(&[(m1, AVal::int(2)), (m3, sa)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            p5_sparse_a.tla_expr_eq(p5_sparse_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let n6_af_a =
+            AVal::make_func(&[(m1, AVal::int(99)), (m2, sp_pos)], &shapes, &bump, sp).unwrap();
+        let n6_af_b = AVal::make_func(
+            &[(m1, AVal::int(1)), (m2, AVal::int(1))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            n6_af_a.tla_expr_eq(n6_af_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // P6 & N6_Rec_SP2_SameType1: same-shape TAG_RECORD.
+        let p6_a =
+            AVal::make_func(&[(sa, AVal::int(1)), (sb, sp_pos)], &shapes, &bump, sp).unwrap();
+        let p6_b = AVal::make_func(&[(sa, AVal::int(2)), (sb, sa)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            p6_a.tla_expr_eq(p6_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let n6_rec_b = AVal::make_func(
+            &[(sa, AVal::int(99)), (sb, AVal::int(2))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            p6_a.tla_expr_eq(n6_rec_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // P7: TAG_SEQ value mismatch before SetPred.
+        let p7_a = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(1), sp_pos]),
+            bump.is_immortal(),
+        );
+        let p7_b = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(2), sa]),
+            bump.is_immortal(),
+        );
+        assert!(matches!(
+            p7_a.tla_expr_eq(p7_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // P10 & K3: differing-shape TAG_RECORD value mismatch before differing-key SetPred.
+        let p10_b = AVal::make_func(&[(sa, AVal::int(2)), (sc, sx)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            p6_a.tla_expr_eq(p10_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let k3_b =
+            AVal::make_func(&[(sa, AVal::int(2)), (sc, sp_cnt2)], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            p6_a.tla_expr_eq(k3_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // P22: TAG_LAZY_FUNC with Seq keys value mismatch before SetPred.
+        let vk1 = Value::Seq(Arc::from([Value::Int(1)]));
+        let vk2 = Value::Seq(Arc::from([Value::Int(2)]));
+        let dom_seq = Value::Set(Arc::from([vk1.clone(), vk2.clone()]));
+        let vsp_pos = sp_pos.to_value(&shapes);
+        let p22_first = Value::make_lambda_func(
+            dom_seq.clone(),
+            vec![(vk1.clone(), Value::Int(1)), (vk2.clone(), vsp_pos.clone())],
+            sp,
+        )
+        .unwrap();
+        let p22_second = Value::make_lambda_func(
+            dom_seq,
+            vec![(vk1, Value::Int(2)), (vk2, Value::Str(fa))],
+            sp,
+        )
+        .unwrap();
+        let p22_a = AVal::from_value(&p22_first, &shapes, &bump).unwrap();
+        let p22_b = AVal::from_value(&p22_second, &shapes, &bump).unwrap();
+        assert!(matches!(
+            p22_a.tla_expr_eq(p22_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // P23: Tuple nested Func value mismatch before SetPred.
+        let p23_a = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[p4_a, AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let p23_b = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[p4_b, AVal::int(2)]),
+            bump.is_immortal(),
+        );
+        assert!(matches!(
+            p23_a.tla_expr_eq(p23_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // N6_Seq_Vs_1BasedFunc_SP_Second (both orders).
+        let seq_99_sp = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(99), sp_pos]),
+            bump.is_immortal(),
+        );
+        let fn_1_2 = AVal::make_func(
+            &[(AVal::int(1), AVal::int(1)), (AVal::int(2), AVal::int(2))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            seq_99_sp.tla_expr_eq(fn_1_2, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            fn_1_2.tla_expr_eq(seq_99_sp, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // K2: Func differing-key compatible SetPred after value mismatch (DENSE_INT vs FUNC and FUNC vs FUNC).
+        let k2_b = AVal::make_func(
+            &[(AVal::int(1), AVal::int(2)), (AVal::int(3), sp_cnt2)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            p4_a.tla_expr_eq(k2_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let k2_c = AVal::make_func(
+            &[(AVal::int(1), AVal::int(2)), (AVal::int(4), sp_cnt2)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            p4_sparse_a.tla_expr_eq(k2_c, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // S4 & S5 & InShortCircuit_Match: TAG_SET of tuples with SetPred after mismatch.
+        let t11 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(1), AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let t2sp = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(2), sp_pos]),
+            bump.is_immortal(),
+        );
+        let t3a = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(3), sa]),
+            bump.is_immortal(),
+        );
+        let t4b = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(4), sb]),
+            bump.is_immortal(),
+        );
+        let s4_a = AVal::make_set(&[t11, t2sp], &shapes, &bump, sp).unwrap();
+        let s4_b = AVal::make_set(&[t3a, t4b], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            s4_a.tla_expr_eq(s4_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let s5_b = AVal::make_set(&[t3a], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            s4_a.tla_expr_eq(s5_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            s4_a.contains_expr(t11, &shapes, &bump, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // Cross & RecordSet SetPred after factor mismatch.
+        let r12 = AVal::make_int_range(1, 2, &bump);
+        let r34 = AVal::make_int_range(3, 4, &bump);
+        let set_a = AVal::make_set(&[sa], &shapes, &bump, sp).unwrap();
+        let cross_a = AVal::make_cross(&[r12, sp_pos], &bump, sp).unwrap();
+        let cross_b = AVal::make_cross(&[r34, set_a], &bump, sp).unwrap();
+        assert!(matches!(
+            cross_a.tla_expr_eq(cross_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let rset_a = AVal::make_record_set(&[(fa, r12), (fb, sp_pos)], &bump);
+        let rset_b = AVal::make_record_set(&[(fa, r34), (fb, set_a)], &bump);
+        assert!(matches!(
+            rset_a.tla_expr_eq(rset_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // Unenumerable TAG_LAZY_FUNC with overrides mismatch before SetPred override.
+        let dom5m = Value::IntRange(1, 5_000_000);
+        let mut lf_first = crate::LazyFunc::new(Arc::new(ConstAValLazyFunc(
+            0x19fb,
+            dom5m.clone(),
+            Value::Int(1),
+        )));
+        lf_first.overrides = Arc::new(vec![
+            (Value::Int(1), Value::Int(1)),
+            (Value::Int(2), vsp_pos),
+        ]);
+        let mut lf_second =
+            crate::LazyFunc::new(Arc::new(ConstAValLazyFunc(0x19fc, dom5m, Value::Int(1))));
+        lf_second.overrides = Arc::new(vec![
+            (Value::Int(1), Value::Int(2)),
+            (Value::Int(2), Value::Str(fa)),
+        ]);
+        let lf_a = AVal::make_lazy_func(Arc::new(lf_first), &bump);
+        let lf_b = AVal::make_lazy_func(Arc::new(lf_second), &bump);
+        assert!(matches!(
+            lf_a.tla_expr_eq(lf_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // Controls: TypeError after mismatch & Empty SetPred after mismatch return Ok(false).
+        let ctrl_type_a = AVal::make_func(
+            &[(AVal::int(1), AVal::int(1)), (AVal::int(2), sa)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let ctrl_type_b = AVal::make_func(
+            &[(AVal::int(1), AVal::int(2)), (AVal::int(2), AVal::int(1))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(!ctrl_type_a.tla_expr_eq(ctrl_type_b, &shapes, sp).unwrap());
+
+        let ctrl_empty_a = AVal::make_func(
+            &[(AVal::int(1), AVal::int(1)), (AVal::int(2), sp_empty)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(!ctrl_empty_a.tla_expr_eq(p4_b, &shapes, sp).unwrap());
+
+        // Controls: compatible (SetPred, SetPred) after value mismatch stays deferred (0 pred calls).
+        let compat_seq_a = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(1), sp_cnt1]),
+            bump.is_immortal(),
+        );
+        let compat_seq_b = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(2), sp_cnt2]),
+            bump.is_immortal(),
+        );
+        assert!(!compat_seq_a.tla_expr_eq(compat_seq_b, &shapes, sp).unwrap());
+        let compat_rec_a =
+            AVal::make_func(&[(sa, AVal::int(1)), (sb, sp_cnt1)], &shapes, &bump, sp).unwrap();
+        let compat_rec_b =
+            AVal::make_func(&[(sa, AVal::int(2)), (sb, sp_cnt2)], &shapes, &bump, sp).unwrap();
+        assert!(!compat_rec_a.tla_expr_eq(compat_rec_b, &shapes, sp).unwrap());
+        let compat_af_a =
+            AVal::make_func(&[(m1, AVal::int(1)), (m2, sp_cnt1)], &shapes, &bump, sp).unwrap();
+        let compat_af_b =
+            AVal::make_func(&[(m1, AVal::int(2)), (m2, sp_cnt2)], &shapes, &bump, sp).unwrap();
+        assert!(!compat_af_a.tla_expr_eq(compat_af_b, &shapes, sp).unwrap());
+        let compat_sparse_a =
+            AVal::make_func(&[(m1, AVal::int(1)), (m3, sp_cnt1)], &shapes, &bump, sp).unwrap();
+        let compat_sparse_b =
+            AVal::make_func(&[(m1, AVal::int(2)), (m3, sp_cnt2)], &shapes, &bump, sp).unwrap();
+        assert!(
+            !compat_sparse_a
+                .tla_expr_eq(compat_sparse_b, &shapes, sp)
+                .unwrap()
+        );
+        let compat_fn_a = AVal::make_func(
+            &[(AVal::int(1), AVal::int(1)), (AVal::int(3), sp_cnt1)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        let compat_fn_b = AVal::make_func(
+            &[(AVal::int(1), AVal::int(2)), (AVal::int(3), sp_cnt2)],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(!compat_fn_a.tla_expr_eq(compat_fn_b, &shapes, sp).unwrap());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter20_aval_bug1_to_4_and_siblings_parity() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Debug)]
+        struct ConstPred(usize, bool);
+        impl SetPredEval for ConstPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                Ok(self.1)
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingPred(usize, Arc<AtomicUsize>);
+        impl SetPredEval for CountingPred {
+            fn pred_holds(&self, _elem: &Value, _span: Span) -> EvalResult<bool> {
+                self.1.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(true)
+            }
+            fn identity_tag(&self) -> usize {
+                self.0
+            }
+        }
+
+        #[derive(Debug)]
+        struct FnLazyEval {
+            id: usize,
+            dom: Value,
+            may_sp: bool,
+            f: fn(&Value, Span) -> EvalResult<Value>,
+        }
+        impl crate::LazyFuncEval for FnLazyEval {
+            fn domain(&self) -> &Value {
+                &self.dom
+            }
+            fn eval_at(&self, key: &Value, span: Span) -> EvalResult<Value> {
+                (self.f)(key, span)
+            }
+            fn identity_tag(&self) -> usize {
+                self.id
+            }
+            fn may_contain_set_pred(&self, _span: Span) -> bool {
+                self.may_sp
+            }
+            fn check_body_set_preds(&self, span: Span) -> EvalResult<()> {
+                if !self.may_sp {
+                    return Ok(());
+                }
+                Value::check_subset_tlc_int_limit(&self.dom, span)?;
+                let mut seen = std::collections::HashSet::new();
+                self.dom.for_each_elem(span, |k| {
+                    let v = (self.f)(&k, span)?;
+                    v.check_set_preds_in_val_dedup(span, &mut seen)?;
+                    Ok(true)
+                })?;
+                Ok(())
+            }
+        }
+
+        let intern = InternTable::new();
+        let _guard = crate::intern::InternTableGuard::push(&intern);
+        let shapes = ShapeTable::empty();
+        let bump = Bump::with_capacity_bytes(1024 * 1024);
+        let sp = Span::default();
+        let fa = intern.intern_str("a");
+        let fb = intern.intern_str("b");
+        let fc = intern.intern_str("c");
+        let sa = AVal::str_id(fa);
+        let m1_id = intern.intern_atom("m1");
+        let m1 = AVal::atom(m1_id);
+        let dom5m_val = Value::IntRange(1, 5_000_000);
+        let dom5m = AVal::make_int_range(1, 5_000_000, &bump);
+        let nat = AVal::make_builtin_set(BuiltinSet::Nat, &bump);
+        let one_set = AVal::make_set(&[AVal::int(1)], &shapes, &bump, sp).unwrap();
+        let two_set = AVal::make_set(&[AVal::int(2)], &shapes, &bump, sp).unwrap();
+        let three_set = AVal::make_set(&[AVal::int(3)], &shapes, &bump, sp).unwrap();
+
+        let sp_pos = AVal::make_set_pred(dom5m, Arc::new(ConstPred(0x2101, true)), &bump);
+        let sp_empty = AVal::make_set_pred(dom5m, Arc::new(ConstPred(0x2102, false)), &bump);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sp_cnt1 = AVal::make_set_pred(
+            dom5m,
+            Arc::new(CountingPred(0x2103, Arc::clone(&calls))),
+            &bump,
+        );
+        let sp_cnt2 = AVal::make_set_pred(
+            dom5m,
+            Arc::new(CountingPred(0x2104, Arc::clone(&calls))),
+            &bump,
+        );
+
+        // Bug 1A via TAG_LAZY_FUNC: non-constant body mismatch before SetPred, tuple before LF, Atom vs LF.
+        let lf_nc_sp = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(FnLazyEval {
+                id: 0x2110,
+                dom: dom5m_val.clone(),
+                may_sp: true,
+                f: |k, _| {
+                    if *k == Value::Int(1) {
+                        Ok(Value::Int(99))
+                    } else {
+                        Ok(Value::LazySet(Arc::new(LazySet::SetPred {
+                            base: Value::IntRange(1, 5_000_000),
+                            pred: Arc::new(ConstPred(0x2101, true)),
+                        })))
+                    }
+                },
+            }))),
+            &bump,
+        );
+        let lf_nc_str = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(FnLazyEval {
+                id: 0x2111,
+                dom: dom5m_val,
+                may_sp: false,
+                f: |k, _| {
+                    if *k == Value::Int(1) {
+                        Ok(Value::Int(88))
+                    } else {
+                        Ok(Value::AtomSet(0))
+                    }
+                },
+            }))),
+            &bump,
+        );
+        assert!(matches!(
+            lf_nc_sp.tla_expr_eq(lf_nc_str, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let tup_lf_a = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(1), lf_nc_sp]),
+            bump.is_immortal(),
+        );
+        let tup_lf_b = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(2), sa]),
+            bump.is_immortal(),
+        );
+        assert!(matches!(
+            tup_lf_a.tla_expr_eq(tup_lf_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            lf_nc_sp.tla_expr_eq(m1, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(!lf_nc_str.tla_expr_eq(m1, &shapes, sp).unwrap());
+
+        // Bug 1B via TAG_LAZY_FUNC: SUBSET (1..20) equal, SUBSET (1..25) unequal, SUBSET (1..31) > 30 error.
+        let sub20_val = Value::make_subset(Value::IntRange(1, 20));
+        let lf_sub20_a = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(FnLazyEval {
+                id: 0x2112,
+                dom: sub20_val.clone(),
+                may_sp: false,
+                f: |k, _| Ok(k.clone()),
+            }))),
+            &bump,
+        );
+        let lf_sub20_b = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(FnLazyEval {
+                id: 0x2113,
+                dom: sub20_val,
+                may_sp: false,
+                f: |k, sp| k.union_expr(&Value::empty_set(), sp),
+            }))),
+            &bump,
+        );
+        assert!(lf_sub20_a.tla_expr_eq(lf_sub20_b, &shapes, sp).unwrap());
+
+        let sub25 = AVal::make_subset(AVal::make_int_range(1, 25, &bump), &bump);
+        let sub31_val = Value::make_subset(Value::IntRange(1, 31));
+        let lf_sub31_a = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(FnLazyEval {
+                id: 0x2114,
+                dom: sub31_val.clone(),
+                may_sp: false,
+                f: |k, _| Ok(k.clone()),
+            }))),
+            &bump,
+        );
+        let lf_sub31_b = AVal::make_lazy_func(
+            Arc::new(crate::LazyFunc::new(Arc::new(FnLazyEval {
+                id: 0x2115,
+                dom: sub31_val,
+                may_sp: false,
+                f: |k, _| Ok(k.clone()),
+            }))),
+            &bump,
+        );
+        assert!(matches!(
+            lf_sub31_a.tla_expr_eq(lf_sub31_b, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // Bug 2: Cross / RecordSet empty short-circuit & empty canonicalization.
+        let tup_sp_elem = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(1), sp_pos]),
+            bump.is_immortal(),
+        );
+        let tup_sp_set = AVal::make_set(&[tup_sp_elem], &shapes, &bump, sp).unwrap();
+        let cross_empty_sp =
+            AVal::make_cross(&[one_set, AVal::empty_set(), sp_pos], &bump, sp).unwrap();
+        let cross_2_3 = AVal::make_cross(&[two_set, three_set], &bump, sp).unwrap();
+        assert!(matches!(
+            cross_empty_sp.tla_expr_eq(cross_2_3, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let cross_nested_sp_empty =
+            AVal::make_cross(&[tup_sp_set, AVal::empty_set()], &bump, sp).unwrap();
+        assert!(matches!(
+            cross_nested_sp_empty.tla_expr_eq(AVal::empty_set(), &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let rec_empty_sp = AVal::make_record_set(&[(fa, AVal::empty_set()), (fb, sp_pos)], &bump);
+        let rec_2 = AVal::make_record_set(&[(fa, one_set), (fc, two_set)], &bump);
+        assert!(matches!(
+            rec_empty_sp.tla_expr_eq(rec_2, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let rec_nested_sp_empty =
+            AVal::make_record_set(&[(fa, tup_sp_set), (fb, AVal::empty_set())], &bump);
+        assert!(matches!(
+            rec_nested_sp_empty.tla_expr_eq(AVal::empty_set(), &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        // Controls: {} \X Nat = {}, {} \X EmptySP = {}.
+        let empty_x_nat = AVal::make_cross(&[AVal::empty_set(), nat], &bump, sp).unwrap();
+        assert!(
+            empty_x_nat
+                .tla_expr_eq(AVal::empty_set(), &shapes, sp)
+                .unwrap()
+        );
+        let empty_x_empty_sp = AVal::make_cross(&[AVal::empty_set(), sp_empty], &bump, sp).unwrap();
+        assert!(
+            empty_x_empty_sp
+                .tla_expr_eq(AVal::empty_set(), &shapes, sp)
+                .unwrap()
+        );
+
+        // Bug 3: FuncSet equality + SpecTE deferral control.
+        let fs_1_nat = AVal::make_func_set(one_set, nat, &shapes, &bump);
+        let fs_2_sp = AVal::make_func_set(two_set, sp_pos, &shapes, &bump);
+        assert!(matches!(
+            fs_1_nat.tla_expr_eq(fs_2_sp, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            fs_2_sp.tla_expr_eq(fs_1_nat, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let fs_sp_dom_empty_cod =
+            AVal::make_func_set(tup_sp_set, AVal::empty_set(), &shapes, &bump);
+        let fs_empty_empty =
+            AVal::make_func_set(AVal::empty_set(), AVal::empty_set(), &shapes, &bump);
+        assert!(matches!(
+            fs_sp_dom_empty_cod.tla_expr_eq(fs_empty_empty, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let fs_1_empty = AVal::make_func_set(one_set, AVal::empty_set(), &shapes, &bump);
+        let fs_2_empty = AVal::make_func_set(two_set, AVal::empty_set(), &shapes, &bump);
+        assert!(!fs_1_empty.tla_expr_eq(fs_2_empty, &shapes, sp).unwrap());
+        let fs_2_1 = AVal::make_func_set(two_set, one_set, &shapes, &bump);
+        assert!(!fs_1_nat.tla_expr_eq(fs_2_1, &shapes, sp).unwrap());
+        let fs_1_sp1 = AVal::make_func_set(one_set, sp_cnt1, &shapes, &bump);
+        let fs_2_sp2 = AVal::make_func_set(two_set, sp_cnt2, &shapes, &bump);
+        assert!(!fs_1_sp1.tla_expr_eq(fs_2_sp2, &shapes, sp).unwrap());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+
+        // Bug 4: subset_gt24_eq_non_subset_expr.
+        assert!(matches!(
+            sub25.tla_expr_eq(tup_sp_set, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            sub25.tla_expr_eq(cross_nested_sp_empty, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+
+        // Sibling short-circuits: mask helpers, IntRange, Cross/RecordSet/FuncSet contains_expr, is_subset_of_expr, intersect/diff, domain_contains_expr.
+        assert!(matches!(
+            tup_sp_elem.in_atom_set_mask_expr(0, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            sp_pos.in_atom_set_mask_expr(1u64 << m1_id.0, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            tup_sp_elem.in_int_set_mask_expr(0, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            tup_sp_elem.in_str_set_mask_expr(0, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            AVal::make_int_range(2, 1, &bump).contains_expr(tup_sp_elem, &shapes, &bump, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            cross_empty_sp.contains_expr(
+                AVal::from_seq_slice(
+                    bump.alloc_slice_copy(&[AVal::int(1), AVal::int(2)]),
+                    bump.is_immortal()
+                ),
+                &shapes,
+                &bump,
+                sp
+            ),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            cross_empty_sp.is_subset_of_expr(AVal::empty_set(), &shapes, &bump, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            fs_1_empty.is_subset_of_expr(
+                AVal::make_func_set(sp_pos, two_set, &shapes, &bump),
+                &shapes,
+                &bump,
+                sp
+            ),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            AVal::empty_set().intersect_expr(cross_nested_sp_empty, &shapes, &bump, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            AVal::empty_set().set_diff_expr(cross_nested_sp_empty, &shapes, &bump, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        assert!(matches!(
+            AVal::empty_seq().domain_contains_expr(tup_sp_elem, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let atom_fn = AVal::make_func(&[(m1, AVal::int(1))], &shapes, &bump, sp).unwrap();
+        assert!(matches!(
+            atom_fn.domain_contains_expr(tup_sp_elem, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
+        let tup_11 = AVal::from_seq_slice(
+            bump.alloc_slice_copy(&[AVal::int(1), AVal::int(1)]),
+            bump.is_immortal(),
+        );
+        let fn_sp_tail = AVal::make_func(
+            &[(tup_11, AVal::int(1)), (tup_sp_elem, AVal::int(2))],
+            &shapes,
+            &bump,
+            sp,
+        )
+        .unwrap();
+        assert!(matches!(
+            fn_sp_tail.domain_contains_expr(tup_11, &shapes, sp),
+            Err(ref e) if matches!(e.kind, EvalErrorKind::InfiniteSet { .. })
+        ));
     }
 }

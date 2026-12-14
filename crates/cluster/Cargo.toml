@@ -8,6 +8,7 @@ description = "Stern-Dill owner-partitioned distributed BFS TLA+ model checker o
 
 [dependencies]
 eistla-ir.workspace = true
+eistla-runtime.workspace = true
 prost.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -15,7 +16,6 @@ tonic.workspace = true
 tonic-prost.workspace = true
 
 [dev-dependencies]
-eistla-runtime.workspace = true
 eistla-sema.workspace = true
 eistla-syntax.workspace = true
 

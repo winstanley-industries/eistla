@@ -249,6 +249,24 @@ impl FpSet128 {
         }
         true
     }
+
+    /// Exports all inserted fingerprints (used for `-checkpoint`).
+    #[must_use]
+    pub fn export_all(&self) -> Vec<u128> {
+        let mut out = Vec::new();
+        if self.has_zero.load(Ordering::Acquire) {
+            out.push(0);
+        }
+        for shard in &self.shards {
+            let guard = shard.lock();
+            for &fp in &guard.table().slots {
+                if fp != 0 {
+                    out.push(fp);
+                }
+            }
+        }
+        out
+    }
 }
 
 #[inline]

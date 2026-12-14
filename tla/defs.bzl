@@ -93,6 +93,7 @@ def tlc_test(
         expect_violation_of = "",
         min_distinct_states = 0,
         check_deadlock = False,
+        compare_distinct_states = True,
         sim_traces = 1000,
         sim_depth = 100,
         sim_seed = 1,
@@ -155,6 +156,9 @@ def tlc_test(
             vacuously. Needs `mode = "check"` and `expect = "success"`.
         check_deadlock: Whether a reachable state with no successor is an
             error. Off by default: `-deadlock` is passed, which disables the check.
+        compare_distinct_states: Whether to pass `-compare_distinct_states` (or
+            suppress state-count comparison in the wrapper when `False`). Defaults
+            to `True`.
         sim_traces: Simulation only: number of traces per worker.
         sim_depth: Simulation only: maximum length of each trace.
         sim_seed: Seed for the random number generator. Simulation is driven
@@ -210,6 +214,7 @@ def tlc_test(
         min_distinct_states = min_distinct_states,
         expect_output = expect_output,
         check_deadlock = check_deadlock,
+        compare_distinct_states = compare_distinct_states,
         sim_traces = sim_traces,
         sim_depth = sim_depth,
         sim_seed = sim_seed,

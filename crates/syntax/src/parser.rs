@@ -5,11 +5,13 @@ use std::fmt;
 use eistla_ir::Span;
 
 use crate::ast::{
-    AssumeAst, BinOpAst, BinderAst, BinderPatAst, ConstDeclAst, ExceptStepAst, ExceptUpdateAst,
-    Expr, InstanceDeclAst, LetDefAst, Module, ModuleItem, OpDefAst, OpParamAst, RecursiveDeclAst,
-    UnaryOpAst, VarDeclAst,
+    AssumableAst, AssumeAst, BinOpAst, BinderAst, BinderPatAst, ConstDeclAst, ExceptStepAst,
+    ExceptUpdateAst, Expr, FuncDefAst, InstanceDeclAst, LetDefAst, Module, ModuleItem, NewLevelAst,
+    OpDefAst, OpParamAst, ProofAst, ProofDefRefAst, ProofDefineItemAst, ProofFactAst, ProofStepAst,
+    ProofStepBodyAst, RecursiveDeclAst, TheoremAst, TheoremKind, TheoremStmtAst, UnaryOpAst,
+    UseHideAst, VarDeclAst,
 };
-use crate::lexer::{Token, TokenKind};
+use crate::lexer::{ProofStepKind, Token, TokenKind};
 
 /// Syntax error produced while parsing a TLA+ module.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,20 +42,23 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     junc_stack: Vec<JuncContext>,
+    in_proof: bool,
 }
 
 const BP_IMPLIES: (u8, u8) = (1, 2);
 const BP_IFF_LEADS: (u8, u8) = (3, 4);
 const BP_JUNC: (u8, u8) = (5, 6);
 const PREFIX_NOT_BP: u8 = 7;
+const BP_CDOT: (u8, u8) = (8, 9);
 const BP_REL: (u8, u8) = (9, 10);
 const BP_COMBINE: (u8, u8) = (11, 12);
 const BP_MAPTO: (u8, u8) = (13, 14);
 const BP_SET_BIN: (u8, u8) = (15, 16);
 const BP_RANGE: (u8, u8) = (17, 18);
 const BP_CROSS: (u8, u8) = (19, 20);
-const BP_CONCAT: (u8, u8) = (21, 22);
-const BP_ADD: (u8, u8) = (23, 24);
+const BP_ADD: (u8, u8) = (21, 22);
+const BP_SUB: (u8, u8) = (23, 24);
+const BP_MOD: (u8, u8) = (21, 24);
 const PREFIX_NEG_BP: u8 = 25;
 const BP_MUL: (u8, u8) = (26, 27);
 const PREFIX_SET_BP: u8 = 28;
@@ -68,6 +73,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             junc_stack: Vec::new(),
+            in_proof: false,
         }
     }
 
@@ -81,6 +87,15 @@ impl<'a> Parser<'a> {
         self.tokens
             .get(self.pos + offset)
             .unwrap_or_else(|| self.tokens.last().expect("tokens must end with Eof"))
+    }
+
+    fn is_adjacent_minus_dot_at(&self, offset: usize) -> bool {
+        let t0 = self.peek_n(offset);
+        let t1 = self.peek_n(offset + 1);
+        matches!(t0.kind, TokenKind::Minus)
+            && matches!(t1.kind, TokenKind::Dot)
+            && t0.span.end_line == t1.span.start_line
+            && t0.span.end_col + 1 == t1.span.start_col
     }
 
     fn bump(&mut self) -> &'a Token {
@@ -143,6 +158,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn is_ident_kw(&self, kw: &str) -> bool {
+        self.peek_n_is_ident_kw(0, kw)
+    }
+
+    fn peek_n_is_ident_kw(&self, offset: usize, kw: &str) -> bool {
+        matches!(&self.peek_n(offset).kind, TokenKind::Ident(s) if s == kw)
+    }
+
+    fn expect_field_name(&mut self) -> Result<(String, Span), ParseError> {
+        self.check_col_fence()?;
+        let tok = self.peek();
+        if let Some(name) = token_as_field_name(&tok.kind) {
+            let span = tok.span;
+            self.bump();
+            Ok((name, span))
+        } else {
+            Err(ParseError {
+                message: format!("Expected record field name, found {:?}", tok.kind),
+                span: tok.span,
+            })
+        }
+    }
+
     fn parse_module(&mut self) -> Result<Module, ParseError> {
         self.expect(&TokenKind::DashDivider)?;
         self.expect(&TokenKind::Module)?;
@@ -151,10 +189,10 @@ impl<'a> Parser<'a> {
 
         let mut extends = Vec::new();
         let mut seen_extends = false;
-        while matches!(
-            self.peek().kind,
-            TokenKind::DashDivider | TokenKind::Extends
-        ) {
+        while matches!(self.peek().kind, TokenKind::Extends)
+            || (matches!(self.peek().kind, TokenKind::DashDivider)
+                && !matches!(self.peek_n(1).kind, TokenKind::Module))
+        {
             if matches!(self.peek().kind, TokenKind::DashDivider) {
                 self.bump();
                 continue;
@@ -180,7 +218,9 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         let mut seen_non_extends = false;
         while !matches!(self.peek().kind, TokenKind::ModuleEnd | TokenKind::Eof) {
-            if matches!(self.peek().kind, TokenKind::DashDivider) {
+            if matches!(self.peek().kind, TokenKind::DashDivider)
+                && !matches!(self.peek_n(1).kind, TokenKind::Module)
+            {
                 self.bump();
                 continue;
             }
@@ -232,8 +272,34 @@ impl<'a> Parser<'a> {
             false
         };
 
-        if !is_local {
+        if is_local {
+            if matches!(self.peek().kind, TokenKind::DashDivider)
+                && matches!(self.peek_n(1).kind, TokenKind::Module)
+            {
+                return Err(self.err_here("`LOCAL` is not allowed before a nested submodule"));
+            }
+            if matches!(
+                self.peek().kind,
+                TokenKind::Assume
+                    | TokenKind::Axiom
+                    | TokenKind::Theorem
+                    | TokenKind::Lemma
+                    | TokenKind::Corollary
+                    | TokenKind::Proposition
+            ) {
+                return Err(self.err_here(
+                    "`LOCAL` is not allowed before ASSUME/AXIOM/THEOREM/LEMMA/COROLLARY/PROPOSITION",
+                ));
+            }
+            if (self.is_ident_kw("USE") || self.is_ident_kw("HIDE")) && !self.starts_define_item() {
+                return Err(self.err_here("`LOCAL` is not allowed before USE/HIDE"));
+            }
+        } else {
             match self.peek().kind {
+                TokenKind::DashDivider if matches!(self.peek_n(1).kind, TokenKind::Module) => {
+                    let sub = self.parse_module()?;
+                    return Ok(ModuleItem::Submodule(Box::new(sub)));
+                }
                 TokenKind::Constant => return self.parse_constants(),
                 TokenKind::Variable => return self.parse_variables(),
                 TokenKind::Recursive => {
@@ -241,6 +307,34 @@ impl<'a> Parser<'a> {
                     return Ok(ModuleItem::Recursive(decls, span));
                 }
                 TokenKind::Assume => return self.parse_assume(),
+                TokenKind::Axiom => return self.parse_theorem(TheoremKind::Axiom),
+                TokenKind::Theorem => return self.parse_theorem(TheoremKind::Theorem),
+                TokenKind::Lemma => return self.parse_theorem(TheoremKind::Lemma),
+                TokenKind::Corollary => return self.parse_theorem(TheoremKind::Corollary),
+                TokenKind::Proposition => return self.parse_theorem(TheoremKind::Proposition),
+                _ if (self.is_ident_kw("USE") || self.is_ident_kw("HIDE"))
+                    && !self.starts_define_item() =>
+                {
+                    let is_use = self.is_ident_kw("USE");
+                    let start_span = self.bump().span;
+                    let only = is_use
+                        && if self.is_ident_kw("ONLY") {
+                            self.bump();
+                            true
+                        } else {
+                            false
+                        };
+                    let (facts, defs, end_span) =
+                        self.parse_proof_facts_and_defs(true, start_span)?;
+                    let span = merge_spans(start_span, end_span);
+                    return Ok(ModuleItem::UseHide(UseHideAst {
+                        is_use,
+                        only,
+                        facts,
+                        defs,
+                        span,
+                    }));
+                }
                 _ => {}
             }
         }
@@ -248,6 +342,13 @@ impl<'a> Parser<'a> {
         if matches!(self.peek().kind, TokenKind::Instance) {
             let inst = self.parse_instance_rhs(is_local, None, Vec::new(), self.peek().span)?;
             return Ok(ModuleItem::Instance(inst));
+        }
+
+        if matches!(self.peek().kind, TokenKind::Ident(_))
+            && matches!(self.peek_n(1).kind, TokenKind::LBracket)
+        {
+            let fdef = self.parse_func_def(is_local)?;
+            return Ok(ModuleItem::FuncDef(fdef));
         }
 
         let (name, params, start_span, is_infix) = self.parse_op_def_head()?;
@@ -269,8 +370,59 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_func_def(&mut self, is_local: bool) -> Result<FuncDefAst, ParseError> {
+        if self.is_ident_kw("OBVIOUS") || self.is_ident_kw("OMITTED") {
+            return Err(self.err_here("Unexpected OBVIOUS/OMITTED in function definition"));
+        }
+        let (name, start_span) = self.expect_ident()?;
+        self.expect(&TokenKind::LBracket)?;
+        let binders = self.parse_binder_list()?;
+        for b in &binders {
+            if b.set.is_none() {
+                return Err(ParseError {
+                    message: "Function definition binder requires `\\in S`".to_owned(),
+                    span: b.span,
+                });
+            }
+        }
+        self.expect(&TokenKind::RBracket)?;
+        self.expect(&TokenKind::EqEq)?;
+        let body = self.parse_expr()?;
+        let span = merge_spans(start_span, body.span());
+        Ok(FuncDefAst {
+            is_local,
+            name,
+            binders,
+            body,
+            span,
+        })
+    }
+
     fn parse_op_def_head(&mut self) -> Result<(String, Vec<OpParamAst>, Span, bool), ParseError> {
+        if self.is_adjacent_minus_dot_at(0) {
+            let start_span = self.bump().span;
+            self.bump();
+            let (arg_name, arg_span) = self.expect_ident()?;
+            let params = vec![OpParamAst {
+                name: arg_name,
+                arity: 0,
+                span: arg_span,
+            }];
+            return Ok(("-.".to_owned(), params, start_span, true));
+        }
+        if self.is_ident_kw("OBVIOUS") || self.is_ident_kw("OMITTED") {
+            return Err(self.err_here("Unexpected OBVIOUS/OMITTED in operator definition"));
+        }
         let (first_ident, start_span) = self.expect_ident()?;
+        if let TokenKind::UserPostfixOp(op_sym) = self.peek().kind {
+            self.bump();
+            let params = vec![OpParamAst {
+                name: first_ident,
+                arity: 0,
+                span: start_span,
+            }];
+            return Ok((op_sym.to_owned(), params, start_span, true));
+        }
         if let Some(op_name) = definable_infix_op_sym_name(&self.peek().kind) {
             self.bump();
             let (rhs_name, rhs_span) = self.expect_ident()?;
@@ -300,11 +452,21 @@ impl<'a> Parser<'a> {
         &mut self,
         decl_kind: &str,
     ) -> Result<(String, usize, Span), ParseError> {
+        if self.is_adjacent_minus_dot_at(0) {
+            let sp0 = self.bump().span;
+            self.bump();
+            let end_us = self.expect(&TokenKind::Underscore)?;
+            return Ok(("-.".to_owned(), 1usize, merge_spans(sp0, end_us.span)));
+        }
         if matches!(self.peek().kind, TokenKind::Underscore) {
             let sp0 = self.bump().span;
+            if let TokenKind::UserPostfixOp(op_sym) = self.peek().kind {
+                let end_sp = self.bump().span;
+                return Ok((op_sym.to_owned(), 1usize, merge_spans(sp0, end_sp)));
+            }
             let Some(op_name) = definable_infix_op_sym_name(&self.peek().kind) else {
                 return Err(self.err_here(format!(
-                    "Expected definable infix operator symbol after `_` in {decl_kind} declaration"
+                    "Expected definable infix or postfix operator symbol after `_` in {decl_kind} declaration"
                 )));
             };
             self.bump();
@@ -391,8 +553,683 @@ impl<'a> Parser<'a> {
             None
         };
         let expr = self.parse_expr()?;
+        if self.starts_proof() {
+            return Err(self.err_here("ASSUME/ASSUMPTION cannot be followed by a PROOF"));
+        }
         let span = merge_spans(start, expr.span());
         Ok(ModuleItem::Assume(AssumeAst { name, expr, span }))
+    }
+
+    fn starts_proof(&self) -> bool {
+        self.is_ident_kw("PROOF")
+            || self.is_ident_kw("OBVIOUS")
+            || self.is_ident_kw("OMITTED")
+            || self.is_ident_kw("BY")
+            || matches!(self.peek().kind, TokenKind::ProofStep(_))
+    }
+
+    fn is_proof_boundary(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::DashDivider
+                | TokenKind::ModuleEnd
+                | TokenKind::Eof
+                | TokenKind::ProofStep(_)
+                | TokenKind::Theorem
+                | TokenKind::Lemma
+                | TokenKind::Corollary
+                | TokenKind::Proposition
+                | TokenKind::Axiom
+                | TokenKind::Assume
+                | TokenKind::Constant
+                | TokenKind::Variable
+                | TokenKind::Recursive
+                | TokenKind::Local
+                | TokenKind::Instance
+        ) || self.starts_define_item()
+            || ((self.is_ident_kw("USE") || self.is_ident_kw("HIDE")) && !self.starts_define_item())
+    }
+
+    fn starts_define_item(&self) -> bool {
+        self.starts_define_item_at(0)
+    }
+
+    fn starts_define_item_at(&self, offset: usize) -> bool {
+        if self.is_adjacent_minus_dot_at(offset)
+            && matches!(self.peek_n(offset + 2).kind, TokenKind::Ident(_))
+            && matches!(self.peek_n(offset + 3).kind, TokenKind::EqEq)
+        {
+            return true;
+        }
+        let TokenKind::Ident(_) = &self.peek_n(offset).kind else {
+            return false;
+        };
+        let next = &self.peek_n(offset + 1).kind;
+        if matches!(next, TokenKind::EqEq) {
+            return true;
+        }
+        if matches!(next, TokenKind::UserPostfixOp(_))
+            && matches!(self.peek_n(offset + 2).kind, TokenKind::EqEq)
+        {
+            return true;
+        }
+        if definable_infix_op_sym_name(next).is_some()
+            && matches!(self.peek_n(offset + 2).kind, TokenKind::Ident(_))
+            && matches!(self.peek_n(offset + 3).kind, TokenKind::EqEq)
+        {
+            return true;
+        }
+        if matches!(next, TokenKind::LBracket) {
+            let mut depth = 0usize;
+            let mut cur = offset + 1;
+            loop {
+                match self.peek_n(cur).kind {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return matches!(self.peek_n(cur + 1).kind, TokenKind::EqEq);
+                        }
+                    }
+                    TokenKind::RBracketUnder => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return false;
+                        }
+                    }
+                    TokenKind::Eof | TokenKind::ModuleEnd | TokenKind::DashDivider => return false,
+                    _ => {}
+                }
+                cur += 1;
+            }
+        }
+        if !matches!(next, TokenKind::LParen) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut cur = offset + 1;
+        loop {
+            match self.peek_n(cur).kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(self.peek_n(cur + 1).kind, TokenKind::EqEq);
+                    }
+                }
+                TokenKind::Eof | TokenKind::ModuleEnd | TokenKind::DashDivider => return false,
+                _ => {}
+            }
+            cur += 1;
+        }
+    }
+
+    fn parse_theorem(&mut self, kind: TheoremKind) -> Result<ModuleItem, ParseError> {
+        let start = self.bump().span;
+        let name = if matches!(self.peek().kind, TokenKind::Ident(_))
+            && matches!(self.peek_n(1).kind, TokenKind::EqEq)
+        {
+            let (n, _) = self.expect_ident()?;
+            self.bump(); // ==
+            Some(n)
+        } else {
+            None
+        };
+        let stmt = self.parse_theorem_stmt()?;
+        let proof = if kind != TheoremKind::Axiom && self.starts_proof() {
+            let prev_in_proof = self.in_proof;
+            self.in_proof = true;
+            let proof_res = if self.is_ident_kw("PROOF") {
+                self.bump();
+                self.parse_proof_after_keyword(-1)
+            } else if self.is_ident_kw("OBVIOUS")
+                || self.is_ident_kw("OMITTED")
+                || self.is_ident_kw("BY")
+            {
+                self.parse_leaf_proof()
+            } else {
+                self.parse_step_proof(-1)
+            };
+            self.in_proof = prev_in_proof;
+            Some(proof_res?)
+        } else {
+            None
+        };
+        let end_span = match &proof {
+            Some(p) => p.span(),
+            None => match &stmt {
+                TheoremStmtAst::Expr(e) => e.span(),
+                TheoremStmtAst::AssumeProve { span, .. } => *span,
+            },
+        };
+        Ok(ModuleItem::Theorem(TheoremAst {
+            kind,
+            name,
+            stmt,
+            proof,
+            span: merge_spans(start, end_span),
+        }))
+    }
+
+    fn parse_theorem_stmt(&mut self) -> Result<TheoremStmtAst, ParseError> {
+        if matches!(self.peek().kind, TokenKind::Assume) {
+            self.parse_assume_prove()
+        } else {
+            Ok(TheoremStmtAst::Expr(self.parse_expr()?))
+        }
+    }
+
+    fn parse_assume_prove(&mut self) -> Result<TheoremStmtAst, ParseError> {
+        let start = self.bump().span; // ASSUME
+        let mut assumes = Vec::new();
+        while !self.is_ident_kw("PROVE") {
+            let is_new_level =
+                (matches!(self.peek().kind, TokenKind::Constant | TokenKind::Variable)
+                    || self.is_ident_kw("STATE")
+                    || self.is_ident_kw("ACTION")
+                    || self.is_ident_kw("TEMPORAL"))
+                    && matches!(
+                        self.peek_n(1).kind,
+                        TokenKind::Ident(_) | TokenKind::Underscore
+                    );
+            if self.is_ident_kw("NEW") || is_new_level {
+                let new_sp = self.peek().span;
+                if self.is_ident_kw("NEW") {
+                    self.bump();
+                }
+                let level =
+                    if (matches!(self.peek().kind, TokenKind::Constant | TokenKind::Variable)
+                        || self.is_ident_kw("STATE")
+                        || self.is_ident_kw("ACTION")
+                        || self.is_ident_kw("TEMPORAL"))
+                        && matches!(
+                            self.peek_n(1).kind,
+                            TokenKind::Ident(_) | TokenKind::Underscore
+                        )
+                    {
+                        let lvl = match self.peek().kind {
+                            TokenKind::Constant => NewLevelAst::Constant,
+                            TokenKind::Variable => NewLevelAst::State,
+                            _ if self.is_ident_kw("STATE") => NewLevelAst::State,
+                            _ if self.is_ident_kw("ACTION") => NewLevelAst::Action,
+                            _ if self.is_ident_kw("TEMPORAL") => NewLevelAst::Temporal,
+                            _ => unreachable!(),
+                        };
+                        self.bump();
+                        lvl
+                    } else {
+                        NewLevelAst::Constant
+                    };
+                let (name, arity, decl_sp) = self.parse_decl_name_and_arity("NEW")?;
+                let set = if arity == 0 && matches!(self.peek().kind, TokenKind::In) {
+                    self.bump();
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                let end_sp = set.as_ref().map_or(decl_sp, |s| s.span());
+                assumes.push(AssumableAst::New {
+                    name,
+                    arity,
+                    level,
+                    set,
+                    span: merge_spans(new_sp, end_sp),
+                });
+            } else if matches!(self.peek().kind, TokenKind::Assume) {
+                assumes.push(AssumableAst::Sequent(Box::new(self.parse_assume_prove()?)));
+            } else if matches!(self.peek().kind, TokenKind::Ident(_))
+                && matches!(self.peek_n(1).kind, TokenKind::Colon)
+                && matches!(self.peek_n(2).kind, TokenKind::Colon)
+            {
+                let (label, lsp) = self.expect_ident()?;
+                self.bump();
+                self.bump();
+                let expr = self.parse_expr()?;
+                let sp = merge_spans(lsp, expr.span());
+                assumes.push(AssumableAst::Expr {
+                    label: Some(label),
+                    expr,
+                    span: sp,
+                });
+            } else {
+                let expr = self.parse_expr()?;
+                let sp = expr.span();
+                assumes.push(AssumableAst::Expr {
+                    label: None,
+                    expr,
+                    span: sp,
+                });
+            }
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if !self.is_ident_kw("PROVE") {
+            return Err(self.err_here("Expected `PROVE` in `ASSUME ... PROVE ...`"));
+        }
+        self.bump(); // PROVE
+        let prove = self.parse_theorem_stmt()?;
+        let end_sp = match &prove {
+            TheoremStmtAst::Expr(e) => e.span(),
+            TheoremStmtAst::AssumeProve { span, .. } => *span,
+        };
+        Ok(TheoremStmtAst::AssumeProve {
+            assumes,
+            prove: Box::new(prove),
+            span: merge_spans(start, end_sp),
+        })
+    }
+
+    fn parse_proof_after_keyword(&mut self, parent_level: i32) -> Result<ProofAst, ParseError> {
+        if self.is_ident_kw("OBVIOUS") || self.is_ident_kw("OMITTED") || self.is_ident_kw("BY") {
+            self.parse_leaf_proof()
+        } else if matches!(self.peek().kind, TokenKind::ProofStep(_)) {
+            self.parse_step_proof(parent_level)
+        } else {
+            Err(self.err_here("Expected OBVIOUS, OMITTED, BY, or proof step after PROOF"))
+        }
+    }
+
+    fn parse_leaf_proof(&mut self) -> Result<ProofAst, ParseError> {
+        if self.is_ident_kw("OBVIOUS") {
+            let sp = self.bump().span;
+            return Ok(ProofAst::Obvious(sp));
+        }
+        if self.is_ident_kw("OMITTED") {
+            let sp = self.bump().span;
+            return Ok(ProofAst::Omitted(sp));
+        }
+        if !self.is_ident_kw("BY") {
+            return Err(self.err_here("Expected OBVIOUS, OMITTED, or BY"));
+        }
+        let start = self.bump().span;
+        let only = if self.is_ident_kw("ONLY") {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let (facts, defs, end) = self.parse_proof_facts_and_defs(true, start)?;
+        Ok(ProofAst::By {
+            only,
+            facts,
+            defs,
+            span: merge_spans(start, end),
+        })
+    }
+
+    fn parse_proof_facts_and_defs(
+        &mut self,
+        _allow_defs: bool,
+        mut end: Span,
+    ) -> Result<(Vec<ProofFactAst>, Vec<ProofDefRefAst>, Span), ParseError> {
+        let mut facts = Vec::new();
+        let mut defs = Vec::new();
+        let starts_step_ref = matches!(self.peek().kind, TokenKind::ProofStep(ref s) if !s.has_dot);
+        if !self.is_ident_kw("DEF")
+            && !self.is_ident_kw("DEFS")
+            && (starts_step_ref || !self.is_proof_boundary())
+        {
+            loop {
+                let fact = self.parse_proof_fact()?;
+                end = fact.span();
+                facts.push(fact);
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        if self.is_ident_kw("DEF") || self.is_ident_kw("DEFS") {
+            self.bump();
+            loop {
+                let def_ref = self.parse_proof_def_ref()?;
+                end = def_ref.span();
+                defs.push(def_ref);
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        if facts.is_empty() && defs.is_empty() {
+            return Err(self.err_here("Empty BY, USE, or HIDE"));
+        }
+        Ok((facts, defs, end))
+    }
+
+    fn parse_proof_fact(&mut self) -> Result<ProofFactAst, ParseError> {
+        if let TokenKind::ProofStep(step) = self.peek().kind.clone()
+            && !step.has_dot
+        {
+            let saved_pos = self.pos;
+            let start = self.bump().span;
+            let mut end = start;
+            let mut selectors = Vec::new();
+            while matches!(self.peek().kind, TokenKind::Bang) {
+                self.bump();
+                let (sel, sp) = self.consume_qual_selector()?;
+                end = sp;
+                selectors.push((sel, sp));
+            }
+            if matches!(self.peek().kind, TokenKind::Comma)
+                || self.is_ident_kw("DEF")
+                || self.is_ident_kw("DEFS")
+                || self.is_proof_boundary()
+            {
+                return Ok(ProofFactAst::StepRef {
+                    kind: step.kind,
+                    name: step.name,
+                    selectors,
+                    span: merge_spans(start, end),
+                });
+            }
+            self.pos = saved_pos;
+        }
+        if self.is_ident_kw("OBVIOUS") || self.is_ident_kw("OMITTED") {
+            return Err(self.err_here("Unexpected OBVIOUS/OMITTED in proof fact list"));
+        }
+        let expr = self.parse_expr()?;
+        Ok(ProofFactAst::Expr(expr))
+    }
+
+    fn parse_proof_def_ref(&mut self) -> Result<ProofDefRefAst, ParseError> {
+        if matches!(self.peek().kind, TokenKind::Minus)
+            && matches!(self.peek_n(1).kind, TokenKind::Dot)
+        {
+            let t0 = self.bump().span;
+            let t1 = self.bump().span;
+            return Ok(ProofDefRefAst::Symbol("-.".to_owned(), merge_spans(t0, t1)));
+        }
+        if let Some(op_name) = definable_infix_op_sym_name(&self.peek().kind) {
+            let sp = self.bump().span;
+            return Ok(ProofDefRefAst::Symbol(op_name.to_owned(), sp));
+        }
+        let sym_name = match &self.peek().kind {
+            TokenKind::Not => Some("~"),
+            TokenKind::Subset => Some("SUBSET"),
+            TokenKind::UnionKw => Some("UNION"),
+            TokenKind::Domain => Some("DOMAIN"),
+            TokenKind::UserPostfixOp(op) => Some(*op),
+            _ => None,
+        };
+        if let Some(name) = sym_name {
+            let sp = self.bump().span;
+            return Ok(ProofDefRefAst::Symbol(name.to_owned(), sp));
+        }
+        let expr = self.parse_expr()?;
+        Ok(ProofDefRefAst::Expr(expr))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_step_proof(&mut self, parent_level: i32) -> Result<ProofAst, ParseError> {
+        let mut seq_level: Option<i32> = None;
+        let mut start_span: Option<Span> = None;
+        let mut end_span = self.peek().span;
+        let mut saw_qed = false;
+        let mut steps = Vec::new();
+
+        while let TokenKind::ProofStep(step) = self.peek().kind.clone() {
+            match step.kind {
+                ProofStepKind::Level(raw_n) => {
+                    let n = i32::try_from(raw_n).unwrap_or(i32::MAX);
+                    if let Some(cur) = seq_level {
+                        if n < cur {
+                            break;
+                        }
+                        if n > cur {
+                            return Err(self.err_here(
+                                "Unexpected deeper proof step level without a parent step taking a proof",
+                            ));
+                        }
+                    } else {
+                        if n <= parent_level {
+                            break;
+                        }
+                        seq_level = Some(n);
+                    }
+                }
+                ProofStepKind::Star => {
+                    if seq_level.is_none() {
+                        seq_level = Some(parent_level + 1);
+                    }
+                }
+                ProofStepKind::Plus => {
+                    if seq_level.is_some() {
+                        return Err(
+                            self.err_here("<+> can only be used for the first step of a proof")
+                        );
+                    }
+                    seq_level = Some(parent_level + 1);
+                }
+            }
+
+            let step_tok_span = self.bump().span;
+            if start_span.is_none() {
+                start_span = Some(step_tok_span);
+            }
+            end_span = step_tok_span;
+
+            let (body, takes_proof, is_qed) = if self.is_ident_kw("QED") {
+                end_span = self.bump().span;
+                (ProofStepBodyAst::Qed, true, true)
+            } else if self.is_ident_kw("SUFFICES") {
+                self.bump();
+                let st = self.parse_theorem_stmt()?;
+                end_span = match &st {
+                    TheoremStmtAst::Expr(e) => e.span(),
+                    TheoremStmtAst::AssumeProve { span, .. } => *span,
+                };
+                (ProofStepBodyAst::Suffices(st), true, false)
+            } else if self.is_ident_kw("PICK") {
+                self.bump();
+                let binders = self.parse_binder_list()?;
+                self.expect(&TokenKind::Colon)?;
+                let e = self.parse_expr()?;
+                end_span = e.span();
+                (ProofStepBodyAst::Pick { binders, body: e }, true, false)
+            } else if matches!(self.peek().kind, TokenKind::Case) {
+                self.bump();
+                let e = self.parse_expr()?;
+                end_span = e.span();
+                (ProofStepBodyAst::Case(e), true, false)
+            } else if self.is_ident_kw("HAVE") {
+                self.bump();
+                let e = self.parse_expr()?;
+                end_span = e.span();
+                (ProofStepBodyAst::Have(e), false, false)
+            } else if self.is_ident_kw("TAKE") {
+                self.bump();
+                let bs = self.parse_binder_list()?;
+                if let Some(last) = bs.last() {
+                    end_span = last.span;
+                }
+                (ProofStepBodyAst::Take(bs), false, false)
+            } else if self.is_ident_kw("WITNESS") {
+                self.bump();
+                let mut exprs = Vec::new();
+                loop {
+                    let e = self.parse_expr()?;
+                    end_span = e.span();
+                    exprs.push(e);
+                    if matches!(self.peek().kind, TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                (ProofStepBodyAst::Witness(exprs), false, false)
+            } else if self.is_ident_kw("DEFINE") || self.starts_define_item() {
+                if self.is_ident_kw("DEFINE") {
+                    self.bump();
+                }
+                let mut defs = Vec::new();
+                while self.starts_define_item() {
+                    if matches!(self.peek().kind, TokenKind::Ident(_))
+                        && matches!(self.peek_n(1).kind, TokenKind::LBracket)
+                    {
+                        let fdef = self.parse_func_def(true)?;
+                        end_span = fdef.span;
+                        defs.push(ProofDefineItemAst::FuncDef(fdef));
+                    } else {
+                        let (name, params, op_start, _) = self.parse_op_def_head()?;
+                        self.expect(&TokenKind::EqEq)?;
+                        let op_body = self.parse_expr()?;
+                        let sp = merge_spans(op_start, op_body.span());
+                        end_span = sp;
+                        defs.push(ProofDefineItemAst::OpDef(OpDefAst {
+                            is_local: true,
+                            name,
+                            params,
+                            body: op_body,
+                            span: sp,
+                        }));
+                    }
+                }
+                (ProofStepBodyAst::Define(defs), false, false)
+            } else if self.is_ident_kw("USE") {
+                let usp = self.bump().span;
+                let only = if self.is_ident_kw("ONLY") {
+                    self.bump();
+                    true
+                } else {
+                    false
+                };
+                let (facts, defs, end) = self.parse_proof_facts_and_defs(true, usp)?;
+                end_span = end;
+                (
+                    ProofStepBodyAst::Use(UseHideAst {
+                        is_use: true,
+                        only,
+                        facts,
+                        defs,
+                        span: merge_spans(usp, end),
+                    }),
+                    false,
+                    false,
+                )
+            } else if self.is_ident_kw("HIDE") {
+                let hsp = self.bump().span;
+                let (facts, defs, end) = self.parse_proof_facts_and_defs(true, hsp)?;
+                end_span = end;
+                (
+                    ProofStepBodyAst::Hide(UseHideAst {
+                        is_use: false,
+                        only: false,
+                        facts,
+                        defs,
+                        span: merge_spans(hsp, end),
+                    }),
+                    false,
+                    false,
+                )
+            } else if matches!(self.peek().kind, TokenKind::Assume) {
+                let st = self.parse_assume_prove()?;
+                end_span = match &st {
+                    TheoremStmtAst::Expr(e) => e.span(),
+                    TheoremStmtAst::AssumeProve { span, .. } => *span,
+                };
+                (ProofStepBodyAst::Stmt(st), true, false)
+            } else {
+                let e = self.parse_expr()?;
+                end_span = e.span();
+                (ProofStepBodyAst::Stmt(TheoremStmtAst::Expr(e)), true, false)
+            };
+
+            let cur_lvl = seq_level.unwrap_or(parent_level + 1);
+            let has_subproof = self.is_ident_kw("PROOF")
+                || self.is_ident_kw("OBVIOUS")
+                || self.is_ident_kw("OMITTED")
+                || self.is_ident_kw("BY")
+                || matches!(
+                    &self.peek().kind,
+                    TokenKind::ProofStep(next)
+                        if matches!(next.kind, ProofStepKind::Plus)
+                            || matches!(
+                                next.kind,
+                                ProofStepKind::Level(m)
+                                    if i32::try_from(m).unwrap_or(i32::MAX) > cur_lvl
+                            )
+                );
+
+            let subproof = if has_subproof {
+                if !takes_proof {
+                    return Err(self.err_here("Proof given for a step that does not take a proof"));
+                }
+                let sub = if self.is_ident_kw("PROOF") {
+                    self.bump();
+                    self.parse_proof_after_keyword(cur_lvl)?
+                } else if self.is_ident_kw("OBVIOUS")
+                    || self.is_ident_kw("OMITTED")
+                    || self.is_ident_kw("BY")
+                {
+                    self.parse_leaf_proof()?
+                } else {
+                    self.parse_step_proof(cur_lvl)?
+                };
+                end_span = sub.span();
+                Some(Box::new(sub))
+            } else {
+                None
+            };
+
+            steps.push(ProofStepAst {
+                kind: step.kind,
+                name: step.name,
+                body,
+                subproof,
+                span: merge_spans(step_tok_span, end_span),
+            });
+
+            if is_qed {
+                saw_qed = true;
+                break;
+            }
+        }
+
+        if !saw_qed {
+            return Err(self.err_here("Expected QED step at end of proof"));
+        }
+
+        let sp = start_span.map_or(end_span, |s| merge_spans(s, end_span));
+        Ok(ProofAst::Steps { steps, span: sp })
+    }
+
+    fn consume_qual_selector(&mut self) -> Result<(String, Span), ParseError> {
+        let tok = self.peek();
+        if matches!(tok.kind, TokenKind::Minus) && matches!(self.peek_n(1).kind, TokenKind::Dot) {
+            let t0 = self.peek().clone();
+            let t1 = self.peek_n(1).clone();
+            if t0.span.end_line == t1.span.start_line && t0.span.end_col + 1 == t1.span.start_col {
+                self.bump();
+                self.bump();
+                return Ok(("-.".to_owned(), merge_spans(t0.span, t1.span)));
+            }
+        }
+        if let Some(op_name) = definable_infix_op_sym_name(&tok.kind) {
+            let sp = self.bump().span;
+            return Ok((op_name.to_owned(), sp));
+        }
+        if let TokenKind::UserPostfixOp(op_sym) = tok.kind {
+            let sp = self.bump().span;
+            return Ok((op_sym.to_owned(), sp));
+        }
+        match &tok.kind {
+            TokenKind::Colon => Ok((":".to_owned(), self.bump().span)),
+            TokenKind::At => Ok(("@".to_owned(), self.bump().span)),
+            TokenKind::LAngle => Ok(("<<".to_owned(), self.bump().span)),
+            TokenKind::RAngle => Ok((">>".to_owned(), self.bump().span)),
+            TokenKind::Int(n) => {
+                let s = n.to_string();
+                let sp = self.bump().span;
+                Ok((s, sp))
+            }
+            _ => self.expect_ident(),
+        }
     }
 
     fn parse_instance_rhs(
@@ -408,11 +1245,18 @@ impl<'a> Parser<'a> {
         if matches!(self.peek().kind, TokenKind::With) {
             self.bump();
             loop {
-                let (lhs, lhs_span) = if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                let (lhs, lhs_span) = if self.is_adjacent_minus_dot_at(0) {
+                    let t0 = self.bump().span;
+                    let t1 = self.bump().span;
+                    ("-.".to_owned(), merge_spans(t0, t1))
+                } else if matches!(self.peek().kind, TokenKind::Ident(_)) {
                     self.expect_ident()?
                 } else if let Some(op_name) = definable_infix_op_sym_name(&self.peek().kind) {
                     let sp = self.bump().span;
                     (op_name.to_owned(), sp)
+                } else if let TokenKind::UserPostfixOp(op_sym) = self.peek().kind {
+                    let sp = self.bump().span;
+                    (op_sym.to_owned(), sp)
                 } else {
                     self.expect_ident()?
                 };
@@ -460,16 +1304,11 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
         loop {
-            let (name, sp) = self.expect_ident()?;
-            let (arity, end_sp) = if matches!(self.peek().kind, TokenKind::LParen) {
-                self.parse_underscore_arity()?
-            } else {
-                (0, sp)
-            };
+            let (name, arity, sp) = self.parse_decl_name_and_arity("operator parameter")?;
             params.push(OpParamAst {
                 name,
                 arity,
-                span: merge_spans(sp, end_sp),
+                span: sp,
             });
             if matches!(self.peek().kind, TokenKind::Comma) {
                 self.bump();
@@ -545,7 +1384,7 @@ impl<'a> Parser<'a> {
                     | UnaryOpAst::Unchanged,
                 ..
             }
-        ) && l_bp >= BP_REL.0
+        ) && l_bp >= BP_CDOT.0
         {
             return Err(self.err_here(
                 "Precedence conflict between temporal/action prefix operator and infix operator; add parentheses",
@@ -569,55 +1408,52 @@ impl<'a> Parser<'a> {
             || l_bp == BP_MAPTO.0
             || l_bp == BP_RANGE.0
             || l_bp == BP_POW.0;
-        if let Some((prev_bp, prev_op)) = *last_infix
-            && prev_bp == l_bp
-        {
-            let conflict = if purely_nonassoc {
-                true
-            } else if l_bp == BP_SET_BIN.0 {
-                !matches!(
-                    (prev_op, op),
-                    (InfixOp::Bin(BinOpAst::Union), InfixOp::Bin(BinOpAst::Union))
-                        | (
-                            InfixOp::Bin(BinOpAst::Intersect),
-                            InfixOp::Bin(BinOpAst::Intersect),
-                        )
-                )
-            } else if l_bp == BP_ADD.0 {
-                let is_plus_group = |o: InfixOp| {
-                    matches!(
-                        o,
-                        InfixOp::Bin(BinOpAst::Add | BinOpAst::UserInfix("++" | "\\oplus"))
-                    )
-                };
-                let is_minus_group = |o: InfixOp| {
-                    matches!(
-                        o,
-                        InfixOp::Bin(BinOpAst::Sub | BinOpAst::UserInfix("--" | "\\ominus"))
-                    )
-                };
-                let compatible_pair = (prev_op == op && !matches!(op, InfixOp::Bin(BinOpAst::Mod)))
-                    || (is_plus_group(prev_op) && is_minus_group(op))
-                    || (is_minus_group(prev_op) && is_plus_group(op));
-                !compatible_pair
-            } else if l_bp == BP_MUL.0 {
-                !matches!(
-                    (prev_op, op),
-                    (InfixOp::Bin(BinOpAst::Mul), InfixOp::Bin(BinOpAst::Mul))
-                ) && !matches!(
-                    (prev_op, op),
-                    (
-                        InfixOp::Bin(BinOpAst::UserInfix(a)),
-                        InfixOp::Bin(BinOpAst::UserInfix(b)),
-                    ) if a == b && !matches!(a, "/" | "//" | "\\oslash" | "%%" | "!!")
-                )
-            } else {
-                false
-            };
-            if conflict {
+        if let Some((prev_bp, prev_op)) = *last_infix {
+            let mod_conflict = (matches!(op, InfixOp::Bin(BinOpAst::Mod))
+                && (prev_bp == BP_ADD.0 || prev_bp == BP_SUB.0))
+                || (matches!(prev_op, InfixOp::Bin(BinOpAst::Mod))
+                    && (l_bp == BP_ADD.0 || l_bp == BP_SUB.0));
+            if mod_conflict {
                 return Err(
                     self.err_here("Non-associative or conflicting operator requires parentheses")
                 );
+            }
+            if prev_bp == l_bp {
+                let conflict = if purely_nonassoc {
+                    true
+                } else if l_bp == BP_SET_BIN.0 {
+                    !matches!(
+                        (prev_op, op),
+                        (InfixOp::Bin(BinOpAst::Union), InfixOp::Bin(BinOpAst::Union))
+                            | (
+                                InfixOp::Bin(BinOpAst::Intersect),
+                                InfixOp::Bin(BinOpAst::Intersect),
+                            )
+                    )
+                } else if l_bp == BP_ADD.0 || l_bp == BP_SUB.0 {
+                    prev_op != op
+                } else if l_bp == BP_MUL.0 {
+                    !matches!(
+                        (prev_op, op),
+                        (InfixOp::Bin(BinOpAst::Mul), InfixOp::Bin(BinOpAst::Mul))
+                            | (
+                                InfixOp::Bin(BinOpAst::Concat),
+                                InfixOp::Bin(BinOpAst::Concat),
+                            )
+                    ) && !matches!(
+                        (prev_op, op),
+                        (
+                            InfixOp::Bin(BinOpAst::UserInfix(a)),
+                            InfixOp::Bin(BinOpAst::UserInfix(b)),
+                        ) if a == b && !matches!(a, "/" | "//" | "\\oslash" | "!!")
+                    )
+                } else {
+                    false
+                };
+                if conflict {
+                    return Err(self
+                        .err_here("Non-associative or conflicting operator requires parentheses"));
+                }
             }
         }
         *last_infix = Some((l_bp, op));
@@ -643,13 +1479,30 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            // Qualified module reference (`M!Op`, `M(1)!Op`).
+            // Qualified module reference (`M!Op`, `M(1)!Op`, `M!+`, `Thm!:`, `Op!(args)`, `Op!@`).
             if matches!(self.peek().kind, TokenKind::Bang) {
                 if QUAL_BP < min_bp {
                     break;
                 }
-                self.bump();
-                let (name, name_span) = self.expect_ident()?;
+                let bang_sp = self.bump().span;
+                if matches!(self.peek().kind, TokenKind::LParen) {
+                    self.bump();
+                    let args = self.parse_call_args()?;
+                    let close = self.expect(&TokenKind::RParen)?;
+                    let qual_span = merge_spans(lhs.span(), bang_sp);
+                    let call_span = merge_spans(lhs.span(), close.span);
+                    lhs = Expr::Call {
+                        callee: Box::new(Expr::Qualified {
+                            module: Box::new(lhs),
+                            name: "()".to_owned(),
+                            span: qual_span,
+                        }),
+                        args,
+                        span: call_span,
+                    };
+                    continue;
+                }
+                let (name, name_span) = self.parse_qual_member()?;
                 let span = merge_spans(lhs.span(), name_span);
                 lhs = Expr::Qualified {
                     module: Box::new(lhs),
@@ -663,6 +1516,11 @@ impl<'a> Parser<'a> {
             if let Some(new_lhs) = self.try_parse_postfix(&lhs, min_bp)? {
                 lhs = new_lhs;
                 continue;
+            }
+
+            // `-.` is a unary/op-def operator, never binary `-`.
+            if matches!(self.peek().kind, TokenKind::Minus) && self.is_adjacent_minus_dot_at(0) {
+                break;
             }
 
             // Infix binary operators.
@@ -682,6 +1540,12 @@ impl<'a> Parser<'a> {
                     Expr::Cross(items, span)
                 }
                 (InfixOp::Cross, first) => Expr::Cross(vec![first, rhs], span),
+                (InfixOp::ActionCompose, first) => {
+                    Expr::ActionCompose(Box::new(first), Box::new(rhs), span)
+                }
+                (InfixOp::WhilePlus, first) => {
+                    Expr::WhilePlus(Box::new(first), Box::new(rhs), span)
+                }
                 (InfixOp::Bin(bop), first) => Expr::BinOp {
                     op: bop,
                     lhs: Box::new(first),
@@ -711,7 +1575,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Dot => {
                 self.bump();
-                let (field, f_span) = self.expect_ident()?;
+                let (field, f_span) = self.expect_field_name()?;
                 let span = merge_spans(lhs.span(), f_span);
                 Ok(Some(Expr::FieldAccess {
                     record: Box::new(lhs.clone()),
@@ -741,10 +1605,41 @@ impl<'a> Parser<'a> {
                     span,
                 }))
             }
+            TokenKind::UserPostfixOp(op_sym) => {
+                let tok = self.bump();
+                let span = merge_spans(lhs.span(), tok.span);
+                Ok(Some(Expr::UserPostfix {
+                    op: op_sym,
+                    expr: Box::new(lhs.clone()),
+                    span,
+                }))
+            }
             _ => Ok(None),
         }
     }
 
+    fn starts_labeled_with_params(&self) -> bool {
+        if !matches!(self.peek_n(1).kind, TokenKind::LParen) {
+            return false;
+        }
+        let mut cur = 2usize;
+        if !matches!(self.peek_n(cur).kind, TokenKind::Ident(_)) {
+            return false;
+        }
+        cur += 1;
+        while matches!(self.peek_n(cur).kind, TokenKind::Comma) {
+            cur += 1;
+            if !matches!(self.peek_n(cur).kind, TokenKind::Ident(_)) {
+                return false;
+            }
+            cur += 1;
+        }
+        matches!(self.peek_n(cur).kind, TokenKind::RParen)
+            && matches!(self.peek_n(cur + 1).kind, TokenKind::Colon)
+            && matches!(self.peek_n(cur + 2).kind, TokenKind::Colon)
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn parse_prefix_or_atom(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
         self.check_col_fence()?;
         let tok = self.peek();
@@ -762,6 +1657,11 @@ impl<'a> Parser<'a> {
                 let sp = self.bump().span;
                 Ok(Expr::Int(val, sp))
             }
+            TokenKind::Real(s) => {
+                let val = s.clone();
+                let sp = self.bump().span;
+                Ok(Expr::Real(val, sp))
+            }
             TokenKind::Str(s) => {
                 let val = s.clone();
                 let sp = self.bump().span;
@@ -769,6 +1669,46 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(s) => {
                 let name = s.clone();
+                if matches!(self.peek_n(1).kind, TokenKind::Colon)
+                    && matches!(self.peek_n(2).kind, TokenKind::Colon)
+                {
+                    let sp = self.bump().span;
+                    self.bump();
+                    self.bump();
+                    let inner = self.parse_expr_bp(min_bp)?;
+                    let full_sp = merge_spans(sp, inner.span());
+                    return Ok(Expr::Labeled {
+                        label: name,
+                        params: Vec::new(),
+                        expr: Box::new(inner),
+                        span: full_sp,
+                    });
+                }
+                if self.starts_labeled_with_params() {
+                    let sp = self.bump().span;
+                    self.bump(); // (
+                    let mut params = Vec::new();
+                    loop {
+                        let (pname, _) = self.expect_ident()?;
+                        params.push(pname);
+                        if matches!(self.peek().kind, TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen)?;
+                    self.expect(&TokenKind::Colon)?;
+                    self.expect(&TokenKind::Colon)?;
+                    let inner = self.parse_expr_bp(min_bp)?;
+                    let full_sp = merge_spans(sp, inner.span());
+                    return Ok(Expr::Labeled {
+                        label: name,
+                        params,
+                        expr: Box::new(inner),
+                        span: full_sp,
+                    });
+                }
                 let sp = self.bump().span;
                 Ok(Expr::Ident(name, sp))
             }
@@ -784,12 +1724,34 @@ impl<'a> Parser<'a> {
             TokenKind::Case => self.parse_case(),
             TokenKind::Let => self.parse_let(),
             TokenKind::Forall | TokenKind::Exists => self.parse_quantifier(),
+            TokenKind::TempForall | TokenKind::TempExists => self.parse_temp_quantifier(),
             TokenKind::Choose => self.parse_choose(),
             TokenKind::Lambda => self.parse_lambda(),
             TokenKind::WfSub => self.parse_fairness(false),
             TokenKind::SfSub => self.parse_fairness(true),
             TokenKind::Not => self.parse_unary(UnaryOpAst::Not, PREFIX_NOT_BP),
             TokenKind::Minus => {
+                if self.is_adjacent_minus_dot_at(0)
+                    && matches!(self.peek_n(2).kind, TokenKind::LParen)
+                {
+                    let start = self.bump().span;
+                    self.bump(); // '.'
+                    self.bump(); // '('
+                    let args = self.parse_call_args()?;
+                    let close = self.expect(&TokenKind::RParen)?;
+                    if args.len() != 1 {
+                        return Err(self.err_here(format!(
+                            "Prefix call to unary operator '-.' requires 1 argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    let arg = args.into_iter().next().expect("checked len == 1");
+                    return Ok(Expr::Unary {
+                        op: UnaryOpAst::Neg,
+                        expr: Box::new(arg),
+                        span: merge_spans(start, close.span),
+                    });
+                }
                 if min_bp == BP_MUL.1 || min_bp == BP_POW.1 {
                     return Err(
                         self.err_here("Precedence conflict with unary `-`; add parentheses")
@@ -805,7 +1767,59 @@ impl<'a> Parser<'a> {
             TokenKind::Box => self.parse_unary(UnaryOpAst::Always, PREFIX_TEMPORAL_BP),
             TokenKind::Diamond => self.parse_unary(UnaryOpAst::Eventually, PREFIX_TEMPORAL_BP),
             TokenKind::Land | TokenKind::Lor => self.parse_junction_list(),
+            TokenKind::ProofStep(step)
+                if self.in_proof
+                    && !step.has_dot
+                    && matches!(step.kind, ProofStepKind::Level(_))
+                    && step.name.is_some() =>
+            {
+                let step = step.clone();
+                let start = self.bump().span;
+                let mut end = start;
+                let mut selectors = Vec::new();
+                while matches!(self.peek().kind, TokenKind::Bang)
+                    && !matches!(self.peek_n(1).kind, TokenKind::LParen)
+                    && self
+                        .junc_stack
+                        .last()
+                        .is_none_or(|active| self.peek().span.start_col > active.col)
+                {
+                    self.bump();
+                    let (sel, sp) = self.consume_qual_selector()?;
+                    end = sp;
+                    selectors.push((sel, sp));
+                }
+                let ProofStepKind::Level(level) = step.kind else {
+                    unreachable!()
+                };
+                Ok(Expr::StepRef {
+                    level,
+                    name: step.name.unwrap_or_default(),
+                    selectors,
+                    span: merge_spans(start, end),
+                })
+            }
             _ => {
+                if let TokenKind::UserPostfixOp(op_sym) = tok.kind
+                    && matches!(self.peek_n(1).kind, TokenKind::LParen)
+                {
+                    let start = self.bump().span;
+                    self.bump(); // '('
+                    let args = self.parse_call_args()?;
+                    let close = self.expect(&TokenKind::RParen)?;
+                    if args.len() != 1 {
+                        return Err(self.err_here(format!(
+                            "Prefix call to postfix operator '{op_sym}' requires 1 argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    let arg = args.into_iter().next().expect("checked len == 1");
+                    return Ok(Expr::UserPostfix {
+                        op: op_sym,
+                        expr: Box::new(arg),
+                        span: merge_spans(start, close.span),
+                    });
+                }
                 if let Some((InfixOp::Bin(bin_op), _, _)) = infix_bp(&tok.kind)
                     && matches!(self.peek_n(1).kind, TokenKind::LParen)
                 {
@@ -939,7 +1953,7 @@ impl<'a> Parser<'a> {
         let start = self.bump().span;
 
         // Record literal `[f |-> e, ...]` or Record set `[f : S, ...]`.
-        if let TokenKind::Ident(_) = &self.peek().kind {
+        if token_as_field_name(&self.peek().kind).is_some() {
             if matches!(self.peek_n(1).kind, TokenKind::MapsTo) {
                 return self.parse_record_ctor(start);
             }
@@ -995,7 +2009,7 @@ impl<'a> Parser<'a> {
     fn parse_record_ctor(&mut self, start: Span) -> Result<Expr, ParseError> {
         let mut fields = Vec::new();
         loop {
-            let (name, _) = self.expect_ident()?;
+            let (name, _) = self.expect_field_name()?;
             self.expect(&TokenKind::MapsTo)?;
             let val = self.parse_expr()?;
             fields.push((name, val));
@@ -1012,7 +2026,7 @@ impl<'a> Parser<'a> {
     fn parse_record_set(&mut self, start: Span) -> Result<Expr, ParseError> {
         let mut fields = Vec::new();
         loop {
-            let (name, _) = self.expect_ident()?;
+            let (name, _) = self.expect_field_name()?;
             self.expect(&TokenKind::Colon)?;
             let set_expr = self.parse_expr()?;
             fields.push((name, set_expr));
@@ -1036,7 +2050,7 @@ impl<'a> Parser<'a> {
                 match self.peek().kind {
                     TokenKind::Dot => {
                         let d_span = self.bump().span;
-                        let (field, f_span) = self.expect_ident()?;
+                        let (field, f_span) = self.expect_field_name()?;
                         path.push(ExceptStepAst::Field(field, merge_spans(d_span, f_span)));
                     }
                     TokenKind::LBracket => {
@@ -1144,8 +2158,29 @@ impl<'a> Parser<'a> {
                 defs.push(LetDefAst::Recursive(decls, sp));
                 continue;
             }
-            let (name, params, def_start, _) = self.parse_op_def_head()?;
+            let is_local = if matches!(self.peek().kind, TokenKind::Local) {
+                self.bump();
+                true
+            } else {
+                false
+            };
+            if matches!(self.peek().kind, TokenKind::Instance) {
+                return Err(self.err_here("Unnamed `INSTANCE` is not allowed inside `LET`"));
+            }
+            if matches!(self.peek().kind, TokenKind::Ident(_))
+                && matches!(self.peek_n(1).kind, TokenKind::LBracket)
+            {
+                let fdef = self.parse_func_def(true)?;
+                defs.push(LetDefAst::FuncDef(fdef));
+                continue;
+            }
+            let (name, params, def_start, is_infix) = self.parse_op_def_head()?;
             self.expect(&TokenKind::EqEq)?;
+            if !is_infix && matches!(self.peek().kind, TokenKind::Instance) {
+                let inst = self.parse_instance_rhs(is_local, Some(name), params, def_start)?;
+                defs.push(LetDefAst::Instance(inst));
+                continue;
+            }
             let def_body = self.parse_expr()?;
             let def_span = merge_spans(def_start, def_body.span());
             defs.push(LetDefAst::Op(OpDefAst {
@@ -1186,6 +2221,38 @@ impl<'a> Parser<'a> {
         } else {
             Ok(Expr::Forall {
                 binders,
+                body: Box::new(body),
+                span,
+            })
+        }
+    }
+
+    fn parse_temp_quantifier(&mut self) -> Result<Expr, ParseError> {
+        let tok = self.bump();
+        let is_exists = matches!(tok.kind, TokenKind::TempExists);
+        let start = tok.span;
+        let mut vars = Vec::new();
+        loop {
+            let (id, _) = self.expect_ident()?;
+            vars.push(id);
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::Colon)?;
+        let body = self.parse_expr()?;
+        let span = merge_spans(start, body.span());
+        if is_exists {
+            Ok(Expr::TempExists {
+                vars,
+                body: Box::new(body),
+                span,
+            })
+        } else {
+            Ok(Expr::TempForall {
+                vars,
                 body: Box::new(body),
                 span,
             })
@@ -1346,18 +2413,19 @@ impl<'a> Parser<'a> {
         self.check_col_fence()?;
         if matches!(self.peek().kind, TokenKind::LAngle) {
             self.bump();
-            let mut names = Vec::new();
-            loop {
-                let (n, _) = self.expect_ident()?;
-                names.push(n);
-                if matches!(self.peek().kind, TokenKind::Comma) {
-                    self.bump();
-                } else {
-                    break;
+            let mut elems = Vec::new();
+            if !matches!(self.peek().kind, TokenKind::RAngle) {
+                loop {
+                    elems.push(self.try_parse_single_binder_pattern()?);
+                    if matches!(self.peek().kind, TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
                 }
             }
             self.expect(&TokenKind::RAngle)?;
-            Ok(BinderPatAst::Tuple(names))
+            Ok(BinderPatAst::Tuple(elems))
         } else {
             let (n, _) = self.expect_ident()?;
             Ok(BinderPatAst::Single(n))
@@ -1441,16 +2509,46 @@ impl<'a> Parser<'a> {
             return None;
         }
         let tok_kind = &self.peek().kind;
-        if let Some((InfixOp::Bin(bin_op), _, _)) = infix_bp(tok_kind) {
-            let sp = self.bump().span;
+        if let Some((infix_op, _, _)) = infix_bp(tok_kind) {
+            let sp = self.peek().span;
             let a = Expr::Ident("$op_a".to_owned(), sp);
             let b = Expr::Ident("$op_b".to_owned(), sp);
-            return Some(Expr::Lambda {
-                params: vec!["$op_a".to_owned(), "$op_b".to_owned()],
-                body: Box::new(Expr::BinOp {
+            let body = match infix_op {
+                InfixOp::Bin(bin_op) => Expr::BinOp {
                     op: bin_op,
                     lhs: Box::new(a),
                     rhs: Box::new(b),
+                    span: sp,
+                },
+                InfixOp::ActionCompose => Expr::ActionCompose(Box::new(a), Box::new(b), sp),
+                InfixOp::WhilePlus => Expr::WhilePlus(Box::new(a), Box::new(b), sp),
+                InfixOp::Cross => return None,
+            };
+            self.bump();
+            return Some(Expr::Lambda {
+                params: vec!["$op_a".to_owned(), "$op_b".to_owned()],
+                body: Box::new(body),
+                span: sp,
+            });
+        }
+        if matches!(tok_kind, TokenKind::Prime) {
+            let sp = self.bump().span;
+            return Some(Expr::Lambda {
+                params: vec!["$op_a".to_owned()],
+                body: Box::new(Expr::Prime(
+                    Box::new(Expr::Ident("$op_a".to_owned(), sp)),
+                    sp,
+                )),
+                span: sp,
+            });
+        }
+        if let TokenKind::UserPostfixOp(op_sym) = *tok_kind {
+            let sp = self.bump().span;
+            return Some(Expr::Lambda {
+                params: vec!["$op_a".to_owned()],
+                body: Box::new(Expr::UserPostfix {
+                    op: op_sym,
+                    expr: Box::new(Expr::Ident("$op_a".to_owned(), sp)),
                     span: sp,
                 }),
                 span: sp,
@@ -1461,6 +2559,10 @@ impl<'a> Parser<'a> {
             TokenKind::Subset => Some(UnaryOpAst::Subset),
             TokenKind::UnionKw => Some(UnaryOpAst::Union),
             TokenKind::Domain => Some(UnaryOpAst::Domain),
+            TokenKind::Enabled => Some(UnaryOpAst::Enabled),
+            TokenKind::Unchanged => Some(UnaryOpAst::Unchanged),
+            TokenKind::Box => Some(UnaryOpAst::Always),
+            TokenKind::Diamond => Some(UnaryOpAst::Eventually),
             _ => None,
         };
         if let Some(uop) = unary_op {
@@ -1478,51 +2580,63 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn is_with_rhs_terminator(&self, offset: usize) -> bool {
-        match &self.peek_n(offset).kind {
-            TokenKind::Comma
-            | TokenKind::DashDivider
-            | TokenKind::ModuleEnd
-            | TokenKind::Eof
-            | TokenKind::Local
-            | TokenKind::Constant
-            | TokenKind::Variable
-            | TokenKind::Recursive
-            | TokenKind::Assume
-            | TokenKind::Instance => true,
-            TokenKind::Ident(_) => {
-                let next = &self.peek_n(offset + 1).kind;
-                if matches!(next, TokenKind::EqEq) {
-                    return true;
-                }
-                if definable_infix_op_sym_name(next).is_some()
-                    && matches!(self.peek_n(offset + 2).kind, TokenKind::Ident(_))
-                    && matches!(self.peek_n(offset + 3).kind, TokenKind::EqEq)
-                {
-                    return true;
-                }
-                if !matches!(next, TokenKind::LParen) {
-                    return false;
-                }
-                let mut depth = 0usize;
-                let mut cur = offset + 1;
-                loop {
-                    match self.peek_n(cur).kind {
-                        TokenKind::LParen => depth += 1,
-                        TokenKind::RParen => {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                return matches!(self.peek_n(cur + 1).kind, TokenKind::EqEq);
-                            }
-                        }
-                        TokenKind::Eof | TokenKind::ModuleEnd => return false,
-                        _ => {}
-                    }
-                    cur += 1;
-                }
+    fn parse_qual_member(&mut self) -> Result<(String, Span), ParseError> {
+        self.check_col_fence()?;
+        let tok = self.peek();
+        if matches!(tok.kind, TokenKind::Minus) && matches!(self.peek_n(1).kind, TokenKind::Dot) {
+            let t0 = self.peek().clone();
+            let t1 = self.peek_n(1).clone();
+            if t0.span.end_line == t1.span.start_line && t0.span.end_col + 1 == t1.span.start_col {
+                self.bump();
+                self.bump();
+                return Ok(("-.".to_owned(), merge_spans(t0.span, t1.span)));
             }
-            _ => false,
         }
+        if let Some(op_name) = definable_infix_op_sym_name(&tok.kind) {
+            let sp = self.bump().span;
+            return Ok((op_name.to_owned(), sp));
+        }
+        if let TokenKind::UserPostfixOp(op_sym) = tok.kind {
+            let sp = self.bump().span;
+            return Ok((op_sym.to_owned(), sp));
+        }
+        match &tok.kind {
+            TokenKind::Colon => Ok((":".to_owned(), self.bump().span)),
+            TokenKind::At => Ok(("@".to_owned(), self.bump().span)),
+            TokenKind::LAngle => Ok(("<<".to_owned(), self.bump().span)),
+            TokenKind::RAngle => Ok((">>".to_owned(), self.bump().span)),
+            TokenKind::Int(n) => {
+                let s = n.to_string();
+                let sp = self.bump().span;
+                Ok((s, sp))
+            }
+            _ => self.expect_ident(),
+        }
+    }
+
+    fn is_with_rhs_terminator(&self, offset: usize) -> bool {
+        matches!(
+            &self.peek_n(offset).kind,
+            TokenKind::Comma
+                | TokenKind::DashDivider
+                | TokenKind::ModuleEnd
+                | TokenKind::Eof
+                | TokenKind::InKw
+                | TokenKind::Local
+                | TokenKind::Constant
+                | TokenKind::Variable
+                | TokenKind::Recursive
+                | TokenKind::Assume
+                | TokenKind::Axiom
+                | TokenKind::Theorem
+                | TokenKind::Lemma
+                | TokenKind::Corollary
+                | TokenKind::Proposition
+                | TokenKind::ProofStep(_)
+                | TokenKind::Instance
+        ) || self.starts_define_item_at(offset)
+            || ((self.peek_n_is_ident_kw(offset, "USE") || self.peek_n_is_ident_kw(offset, "HIDE"))
+                && !self.starts_define_item_at(offset))
     }
 
     fn parse_with_rhs(&mut self) -> Result<Expr, ParseError> {
@@ -1584,13 +2698,16 @@ impl<'a> Parser<'a> {
 enum InfixOp {
     Bin(BinOpAst),
     Cross,
+    ActionCompose,
+    WhilePlus,
 }
 
 fn user_infix_bp(sym: &str) -> (u8, u8) {
     match sym {
         "<:" => BP_MAPTO,
         "..." => BP_RANGE,
-        "\\oplus" | "\\ominus" | "++" | "--" | "\\uplus" | "\\sqcup" | "|" => BP_ADD,
+        "\\oplus" | "++" | "\\uplus" | "\\sqcup" | "|" => BP_ADD,
+        "\\ominus" | "--" => BP_SUB,
         "\\otimes" | "\\oslash" | "\\odot" | "**" | "//" | "%%" | "\\star" | "\\bullet"
         | "\\sqcap" | "\\wr" | "&&" | "||" | "\\bigcirc" | "/" | "&" | "$" | "$$" | "??" | "##"
         | "!!" => BP_MUL,
@@ -1604,6 +2721,8 @@ fn infix_bp(kind: &TokenKind) -> Option<(InfixOp, u8, u8)> {
         TokenKind::Implies => (InfixOp::Bin(BinOpAst::Implies), BP_IMPLIES),
         TokenKind::Iff => (InfixOp::Bin(BinOpAst::Iff), BP_IFF_LEADS),
         TokenKind::LeadsTo => (InfixOp::Bin(BinOpAst::LeadsTo), BP_IFF_LEADS),
+        TokenKind::WhilePlus => (InfixOp::WhilePlus, BP_IFF_LEADS),
+        TokenKind::Cdot => (InfixOp::ActionCompose, BP_CDOT),
         TokenKind::Land => (InfixOp::Bin(BinOpAst::And), BP_JUNC),
         TokenKind::Lor => (InfixOp::Bin(BinOpAst::Or), BP_JUNC),
         TokenKind::Eq => (InfixOp::Bin(BinOpAst::Eq), BP_REL),
@@ -1622,12 +2741,12 @@ fn infix_bp(kind: &TokenKind) -> Option<(InfixOp, u8, u8)> {
         TokenKind::SetDiff => (InfixOp::Bin(BinOpAst::SetDiff), BP_SET_BIN),
         TokenKind::Cross => (InfixOp::Cross, BP_CROSS),
         TokenKind::DotDot => (InfixOp::Bin(BinOpAst::Range), BP_RANGE),
-        TokenKind::Concat => (InfixOp::Bin(BinOpAst::Concat), BP_CONCAT),
+        TokenKind::Concat => (InfixOp::Bin(BinOpAst::Concat), BP_MUL),
         TokenKind::Plus => (InfixOp::Bin(BinOpAst::Add), BP_ADD),
-        TokenKind::Minus => (InfixOp::Bin(BinOpAst::Sub), BP_ADD),
+        TokenKind::Minus => (InfixOp::Bin(BinOpAst::Sub), BP_SUB),
         TokenKind::Star => (InfixOp::Bin(BinOpAst::Mul), BP_MUL),
         TokenKind::IntDiv => (InfixOp::Bin(BinOpAst::IntDiv), BP_MUL),
-        TokenKind::Percent => (InfixOp::Bin(BinOpAst::Mod), BP_ADD),
+        TokenKind::Percent => (InfixOp::Bin(BinOpAst::Mod), BP_MOD),
         TokenKind::Caret => (InfixOp::Bin(BinOpAst::Pow), BP_POW),
         TokenKind::UserInfixOp(sym) => (InfixOp::Bin(BinOpAst::UserInfix(sym)), user_infix_bp(sym)),
         _ => return None,
@@ -1640,6 +2759,8 @@ fn infix_op_sym_name(kind: &TokenKind) -> Option<&'static str> {
     Some(match op {
         InfixOp::Bin(bin) => bin.sym_name(),
         InfixOp::Cross => "\\X",
+        InfixOp::ActionCompose => "\\cdot",
+        InfixOp::WhilePlus => "-+->",
     })
 }
 
@@ -1662,6 +2783,47 @@ fn definable_infix_op_sym_name(kind: &TokenKind) -> Option<&'static str> {
         | TokenKind::UserInfixOp(_) => infix_op_sym_name(kind),
         _ => None,
     }
+}
+
+fn token_as_field_name(kind: &TokenKind) -> Option<String> {
+    let kw = match kind {
+        TokenKind::Ident(s) => return Some(s.clone()),
+        TokenKind::Module => "MODULE",
+        TokenKind::Extends => "EXTENDS",
+        TokenKind::Constant => "CONSTANT",
+        TokenKind::Variable => "VARIABLE",
+        TokenKind::Recursive => "RECURSIVE",
+        TokenKind::Assume => "ASSUME",
+        TokenKind::Axiom => "AXIOM",
+        TokenKind::Theorem => "THEOREM",
+        TokenKind::Lemma => "LEMMA",
+        TokenKind::Corollary => "COROLLARY",
+        TokenKind::Proposition => "PROPOSITION",
+        TokenKind::Local => "LOCAL",
+        TokenKind::Instance => "INSTANCE",
+        TokenKind::With => "WITH",
+        TokenKind::Let => "LET",
+        TokenKind::InKw => "IN",
+        TokenKind::Lambda => "LAMBDA",
+        TokenKind::If => "IF",
+        TokenKind::Then => "THEN",
+        TokenKind::Else => "ELSE",
+        TokenKind::Case => "CASE",
+        TokenKind::Other => "OTHER",
+        TokenKind::Choose => "CHOOSE",
+        TokenKind::Subset => "SUBSET",
+        TokenKind::UnionKw => "UNION",
+        TokenKind::Domain => "DOMAIN",
+        TokenKind::Enabled => "ENABLED",
+        TokenKind::Unchanged => "UNCHANGED",
+        TokenKind::Except => "EXCEPT",
+        TokenKind::True => "TRUE",
+        TokenKind::False => "FALSE",
+        TokenKind::WfSub => "WF_",
+        TokenKind::SfSub => "SF_",
+        _ => return None,
+    };
+    Some(kw.to_owned())
 }
 
 const fn merge_spans(a: Span, b: Span) -> Span {

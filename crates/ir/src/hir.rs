@@ -107,6 +107,7 @@ pub enum OpBody {
 }
 
 /// Top-level or instantiated operator definition.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpDef {
     pub id: OpId,
@@ -118,6 +119,11 @@ pub struct OpDef {
     pub span: Span,
     pub body: OpBody,
     pub overridable: bool,
+    pub inst_extra_params: u16,
+    pub is_inst_wrapper: bool,
+    pub inst_isolated: bool,
+    pub std_inst_isolated: bool,
+    pub is_plain_literal: bool,
 }
 
 /// Bound variable pattern for quantifiers, comprehensions, and function constructors.
@@ -125,6 +131,7 @@ pub struct OpDef {
 pub enum BinderPattern {
     Single(LocalId),
     Tuple(Vec<LocalId>),
+    NestedTuple(Vec<BinderPattern>),
 }
 
 /// Set-bounded variable binder (`x \in S` or `<<x, y>> \in S`).
@@ -182,6 +189,7 @@ pub enum BinOp {
     Concat,
     MapTo,
     FuncCombine,
+    RealDiv,
 }
 
 /// Standard-library / TLC built-in operator.
@@ -204,6 +212,126 @@ pub enum BuiltinOp {
     SortSeq,
     ToString,
     Any,
+    TLCGet,
+    TLCSet,
+    JavaTime,
+    TLCEval,
+    TLCFP,
+    TLCDefer,
+    IsABag,
+    BagToSet,
+    SetToBag,
+    BagIn,
+    BagAdd,
+    BagSub,
+    BagLeq,
+    BagUnion,
+    SubBag,
+    BagOfAll,
+    BagCardinality,
+    CopiesIn,
+    RandomSubset,
+    RandomSetOfSubsets,
+    TestRandomSetOfSubsets,
+    Warshall,
+    Cons,
+    SelectInSeq,
+    InsertAt,
+    Infinity,
+    ToolboxTETrace,
+    ToolboxTEPosition,
+    EmptyBag,
+    RTBound,
+    RTnow,
+    MapThenFoldSet,
+    FoldSet,
+    Quantify,
+    KSubset,
+    ChooseUnique,
+    FoldBag,
+    MapThenFoldBag,
+    IsInjective,
+    AntiFunction,
+    FoldFunction,
+    FoldFunctionOnSet,
+    SetToSeq,
+    SetToSeqs,
+    Contains,
+    SelectInSubSeq,
+    SelectLastInSeq,
+    SelectLastInSubSeq,
+    RemoveFirst,
+    RemoveFirstMatch,
+    IsPrefix,
+    IsStrictPrefix,
+    IsSuffix,
+    IsStrictSuffix,
+    LongestCommonPrefix,
+    FoldSeq,
+    FoldLeft,
+    FoldRight,
+    FoldLeftDomain,
+    FoldRightDomain,
+    Suffixes,
+    AllSubSeqs,
+    ReplaceFirstSubSeq,
+    ReplaceAllSubSeqs,
+    RelationTransitiveClosure,
+    BitwiseAnd,
+    BitwiseOr,
+    BitwiseXor,
+    BitwiseNot,
+    BitwiseShiftR,
+    CombinatoricsChoose,
+    DyadicReduce,
+    CausalOrder,
+    GraphsSimplePath,
+    GraphsAreConnectedIn,
+    GraphsIsStronglyConnected,
+    UndirectedSimplePath,
+    UndirectedAreConnectedIn,
+    UndirectedConnectedComponents,
+    AssertEq,
+    AssertError,
+    TLCNoOp,
+    TLCModelValue,
+    TLCGetOrDefault,
+    Trace,
+    ToTrace,
+    CounterExample,
+    PickSuccessor,
+    TLCCache,
+    ToJson,
+    ToJsonArray,
+    ToJsonObject,
+    JsonSerialize,
+    JsonDeserialize,
+    NdJsonSerialize,
+    NdJsonDeserialize,
+    ToCBOR,
+    FromCBOR,
+    CBORSerialize,
+    CBORDeserialize,
+    IOSerialize,
+    IODeserialize,
+    Serialize,
+    Deserialize,
+    IOExec,
+    IOEnvExec,
+    IOExecTemplate,
+    IOEnvExecTemplate,
+    IOEnv,
+    Atoi,
+    CSVWrite,
+    CSVWriteRecord,
+    CSVRead,
+    CSVRecords,
+    SVGElemToString,
+    NodeOfRingNetwork,
+    NodesOfDirectedMultiGraph,
+    PointOnLine,
+    DotDiGraph,
+    ChiSquare,
 }
 
 /// Lowered TLA+ HIR expression.
@@ -211,6 +339,7 @@ pub enum BuiltinOp {
 pub enum HirExpr {
     Bool(bool),
     Int(i64),
+    Real(StrId, Span),
     Str(StrId),
     BuiltinSet(BuiltinSet),
     StateVar {
@@ -264,6 +393,7 @@ pub enum HirExpr {
     Let {
         defs: Vec<LocalOpDef>,
         body: Box<HirExpr>,
+        inst_seqs: Vec<u32>,
         span: Span,
     },
     Forall {
@@ -311,6 +441,12 @@ pub enum HirExpr {
         body: Box<HirExpr>,
         span: Span,
     },
+    RecFunc {
+        self_local: LocalId,
+        binders: Vec<Binder>,
+        body: Box<HirExpr>,
+        span: Span,
+    },
     FuncSet {
         domain: Box<HirExpr>,
         codomain: Box<HirExpr>,
@@ -351,6 +487,11 @@ pub enum HirExpr {
         vars: Box<HirExpr>,
         span: Span,
     },
+    AngleAction {
+        action: Box<HirExpr>,
+        vars: Box<HirExpr>,
+        span: Span,
+    },
     WeakFairness {
         vars: Box<HirExpr>,
         action: Box<HirExpr>,
@@ -359,6 +500,31 @@ pub enum HirExpr {
     StrongFairness {
         vars: Box<HirExpr>,
         action: Box<HirExpr>,
+        span: Span,
+    },
+    ActionCompose(Box<HirExpr>, Box<HirExpr>, Span),
+    WhilePlus(Box<HirExpr>, Box<HirExpr>, Span),
+    TempForall {
+        vars: Vec<LocalId>,
+        body: Box<HirExpr>,
+        span: Span,
+    },
+    TempExists {
+        vars: Vec<LocalId>,
+        body: Box<HirExpr>,
+        span: Span,
+    },
+    Unbounded(Span),
+    EnabledVar {
+        scope_id: u32,
+        slot: u16,
+        unprimed: Box<HirExpr>,
+        span: Span,
+    },
+    EnabledScope {
+        scope_id: u32,
+        body: Box<HirExpr>,
+        num_vars: u16,
         span: Span,
     },
 }
@@ -396,6 +562,7 @@ impl HirExpr {
             | Self::BigUnion(_, span)
             | Self::Cross(_, span)
             | Self::FuncCtor { span, .. }
+            | Self::RecFunc { span, .. }
             | Self::FuncSet { span, .. }
             | Self::FuncApp { span, .. }
             | Self::Domain(_, span)
@@ -412,8 +579,17 @@ impl HirExpr {
             | Self::Eventually(_, span)
             | Self::LeadsTo(_, _, span)
             | Self::BoxAction { span, .. }
+            | Self::AngleAction { span, .. }
             | Self::WeakFairness { span, .. }
-            | Self::StrongFairness { span, .. } => Some(*span),
+            | Self::StrongFairness { span, .. }
+            | Self::Real(_, span)
+            | Self::ActionCompose(_, _, span)
+            | Self::WhilePlus(_, _, span)
+            | Self::TempForall { span, .. }
+            | Self::TempExists { span, .. }
+            | Self::Unbounded(span)
+            | Self::EnabledVar { span, .. }
+            | Self::EnabledScope { span, .. } => Some(*span),
         }
     }
 
@@ -423,12 +599,14 @@ impl HirExpr {
         match self {
             Self::Bool(_)
             | Self::Int(_)
+            | Self::Real(_, _)
             | Self::Str(_)
             | Self::BuiltinSet(_)
             | Self::StateVar { .. }
             | Self::LocalVar { .. }
             | Self::Const { .. }
-            | Self::OpRef { .. } => {}
+            | Self::OpRef { .. }
+            | Self::Unbounded(_) => {}
             Self::OpCall { args, .. }
             | Self::LocalCall { args, .. }
             | Self::Builtin { args, .. }
@@ -448,7 +626,11 @@ impl HirExpr {
             | Self::Unchanged(body, _)
             | Self::Enabled(body, _)
             | Self::Always(body, _)
-            | Self::Eventually(body, _) => f(body),
+            | Self::Eventually(body, _)
+            | Self::TempForall { body, .. }
+            | Self::TempExists { body, .. }
+            | Self::EnabledVar { unprimed: body, .. }
+            | Self::EnabledScope { body, .. } => f(body),
             Self::Implies(a, b, _)
             | Self::Iff(a, b, _)
             | Self::BinOp { lhs: a, rhs: b, .. }
@@ -458,7 +640,12 @@ impl HirExpr {
                 ..
             }
             | Self::LeadsTo(a, b, _)
+            | Self::ActionCompose(a, b, _)
+            | Self::WhilePlus(a, b, _)
             | Self::BoxAction {
+                action: a, vars: b, ..
+            }
+            | Self::AngleAction {
                 action: a, vars: b, ..
             }
             | Self::WeakFairness {
@@ -502,7 +689,8 @@ impl HirExpr {
                 expr: body,
                 ..
             }
-            | Self::FuncCtor { binders, body, .. } => {
+            | Self::FuncCtor { binders, body, .. }
+            | Self::RecFunc { binders, body, .. } => {
                 for b in binders {
                     f(&b.set);
                 }
@@ -540,15 +728,20 @@ impl HirExpr {
 
     /// Returns `true` iff `self` contains a free reference to `target`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn uses_local(&self, target: LocalId) -> bool {
         match self {
             Self::LocalVar { local, .. } => *local == target,
             Self::LocalCall { local, args, .. } => {
                 *local == target || args.iter().any(|a| a.uses_local(target))
             }
-            Self::Lambda { params, body, .. } => {
-                !params.contains(&target) && body.uses_local(target)
+            Self::Lambda { params, body, .. }
+            | Self::TempForall {
+                vars: params, body, ..
             }
+            | Self::TempExists {
+                vars: params, body, ..
+            } => !params.contains(&target) && body.uses_local(target),
             Self::Let { defs, body, .. } => {
                 let mut shadowed = false;
                 for d in defs {
@@ -576,6 +769,27 @@ impl HirExpr {
                     if b.set.uses_local(target) {
                         return true;
                     }
+                    if pattern_binds_local(&b.pattern, target) {
+                        return false;
+                    }
+                }
+                body.uses_local(target)
+            }
+            Self::RecFunc {
+                self_local,
+                binders,
+                body,
+                ..
+            } => {
+                for b in binders {
+                    if b.set.uses_local(target) {
+                        return true;
+                    }
+                }
+                if *self_local == target {
+                    return false;
+                }
+                for b in binders {
                     if pattern_binds_local(&b.pattern, target) {
                         return false;
                     }
@@ -625,11 +839,112 @@ impl HirExpr {
     }
 }
 
-fn pattern_binds_local(pat: &BinderPattern, target: LocalId) -> bool {
+/// Returns `true` if `pat` binds `target`.
+#[must_use]
+pub fn pattern_binds_local(pat: &BinderPattern, target: LocalId) -> bool {
     match pat {
         BinderPattern::Single(id) => *id == target,
         BinderPattern::Tuple(ids) => ids.contains(&target),
+        BinderPattern::NestedTuple(pats) => pats.iter().any(|p| pattern_binds_local(p, target)),
     }
+}
+
+/// Collects every `(binder, pred)` pair from [`HirExpr::SetFilter`] nodes in `spec`
+/// in deterministic preorder traversal (ops followed by assumes).
+#[must_use]
+pub fn collect_spec_set_filters(spec: &CompiledSpec) -> Vec<(&Binder, &HirExpr)> {
+    fn walk<'a>(expr: &'a HirExpr, out: &mut Vec<(&'a Binder, &'a HirExpr)>) {
+        if let HirExpr::SetFilter { binder, pred, .. } = expr {
+            out.push((binder, pred));
+        }
+        expr.visit_children(&mut |c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    for op in &spec.ops {
+        if let OpBody::Expr(expr) = &op.body {
+            walk(expr, &mut out);
+        }
+    }
+    for assume in &spec.assumes {
+        walk(&assume.expr, &mut out);
+    }
+    out
+}
+
+/// Collects every `(binders, body)` pair from [`HirExpr::FuncCtor`] nodes in `spec`
+/// in deterministic preorder traversal (ops followed by assumes).
+#[must_use]
+pub fn collect_spec_func_ctors(spec: &CompiledSpec) -> Vec<(&[Binder], &HirExpr)> {
+    fn walk<'a>(expr: &'a HirExpr, out: &mut Vec<(&'a [Binder], &'a HirExpr)>) {
+        if let HirExpr::FuncCtor { binders, body, .. } = expr {
+            out.push((binders.as_slice(), body.as_ref()));
+        }
+        expr.visit_children(&mut |c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    for op in &spec.ops {
+        if let OpBody::Expr(expr) = &op.body {
+            walk(expr, &mut out);
+        }
+    }
+    for assume in &spec.assumes {
+        walk(&assume.expr, &mut out);
+    }
+    out
+}
+
+/// Collects every `(self_local, binders, body)` tuple from [`HirExpr::RecFunc`] nodes in `spec`
+/// in deterministic preorder traversal (ops followed by assumes).
+#[must_use]
+pub fn collect_spec_rec_funcs(spec: &CompiledSpec) -> Vec<(LocalId, &[Binder], &HirExpr)> {
+    fn walk<'a>(expr: &'a HirExpr, out: &mut Vec<(LocalId, &'a [Binder], &'a HirExpr)>) {
+        if let HirExpr::RecFunc {
+            self_local,
+            binders,
+            body,
+            ..
+        } = expr
+        {
+            out.push((*self_local, binders.as_slice(), body.as_ref()));
+        }
+        expr.visit_children(&mut |c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    for op in &spec.ops {
+        if let OpBody::Expr(expr) = &op.body {
+            walk(expr, &mut out);
+        }
+    }
+    for assume in &spec.assumes {
+        walk(&assume.expr, &mut out);
+    }
+    out
+}
+
+/// Returns `true` if `expr` syntactically contains any temporal operator.
+#[must_use]
+pub fn expr_contains_temporal(expr: &HirExpr) -> bool {
+    let mut found = matches!(
+        expr,
+        HirExpr::Always(..)
+            | HirExpr::Eventually(..)
+            | HirExpr::LeadsTo(..)
+            | HirExpr::WhilePlus(..)
+            | HirExpr::TempForall { .. }
+            | HirExpr::TempExists { .. }
+            | HirExpr::BoxAction { .. }
+            | HirExpr::AngleAction { .. }
+            | HirExpr::WeakFairness { .. }
+            | HirExpr::StrongFairness { .. }
+    );
+    if !found {
+        expr.visit_children(&mut |c| {
+            if !found && expr_contains_temporal(c) {
+                found = true;
+            }
+        });
+    }
+    found
 }
 
 /// Complete semantically lowered specification for a root TLA+ module graph.
@@ -637,6 +952,8 @@ fn pattern_binds_local(pat: &BinderPattern, target: LocalId) -> bool {
 pub struct CompiledSpec {
     pub root_module: String,
     pub module_names: Vec<String>,
+    pub module_std_mods: Vec<Vec<String>>,
+    pub module_visible_user_mods: Vec<Vec<u16>>,
     pub strings: Vec<String>,
     pub vars: Vec<VarDecl>,
     pub constants: Vec<ConstDecl>,
@@ -644,6 +961,7 @@ pub struct CompiledSpec {
     pub ops: Vec<OpDef>,
     pub assumes: Vec<AssumeDef>,
     pub extern_modules: Vec<ExternModuleDecl>,
+    pub theorem_ops: Vec<OpId>,
     pub default_init: Option<OpId>,
     pub default_next: Option<OpId>,
     pub default_spec: Option<OpId>,
@@ -673,4 +991,19 @@ impl CompiledSpec {
     pub fn op(&self, id: OpId) -> &OpDef {
         &self.ops[usize::from(id.0)]
     }
+}
+
+/// Unwraps any chain of [`OpDef::is_inst_wrapper`] forwarding wrappers from `op`
+/// to reach the underlying target operator definition.
+#[must_use]
+pub fn unwrap_inst_wrapper_target(spec: &CompiledSpec, mut op: OpId) -> OpId {
+    let mut steps = 0usize;
+    while steps < 64
+        && spec.op(op).is_inst_wrapper
+        && let OpBody::Expr(HirExpr::OpCall { op: inner_op, .. }) = &spec.op(op).body
+    {
+        op = *inner_op;
+        steps += 1;
+    }
+    op
 }

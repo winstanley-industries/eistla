@@ -20,10 +20,18 @@ impl CompiledSpec {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer {
             buf: Vec::with_capacity(16 * 1024),
+            strip_spans: false,
+            alpha: None,
         };
         w.buf.extend_from_slice(&MAGIC);
         w.write_str(&self.root_module);
         w.write_slice(&self.module_names, Writer::write_string);
+        w.write_slice(&self.module_std_mods, |w, mods| {
+            w.write_slice(mods, Writer::write_string);
+        });
+        w.write_slice(&self.module_visible_user_mods, |w, mods| {
+            w.write_slice(mods, |w, &m| w.write_u16(m));
+        });
         w.write_slice(&self.strings, Writer::write_string);
         w.write_slice(&self.vars, Writer::write_var_decl);
         w.write_slice(&self.constants, Writer::write_const_decl);
@@ -31,6 +39,7 @@ impl CompiledSpec {
         w.write_slice(&self.ops, Writer::write_op_def);
         w.write_slice(&self.assumes, Writer::write_assume_def);
         w.write_slice(&self.extern_modules, Writer::write_extern_module);
+        w.write_slice(&self.theorem_ops, |w, &op| w.write_u16(op.0));
         w.write_opt_op(self.default_init);
         w.write_opt_op(self.default_next);
         w.write_opt_op(self.default_spec);
@@ -50,6 +59,8 @@ impl CompiledSpec {
         assert_eq!(magic, MAGIC, "invalid CompiledSpec binary header");
         let root_module = r.read_string();
         let module_names = r.read_vec(Reader::read_string);
+        let module_std_mods = r.read_vec(|r| r.read_vec(Reader::read_string));
+        let module_visible_user_mods = r.read_vec(|r| r.read_vec(Reader::read_u16));
         let strings = r.read_vec(Reader::read_string);
         let vars = r.read_vec(Reader::read_var_decl);
         let constants = r.read_vec(Reader::read_const_decl);
@@ -57,6 +68,7 @@ impl CompiledSpec {
         let ops = r.read_vec(Reader::read_op_def);
         let assumes = r.read_vec(Reader::read_assume_def);
         let extern_modules = r.read_vec(Reader::read_extern_module);
+        let theorem_ops = r.read_vec(|r| OpId(r.read_u16()));
         let default_init = r.read_opt_op();
         let default_next = r.read_opt_op();
         let default_spec = r.read_opt_op();
@@ -64,6 +76,8 @@ impl CompiledSpec {
         Self {
             root_module,
             module_names,
+            module_std_mods,
+            module_visible_user_mods,
             strings,
             vars,
             constants,
@@ -71,6 +85,7 @@ impl CompiledSpec {
             ops,
             assumes,
             extern_modules,
+            theorem_ops,
             default_init,
             default_next,
             default_spec,
@@ -78,8 +93,38 @@ impl CompiledSpec {
     }
 }
 
+struct AlphaScope {
+    bound: Vec<(LocalId, u16)>,
+    next_id: u16,
+}
+
+impl AlphaScope {
+    const fn new() -> Self {
+        Self {
+            bound: Vec::new(),
+            next_id: 0,
+        }
+    }
+
+    fn bind(&mut self, orig: LocalId) -> u16 {
+        let mapped = self.next_id;
+        self.next_id = self.next_id.checked_add(1).expect("LocalId overflow");
+        self.bound.push((orig, mapped));
+        mapped
+    }
+
+    fn bind_at(&mut self, idx: usize, orig: LocalId) -> u16 {
+        let mapped = self.next_id;
+        self.next_id = self.next_id.checked_add(1).expect("LocalId overflow");
+        self.bound.insert(idx, (orig, mapped));
+        mapped
+    }
+}
+
 struct Writer {
     buf: Vec<u8>,
+    strip_spans: bool,
+    alpha: Option<AlphaScope>,
 }
 
 impl Writer {
@@ -135,6 +180,9 @@ impl Writer {
     }
 
     fn write_span(&mut self, sp: Span) {
+        if self.strip_spans {
+            return;
+        }
         self.write_u16(sp.module.0);
         self.write_u32(sp.start_line);
         self.write_u32(sp.start_col);
@@ -174,6 +222,48 @@ impl Writer {
         });
     }
 
+    fn write_local_ref(&mut self, id: LocalId) {
+        if let Some(a) = &self.alpha {
+            let mapped = a
+                .bound
+                .iter()
+                .rev()
+                .find(|(orig, _)| *orig == id)
+                .map(|(_, m)| *m);
+            if let Some(m) = mapped {
+                self.write_u8(1);
+                self.write_u16(m);
+            } else {
+                self.write_u8(0);
+                self.write_u16(id.0);
+            }
+        } else {
+            self.write_u16(id.0);
+        }
+    }
+
+    fn write_bound_pattern_alpha(&mut self, pat: &BinderPattern) {
+        match pat {
+            BinderPattern::Single(id) => {
+                self.write_u8(0);
+                let mapped = self.alpha.as_mut().expect("alpha scope").bind(*id);
+                self.write_u16(mapped);
+            }
+            BinderPattern::Tuple(ids) => {
+                self.write_u8(1);
+                self.write_usize(ids.len());
+                for id in ids {
+                    let mapped = self.alpha.as_mut().expect("alpha scope").bind(*id);
+                    self.write_u16(mapped);
+                }
+            }
+            BinderPattern::NestedTuple(pats) => {
+                self.write_u8(2);
+                self.write_slice(pats, Self::write_bound_pattern_alpha);
+            }
+        }
+    }
+
     fn write_op_param(&mut self, p: &OpParam) {
         self.write_u16(p.local.0);
         self.write_str(&p.name);
@@ -186,6 +276,22 @@ impl Writer {
         self.write_slice(&d.params, Self::write_op_param);
         self.write_expr(&d.body);
         self.write_span(d.span);
+    }
+
+    fn write_semantic_local_op_body(&mut self, d: &LocalOpDef) {
+        let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+        self.write_usize(d.params.len());
+        for p in &d.params {
+            let mapped = self.alpha.as_mut().expect("alpha scope").bind(p.local);
+            self.write_u16(mapped);
+            self.write_usize(p.arity);
+        }
+        self.write_expr(&d.body);
+        self.alpha
+            .as_mut()
+            .expect("alpha scope")
+            .bound
+            .truncate(saved);
     }
 
     fn write_assume_def(&mut self, a: &AssumeDef) {
@@ -207,8 +313,13 @@ impl Writer {
         self.write_slice(&op.params, Self::write_op_param);
         let flags = u8::from(op.is_recursive)
             | (u8::from(op.overridable) << 1)
-            | (level_to_u8(op.level) << 2);
+            | (level_to_u8(op.level) << 2)
+            | (u8::from(op.is_inst_wrapper) << 4)
+            | (u8::from(op.inst_isolated) << 5)
+            | (u8::from(op.std_inst_isolated) << 6)
+            | (u8::from(op.is_plain_literal) << 7);
         self.write_u8(flags);
+        self.write_u16(op.inst_extra_params);
         self.write_span(op.span);
         match &op.body {
             OpBody::Expr(expr) => {
@@ -236,6 +347,10 @@ impl Writer {
                 self.write_u8(1);
                 self.write_slice(ids, |w, id| w.write_u16(id.0));
             }
+            BinderPattern::NestedTuple(pats) => {
+                self.write_u8(2);
+                self.write_slice(pats, Self::write_binder_pattern);
+            }
         }
     }
 
@@ -256,9 +371,21 @@ impl Writer {
                 w.write_slice(exprs, Self::write_expr);
             }
         });
-        self.write_u16(u.at_local.0);
-        self.write_expr(&u.value);
-        self.write_span(u.span);
+        if self.alpha.is_some() {
+            let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+            let mapped = self.alpha.as_mut().expect("alpha scope").bind(u.at_local);
+            self.write_u16(mapped);
+            self.write_expr(&u.value);
+            self.alpha
+                .as_mut()
+                .expect("alpha scope")
+                .bound
+                .truncate(saved);
+        } else {
+            self.write_u16(u.at_local.0);
+            self.write_expr(&u.value);
+            self.write_span(u.span);
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -287,7 +414,7 @@ impl Writer {
             }
             HirExpr::LocalVar { local, span } => {
                 self.write_u8(5);
-                self.write_u16(local.0);
+                self.write_local_ref(*local);
                 self.write_span(*span);
             }
             HirExpr::Const { cid, op, span } => {
@@ -309,15 +436,30 @@ impl Writer {
             }
             HirExpr::LocalCall { local, args, span } => {
                 self.write_u8(9);
-                self.write_u16(local.0);
+                self.write_local_ref(*local);
                 self.write_slice(args, Self::write_expr);
                 self.write_span(*span);
             }
             HirExpr::Lambda { params, body, span } => {
                 self.write_u8(10);
-                self.write_slice(params, |w, p| w.write_u16(p.0));
-                self.write_expr(body);
-                self.write_span(*span);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_usize(params.len());
+                    for p in params {
+                        let mapped = self.alpha.as_mut().expect("alpha scope").bind(*p);
+                        self.write_u16(mapped);
+                    }
+                    self.write_expr(body);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_slice(params, |w, p| w.write_u16(p.0));
+                    self.write_expr(body);
+                    self.write_span(*span);
+                }
             }
             HirExpr::Not(e, span) => {
                 self.write_u8(11);
@@ -373,11 +515,58 @@ impl Writer {
                 }
                 self.write_span(*span);
             }
-            HirExpr::Let { defs, body, span } => {
+            HirExpr::Let {
+                defs,
+                body,
+                inst_seqs,
+                span,
+            } => {
                 self.write_u8(18);
-                self.write_slice(defs, Self::write_local_op_def);
-                self.write_expr(body);
-                self.write_span(*span);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_usize(defs.len());
+                    let mut i = 0usize;
+                    while i < defs.len() {
+                        let self_or_forward_ref =
+                            defs[i..].iter().any(|d| defs[i].body.uses_local(d.local));
+                        if defs[i].params.is_empty() && !self_or_forward_ref {
+                            self.write_u8(0);
+                            self.write_semantic_local_op_body(&defs[i]);
+                            let mapped = self
+                                .alpha
+                                .as_mut()
+                                .expect("alpha scope")
+                                .bind(defs[i].local);
+                            self.write_u16(mapped);
+                            i += 1;
+                        } else {
+                            self.write_u8(1);
+                            let end = LocalOpDef::mutual_group_end(defs, i);
+                            self.write_usize(end - i);
+                            for d in &defs[i..end] {
+                                let mapped =
+                                    self.alpha.as_mut().expect("alpha scope").bind(d.local);
+                                self.write_u16(mapped);
+                            }
+                            for d in &defs[i..end] {
+                                self.write_semantic_local_op_body(d);
+                            }
+                            i = end;
+                        }
+                    }
+                    self.write_expr(body);
+                    self.write_slice(inst_seqs, |w, &s| w.write_u32(s));
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_slice(defs, Self::write_local_op_def);
+                    self.write_expr(body);
+                    self.write_slice(inst_seqs, |w, &s| w.write_u32(s));
+                    self.write_span(*span);
+                }
             }
             HirExpr::Forall {
                 binders,
@@ -385,9 +574,24 @@ impl Writer {
                 span,
             } => {
                 self.write_u8(19);
-                self.write_slice(binders, Self::write_binder);
-                self.write_expr(body);
-                self.write_span(*span);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_usize(binders.len());
+                    for b in binders {
+                        self.write_expr(&b.set);
+                        self.write_bound_pattern_alpha(&b.pattern);
+                    }
+                    self.write_expr(body);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_slice(binders, Self::write_binder);
+                    self.write_expr(body);
+                    self.write_span(*span);
+                }
             }
             HirExpr::Exists {
                 binders,
@@ -395,15 +599,42 @@ impl Writer {
                 span,
             } => {
                 self.write_u8(20);
-                self.write_slice(binders, Self::write_binder);
-                self.write_expr(body);
-                self.write_span(*span);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_usize(binders.len());
+                    for b in binders {
+                        self.write_expr(&b.set);
+                        self.write_bound_pattern_alpha(&b.pattern);
+                    }
+                    self.write_expr(body);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_slice(binders, Self::write_binder);
+                    self.write_expr(body);
+                    self.write_span(*span);
+                }
             }
             HirExpr::Choose { binder, body, span } => {
                 self.write_u8(21);
-                self.write_binder(binder);
-                self.write_expr(body);
-                self.write_span(*span);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_expr(&binder.set);
+                    self.write_bound_pattern_alpha(&binder.pattern);
+                    self.write_expr(body);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_binder(binder);
+                    self.write_expr(body);
+                    self.write_span(*span);
+                }
             }
             HirExpr::UnaryOp { op, expr, span } => {
                 self.write_u8(22);
@@ -425,9 +656,21 @@ impl Writer {
             }
             HirExpr::SetFilter { binder, pred, span } => {
                 self.write_u8(25);
-                self.write_binder(binder);
-                self.write_expr(pred);
-                self.write_span(*span);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_expr(&binder.set);
+                    self.write_bound_pattern_alpha(&binder.pattern);
+                    self.write_expr(pred);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_binder(binder);
+                    self.write_expr(pred);
+                    self.write_span(*span);
+                }
             }
             HirExpr::SetMap {
                 expr,
@@ -435,9 +678,24 @@ impl Writer {
                 span,
             } => {
                 self.write_u8(26);
-                self.write_expr(expr);
-                self.write_slice(binders, Self::write_binder);
-                self.write_span(*span);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_usize(binders.len());
+                    for b in binders {
+                        self.write_expr(&b.set);
+                        self.write_bound_pattern_alpha(&b.pattern);
+                    }
+                    self.write_expr(expr);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_expr(expr);
+                    self.write_slice(binders, Self::write_binder);
+                    self.write_span(*span);
+                }
             }
             HirExpr::Subset(s, span) => {
                 self.write_u8(27);
@@ -460,9 +718,24 @@ impl Writer {
                 span,
             } => {
                 self.write_u8(30);
-                self.write_slice(binders, Self::write_binder);
-                self.write_expr(body);
-                self.write_span(*span);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_usize(binders.len());
+                    for b in binders {
+                        self.write_expr(&b.set);
+                        self.write_bound_pattern_alpha(&b.pattern);
+                    }
+                    self.write_expr(body);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_slice(binders, Self::write_binder);
+                    self.write_expr(body);
+                    self.write_span(*span);
+                }
             }
             HirExpr::FuncSet {
                 domain,
@@ -579,6 +852,132 @@ impl Writer {
                 self.write_u8(48);
                 self.write_expr(vars);
                 self.write_expr(action);
+                self.write_span(*span);
+            }
+            HirExpr::RecFunc {
+                self_local,
+                binders,
+                body,
+                span,
+            } => {
+                self.write_u8(49);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_usize(binders.len());
+                    for b in binders {
+                        self.write_expr(&b.set);
+                        self.write_bound_pattern_alpha(&b.pattern);
+                    }
+                    let mapped_self = self
+                        .alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bind_at(saved, *self_local);
+                    self.write_u16(mapped_self);
+                    self.write_expr(body);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_u16(self_local.0);
+                    self.write_slice(binders, Self::write_binder);
+                    self.write_expr(body);
+                    self.write_span(*span);
+                }
+            }
+            HirExpr::Real(s, span) => {
+                self.write_u8(50);
+                self.write_u16(s.0);
+                self.write_span(*span);
+            }
+            HirExpr::ActionCompose(a, b, span) => {
+                self.write_u8(51);
+                self.write_expr(a);
+                self.write_expr(b);
+                self.write_span(*span);
+            }
+            HirExpr::WhilePlus(a, b, span) => {
+                self.write_u8(52);
+                self.write_expr(a);
+                self.write_expr(b);
+                self.write_span(*span);
+            }
+            HirExpr::TempForall { vars, body, span } => {
+                self.write_u8(53);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_usize(vars.len());
+                    for v in vars {
+                        let mapped = self.alpha.as_mut().expect("alpha scope").bind(*v);
+                        self.write_u16(mapped);
+                    }
+                    self.write_expr(body);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_slice(vars, |w, v| w.write_u16(v.0));
+                    self.write_expr(body);
+                    self.write_span(*span);
+                }
+            }
+            HirExpr::TempExists { vars, body, span } => {
+                self.write_u8(54);
+                if self.alpha.is_some() {
+                    let saved = self.alpha.as_ref().expect("alpha scope").bound.len();
+                    self.write_usize(vars.len());
+                    for v in vars {
+                        let mapped = self.alpha.as_mut().expect("alpha scope").bind(*v);
+                        self.write_u16(mapped);
+                    }
+                    self.write_expr(body);
+                    self.alpha
+                        .as_mut()
+                        .expect("alpha scope")
+                        .bound
+                        .truncate(saved);
+                } else {
+                    self.write_slice(vars, |w, v| w.write_u16(v.0));
+                    self.write_expr(body);
+                    self.write_span(*span);
+                }
+            }
+            HirExpr::Unbounded(span) => {
+                self.write_u8(55);
+                self.write_span(*span);
+            }
+            HirExpr::EnabledVar {
+                scope_id,
+                slot,
+                unprimed,
+                span,
+            } => {
+                self.write_u8(56);
+                self.write_u32(*scope_id);
+                self.write_u16(*slot);
+                self.write_expr(unprimed);
+                self.write_span(*span);
+            }
+            HirExpr::EnabledScope {
+                scope_id,
+                body,
+                num_vars,
+                span,
+            } => {
+                self.write_u8(57);
+                self.write_u32(*scope_id);
+                self.write_expr(body);
+                self.write_u16(*num_vars);
+                self.write_span(*span);
+            }
+            HirExpr::AngleAction { action, vars, span } => {
+                self.write_u8(58);
+                self.write_expr(action);
+                self.write_expr(vars);
                 self.write_span(*span);
             }
         }
@@ -752,7 +1151,12 @@ impl<'a> Reader<'a> {
         let flags = self.read_u8();
         let is_recursive = (flags & 1) != 0;
         let overridable = (flags & 2) != 0;
-        let level = u8_to_level(flags >> 2);
+        let level = u8_to_level((flags >> 2) & 0x03);
+        let is_inst_wrapper = (flags & 16) != 0;
+        let inst_isolated = (flags & 32) != 0;
+        let std_inst_isolated = (flags & 64) != 0;
+        let is_plain_literal = (flags & 128) != 0;
+        let inst_extra_params = self.read_u16();
         let span = self.read_span();
         let body = match self.read_u8() {
             0 => OpBody::Expr(self.read_expr()),
@@ -770,6 +1174,11 @@ impl<'a> Reader<'a> {
             span,
             body,
             overridable,
+            inst_extra_params,
+            is_inst_wrapper,
+            inst_isolated,
+            std_inst_isolated,
+            is_plain_literal,
         }
     }
 
@@ -777,6 +1186,7 @@ impl<'a> Reader<'a> {
         match self.read_u8() {
             0 => BinderPattern::Single(LocalId(self.read_u16())),
             1 => BinderPattern::Tuple(self.read_vec(|r| LocalId(r.read_u16()))),
+            2 => BinderPattern::NestedTuple(self.read_vec(Self::read_binder_pattern)),
             other => panic!("invalid BinderPattern tag {other}"),
         }
     }
@@ -877,6 +1287,7 @@ impl<'a> Reader<'a> {
             18 => HirExpr::Let {
                 defs: self.read_vec(Self::read_local_op_def),
                 body: Box::new(self.read_expr()),
+                inst_seqs: self.read_vec(Self::read_u32),
                 span: self.read_span(),
             },
             19 => HirExpr::Forall {
@@ -984,6 +1395,51 @@ impl<'a> Reader<'a> {
                 action: Box::new(self.read_expr()),
                 span: self.read_span(),
             },
+            49 => HirExpr::RecFunc {
+                self_local: LocalId(self.read_u16()),
+                binders: self.read_vec(Self::read_binder),
+                body: Box::new(self.read_expr()),
+                span: self.read_span(),
+            },
+            50 => HirExpr::Real(StrId(self.read_u16()), self.read_span()),
+            51 => HirExpr::ActionCompose(
+                Box::new(self.read_expr()),
+                Box::new(self.read_expr()),
+                self.read_span(),
+            ),
+            52 => HirExpr::WhilePlus(
+                Box::new(self.read_expr()),
+                Box::new(self.read_expr()),
+                self.read_span(),
+            ),
+            53 => HirExpr::TempForall {
+                vars: self.read_vec(|r| LocalId(r.read_u16())),
+                body: Box::new(self.read_expr()),
+                span: self.read_span(),
+            },
+            54 => HirExpr::TempExists {
+                vars: self.read_vec(|r| LocalId(r.read_u16())),
+                body: Box::new(self.read_expr()),
+                span: self.read_span(),
+            },
+            55 => HirExpr::Unbounded(self.read_span()),
+            56 => HirExpr::EnabledVar {
+                scope_id: self.read_u32(),
+                slot: self.read_u16(),
+                unprimed: Box::new(self.read_expr()),
+                span: self.read_span(),
+            },
+            57 => HirExpr::EnabledScope {
+                scope_id: self.read_u32(),
+                body: Box::new(self.read_expr()),
+                num_vars: self.read_u16(),
+                span: self.read_span(),
+            },
+            58 => HirExpr::AngleAction {
+                action: Box::new(self.read_expr()),
+                vars: Box::new(self.read_expr()),
+                span: self.read_span(),
+            },
             other => panic!("invalid HirExpr tag {other} in CompiledSpec binary"),
         }
     }
@@ -1013,6 +1469,8 @@ const fn builtin_set_to_u8(b: BuiltinSet) -> u8 {
         BuiltinSet::Nat => 0,
         BuiltinSet::Int => 1,
         BuiltinSet::Str => 2,
+        BuiltinSet::Real => 3,
+        BuiltinSet::Any => 4,
     }
 }
 
@@ -1021,6 +1479,8 @@ fn u8_to_builtin_set(v: u8) -> BuiltinSet {
         0 => BuiltinSet::Nat,
         1 => BuiltinSet::Int,
         2 => BuiltinSet::Str,
+        3 => BuiltinSet::Real,
+        4 => BuiltinSet::Any,
         other => panic!("invalid BuiltinSet tag {other}"),
     }
 }
@@ -1062,6 +1522,7 @@ const fn bin_op_to_u8(op: BinOp) -> u8 {
         BinOp::Concat => 19,
         BinOp::MapTo => 20,
         BinOp::FuncCombine => 21,
+        BinOp::RealDiv => 22,
     }
 }
 
@@ -1089,10 +1550,12 @@ fn u8_to_bin_op(v: u8) -> BinOp {
         19 => BinOp::Concat,
         20 => BinOp::MapTo,
         21 => BinOp::FuncCombine,
+        22 => BinOp::RealDiv,
         other => panic!("invalid BinOp tag {other}"),
     }
 }
 
+#[allow(clippy::too_many_lines)]
 const fn builtin_op_to_u8(op: BuiltinOp) -> u8 {
     match op {
         BuiltinOp::Cardinality => 0,
@@ -1112,9 +1575,130 @@ const fn builtin_op_to_u8(op: BuiltinOp) -> u8 {
         BuiltinOp::SortSeq => 14,
         BuiltinOp::ToString => 15,
         BuiltinOp::Any => 16,
+        BuiltinOp::TLCGet => 17,
+        BuiltinOp::TLCSet => 18,
+        BuiltinOp::JavaTime => 19,
+        BuiltinOp::TLCEval => 20,
+        BuiltinOp::TLCFP => 21,
+        BuiltinOp::TLCDefer => 22,
+        BuiltinOp::IsABag => 23,
+        BuiltinOp::BagToSet => 24,
+        BuiltinOp::SetToBag => 25,
+        BuiltinOp::BagIn => 26,
+        BuiltinOp::BagAdd => 27,
+        BuiltinOp::BagSub => 28,
+        BuiltinOp::BagLeq => 29,
+        BuiltinOp::BagUnion => 30,
+        BuiltinOp::SubBag => 31,
+        BuiltinOp::BagOfAll => 32,
+        BuiltinOp::BagCardinality => 33,
+        BuiltinOp::CopiesIn => 34,
+        BuiltinOp::RandomSubset => 35,
+        BuiltinOp::RandomSetOfSubsets => 36,
+        BuiltinOp::TestRandomSetOfSubsets => 37,
+        BuiltinOp::Warshall => 38,
+        BuiltinOp::Cons => 39,
+        BuiltinOp::SelectInSeq => 40,
+        BuiltinOp::InsertAt => 41,
+        BuiltinOp::Infinity => 42,
+        BuiltinOp::ToolboxTETrace => 43,
+        BuiltinOp::ToolboxTEPosition => 44,
+        BuiltinOp::EmptyBag => 45,
+        BuiltinOp::RTBound => 46,
+        BuiltinOp::RTnow => 47,
+        BuiltinOp::MapThenFoldSet => 48,
+        BuiltinOp::FoldSet => 49,
+        BuiltinOp::Quantify => 50,
+        BuiltinOp::KSubset => 51,
+        BuiltinOp::ChooseUnique => 52,
+        BuiltinOp::FoldBag => 53,
+        BuiltinOp::MapThenFoldBag => 54,
+        BuiltinOp::IsInjective => 55,
+        BuiltinOp::AntiFunction => 56,
+        BuiltinOp::FoldFunction => 57,
+        BuiltinOp::FoldFunctionOnSet => 58,
+        BuiltinOp::SetToSeq => 59,
+        BuiltinOp::SetToSeqs => 60,
+        BuiltinOp::Contains => 61,
+        BuiltinOp::SelectInSubSeq => 62,
+        BuiltinOp::SelectLastInSeq => 63,
+        BuiltinOp::SelectLastInSubSeq => 64,
+        BuiltinOp::RemoveFirst => 65,
+        BuiltinOp::RemoveFirstMatch => 66,
+        BuiltinOp::IsPrefix => 67,
+        BuiltinOp::IsStrictPrefix => 68,
+        BuiltinOp::IsSuffix => 69,
+        BuiltinOp::IsStrictSuffix => 70,
+        BuiltinOp::LongestCommonPrefix => 71,
+        BuiltinOp::FoldSeq => 72,
+        BuiltinOp::FoldLeft => 73,
+        BuiltinOp::FoldRight => 74,
+        BuiltinOp::FoldLeftDomain => 75,
+        BuiltinOp::FoldRightDomain => 76,
+        BuiltinOp::Suffixes => 77,
+        BuiltinOp::AllSubSeqs => 78,
+        BuiltinOp::ReplaceFirstSubSeq => 79,
+        BuiltinOp::ReplaceAllSubSeqs => 80,
+        BuiltinOp::RelationTransitiveClosure => 81,
+        BuiltinOp::BitwiseAnd => 82,
+        BuiltinOp::BitwiseOr => 83,
+        BuiltinOp::BitwiseXor => 84,
+        BuiltinOp::BitwiseNot => 85,
+        BuiltinOp::BitwiseShiftR => 86,
+        BuiltinOp::CombinatoricsChoose => 87,
+        BuiltinOp::DyadicReduce => 88,
+        BuiltinOp::CausalOrder => 89,
+        BuiltinOp::GraphsSimplePath => 90,
+        BuiltinOp::GraphsAreConnectedIn => 91,
+        BuiltinOp::GraphsIsStronglyConnected => 92,
+        BuiltinOp::UndirectedSimplePath => 93,
+        BuiltinOp::UndirectedAreConnectedIn => 94,
+        BuiltinOp::UndirectedConnectedComponents => 95,
+        BuiltinOp::AssertEq => 96,
+        BuiltinOp::AssertError => 97,
+        BuiltinOp::TLCNoOp => 98,
+        BuiltinOp::TLCModelValue => 99,
+        BuiltinOp::TLCGetOrDefault => 100,
+        BuiltinOp::Trace => 101,
+        BuiltinOp::ToTrace => 102,
+        BuiltinOp::CounterExample => 103,
+        BuiltinOp::PickSuccessor => 104,
+        BuiltinOp::TLCCache => 105,
+        BuiltinOp::ToJson => 106,
+        BuiltinOp::ToJsonArray => 107,
+        BuiltinOp::ToJsonObject => 108,
+        BuiltinOp::JsonSerialize => 109,
+        BuiltinOp::JsonDeserialize => 110,
+        BuiltinOp::NdJsonSerialize => 111,
+        BuiltinOp::NdJsonDeserialize => 112,
+        BuiltinOp::ToCBOR => 113,
+        BuiltinOp::FromCBOR => 114,
+        BuiltinOp::CBORSerialize => 115,
+        BuiltinOp::CBORDeserialize => 116,
+        BuiltinOp::IOSerialize => 117,
+        BuiltinOp::IODeserialize => 118,
+        BuiltinOp::Serialize => 119,
+        BuiltinOp::Deserialize => 120,
+        BuiltinOp::IOExec => 121,
+        BuiltinOp::IOEnvExec => 122,
+        BuiltinOp::IOExecTemplate => 123,
+        BuiltinOp::IOEnvExecTemplate => 124,
+        BuiltinOp::IOEnv => 125,
+        BuiltinOp::Atoi => 126,
+        BuiltinOp::CSVWrite => 127,
+        BuiltinOp::CSVWriteRecord => 128,
+        BuiltinOp::CSVRead => 129,
+        BuiltinOp::CSVRecords => 130,
+        BuiltinOp::SVGElemToString => 131,
+        BuiltinOp::NodeOfRingNetwork => 132,
+        BuiltinOp::NodesOfDirectedMultiGraph => 133,
+        BuiltinOp::PointOnLine => 134,
+        BuiltinOp::DotDiGraph => 135,
+        BuiltinOp::ChiSquare => 136,
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn u8_to_builtin_op(v: u8) -> BuiltinOp {
     match v {
         0 => BuiltinOp::Cardinality,
@@ -1134,7 +1718,290 @@ fn u8_to_builtin_op(v: u8) -> BuiltinOp {
         14 => BuiltinOp::SortSeq,
         15 => BuiltinOp::ToString,
         16 => BuiltinOp::Any,
+        17 => BuiltinOp::TLCGet,
+        18 => BuiltinOp::TLCSet,
+        19 => BuiltinOp::JavaTime,
+        20 => BuiltinOp::TLCEval,
+        21 => BuiltinOp::TLCFP,
+        22 => BuiltinOp::TLCDefer,
+        23 => BuiltinOp::IsABag,
+        24 => BuiltinOp::BagToSet,
+        25 => BuiltinOp::SetToBag,
+        26 => BuiltinOp::BagIn,
+        27 => BuiltinOp::BagAdd,
+        28 => BuiltinOp::BagSub,
+        29 => BuiltinOp::BagLeq,
+        30 => BuiltinOp::BagUnion,
+        31 => BuiltinOp::SubBag,
+        32 => BuiltinOp::BagOfAll,
+        33 => BuiltinOp::BagCardinality,
+        34 => BuiltinOp::CopiesIn,
+        35 => BuiltinOp::RandomSubset,
+        36 => BuiltinOp::RandomSetOfSubsets,
+        37 => BuiltinOp::TestRandomSetOfSubsets,
+        38 => BuiltinOp::Warshall,
+        39 => BuiltinOp::Cons,
+        40 => BuiltinOp::SelectInSeq,
+        41 => BuiltinOp::InsertAt,
+        42 => BuiltinOp::Infinity,
+        43 => BuiltinOp::ToolboxTETrace,
+        44 => BuiltinOp::ToolboxTEPosition,
+        45 => BuiltinOp::EmptyBag,
+        46 => BuiltinOp::RTBound,
+        47 => BuiltinOp::RTnow,
+        48 => BuiltinOp::MapThenFoldSet,
+        49 => BuiltinOp::FoldSet,
+        50 => BuiltinOp::Quantify,
+        51 => BuiltinOp::KSubset,
+        52 => BuiltinOp::ChooseUnique,
+        53 => BuiltinOp::FoldBag,
+        54 => BuiltinOp::MapThenFoldBag,
+        55 => BuiltinOp::IsInjective,
+        56 => BuiltinOp::AntiFunction,
+        57 => BuiltinOp::FoldFunction,
+        58 => BuiltinOp::FoldFunctionOnSet,
+        59 => BuiltinOp::SetToSeq,
+        60 => BuiltinOp::SetToSeqs,
+        61 => BuiltinOp::Contains,
+        62 => BuiltinOp::SelectInSubSeq,
+        63 => BuiltinOp::SelectLastInSeq,
+        64 => BuiltinOp::SelectLastInSubSeq,
+        65 => BuiltinOp::RemoveFirst,
+        66 => BuiltinOp::RemoveFirstMatch,
+        67 => BuiltinOp::IsPrefix,
+        68 => BuiltinOp::IsStrictPrefix,
+        69 => BuiltinOp::IsSuffix,
+        70 => BuiltinOp::IsStrictSuffix,
+        71 => BuiltinOp::LongestCommonPrefix,
+        72 => BuiltinOp::FoldSeq,
+        73 => BuiltinOp::FoldLeft,
+        74 => BuiltinOp::FoldRight,
+        75 => BuiltinOp::FoldLeftDomain,
+        76 => BuiltinOp::FoldRightDomain,
+        77 => BuiltinOp::Suffixes,
+        78 => BuiltinOp::AllSubSeqs,
+        79 => BuiltinOp::ReplaceFirstSubSeq,
+        80 => BuiltinOp::ReplaceAllSubSeqs,
+        81 => BuiltinOp::RelationTransitiveClosure,
+        82 => BuiltinOp::BitwiseAnd,
+        83 => BuiltinOp::BitwiseOr,
+        84 => BuiltinOp::BitwiseXor,
+        85 => BuiltinOp::BitwiseNot,
+        86 => BuiltinOp::BitwiseShiftR,
+        87 => BuiltinOp::CombinatoricsChoose,
+        88 => BuiltinOp::DyadicReduce,
+        89 => BuiltinOp::CausalOrder,
+        90 => BuiltinOp::GraphsSimplePath,
+        91 => BuiltinOp::GraphsAreConnectedIn,
+        92 => BuiltinOp::GraphsIsStronglyConnected,
+        93 => BuiltinOp::UndirectedSimplePath,
+        94 => BuiltinOp::UndirectedAreConnectedIn,
+        95 => BuiltinOp::UndirectedConnectedComponents,
+        96 => BuiltinOp::AssertEq,
+        97 => BuiltinOp::AssertError,
+        98 => BuiltinOp::TLCNoOp,
+        99 => BuiltinOp::TLCModelValue,
+        100 => BuiltinOp::TLCGetOrDefault,
+        101 => BuiltinOp::Trace,
+        102 => BuiltinOp::ToTrace,
+        103 => BuiltinOp::CounterExample,
+        104 => BuiltinOp::PickSuccessor,
+        105 => BuiltinOp::TLCCache,
+        106 => BuiltinOp::ToJson,
+        107 => BuiltinOp::ToJsonArray,
+        108 => BuiltinOp::ToJsonObject,
+        109 => BuiltinOp::JsonSerialize,
+        110 => BuiltinOp::JsonDeserialize,
+        111 => BuiltinOp::NdJsonSerialize,
+        112 => BuiltinOp::NdJsonDeserialize,
+        113 => BuiltinOp::ToCBOR,
+        114 => BuiltinOp::FromCBOR,
+        115 => BuiltinOp::CBORSerialize,
+        116 => BuiltinOp::CBORDeserialize,
+        117 => BuiltinOp::IOSerialize,
+        118 => BuiltinOp::IODeserialize,
+        119 => BuiltinOp::Serialize,
+        120 => BuiltinOp::Deserialize,
+        121 => BuiltinOp::IOExec,
+        122 => BuiltinOp::IOEnvExec,
+        123 => BuiltinOp::IOExecTemplate,
+        124 => BuiltinOp::IOEnvExecTemplate,
+        125 => BuiltinOp::IOEnv,
+        126 => BuiltinOp::Atoi,
+        127 => BuiltinOp::CSVWrite,
+        128 => BuiltinOp::CSVWriteRecord,
+        129 => BuiltinOp::CSVRead,
+        130 => BuiltinOp::CSVRecords,
+        131 => BuiltinOp::SVGElemToString,
+        132 => BuiltinOp::NodeOfRingNetwork,
+        133 => BuiltinOp::NodesOfDirectedMultiGraph,
+        134 => BuiltinOp::PointOnLine,
+        135 => BuiltinOp::DotDiGraph,
+        136 => BuiltinOp::ChiSquare,
         other => panic!("invalid BuiltinOp tag {other}"),
+    }
+}
+
+impl HirExpr {
+    /// Encodes a single [`HirExpr`] into the deterministic binary representation.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer {
+            buf: Vec::with_capacity(256),
+            strip_spans: false,
+            alpha: None,
+        };
+        w.write_expr(self);
+        w.buf
+    }
+
+    /// Encodes a single [`HirExpr`] ignoring source [`Span`] locations and alpha-renaming
+    /// locally bound [`LocalId`]s for semantic comparison.
+    #[must_use]
+    pub fn to_semantic_bytes(&self) -> Vec<u8> {
+        let mut w = Writer {
+            buf: Vec::with_capacity(256),
+            strip_spans: true,
+            alpha: Some(AlphaScope::new()),
+        };
+        w.write_expr(self);
+        w.buf
+    }
+
+    /// Decodes a [`HirExpr`] encoded by [`HirExpr::to_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` is malformed or has trailing bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut r = Reader { bytes, pos: 0 };
+        let expr = r.read_expr();
+        assert_eq!(r.pos, bytes.len(), "trailing bytes in HirExpr binary");
+        expr
+    }
+}
+
+impl BinderPattern {
+    /// Encodes a [`BinderPattern`] into the deterministic binary representation.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer {
+            buf: Vec::with_capacity(32),
+            strip_spans: false,
+            alpha: None,
+        };
+        w.write_binder_pattern(self);
+        w.buf
+    }
+
+    /// Encodes a [`BinderPattern`] ignoring source [`Span`] locations for semantic comparison.
+    #[must_use]
+    pub fn to_semantic_bytes(&self) -> Vec<u8> {
+        let mut w = Writer {
+            buf: Vec::with_capacity(32),
+            strip_spans: true,
+            alpha: None,
+        };
+        w.write_binder_pattern(self);
+        w.buf
+    }
+
+    /// Decodes a [`BinderPattern`] encoded by [`BinderPattern::to_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` is malformed or has trailing bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut r = Reader { bytes, pos: 0 };
+        let pat = r.read_binder_pattern();
+        assert_eq!(r.pos, bytes.len(), "trailing bytes in BinderPattern binary");
+        pat
+    }
+}
+
+impl Binder {
+    /// Encodes a [`Binder`] into the deterministic binary representation.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer {
+            buf: Vec::with_capacity(64),
+            strip_spans: false,
+            alpha: None,
+        };
+        w.write_binder(self);
+        w.buf
+    }
+
+    /// Encodes a [`Binder`] ignoring source [`Span`] locations and alpha-renaming
+    /// locally bound [`LocalId`]s inside its domain set for semantic comparison.
+    #[must_use]
+    pub fn to_semantic_bytes(&self) -> Vec<u8> {
+        let mut w = Writer {
+            buf: Vec::with_capacity(64),
+            strip_spans: true,
+            alpha: Some(AlphaScope::new()),
+        };
+        w.write_binder_pattern(&self.pattern);
+        w.write_expr(&self.set);
+        w.buf
+    }
+
+    /// Decodes a [`Binder`] encoded by [`Binder::to_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` is malformed or has trailing bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut r = Reader { bytes, pos: 0 };
+        let b = r.read_binder();
+        assert_eq!(r.pos, bytes.len(), "trailing bytes in Binder binary");
+        b
+    }
+}
+
+impl LocalOpDef {
+    /// Encodes a [`LocalOpDef`] into the deterministic binary representation.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer {
+            buf: Vec::with_capacity(128),
+            strip_spans: false,
+            alpha: None,
+        };
+        w.write_local_op_def(self);
+        w.buf
+    }
+
+    /// Encodes a [`LocalOpDef`] ignoring source [`Span`], names, and alpha-renaming
+    /// locally bound [`LocalId`]s for semantic comparison.
+    #[must_use]
+    pub fn to_semantic_bytes(&self) -> Vec<u8> {
+        let mut alpha = AlphaScope::new();
+        let mapped_self = alpha.bind(self.local);
+        let mut w = Writer {
+            buf: Vec::with_capacity(128),
+            strip_spans: true,
+            alpha: Some(alpha),
+        };
+        w.write_u16(mapped_self);
+        w.write_semantic_local_op_body(self);
+        w.buf
+    }
+
+    /// Decodes a [`LocalOpDef`] encoded by [`LocalOpDef::to_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` is malformed or has trailing bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut r = Reader { bytes, pos: 0 };
+        let def = r.read_local_op_def();
+        assert_eq!(r.pos, bytes.len(), "trailing bytes in LocalOpDef binary");
+        def
     }
 }
 
@@ -1259,6 +2126,7 @@ mod tests {
                     local: LocalId(7),
                     span: sp(20),
                 }),
+                inst_seqs: vec![0, 2],
                 span: sp(20),
             },
             HirExpr::Forall {
@@ -1301,7 +2169,7 @@ mod tests {
             HirExpr::BigUnion(Box::new(HirExpr::SetEnum(vec![], sp(29))), sp(29)),
             HirExpr::Cross(vec![HirExpr::BuiltinSet(BuiltinSet::Str)], sp(30)),
             HirExpr::FuncCtor {
-                binders: vec![b_single],
+                binders: vec![b_single.clone()],
                 body: Box::new(HirExpr::Int(4)),
                 span: sp(31),
             },
@@ -1376,6 +2244,49 @@ mod tests {
                 action: Box::new(HirExpr::Bool(true)),
                 span: sp(49),
             },
+            HirExpr::RecFunc {
+                self_local: LocalId(0),
+                binders: vec![b_single.clone()],
+                body: Box::new(HirExpr::FuncApp {
+                    func: Box::new(HirExpr::LocalVar {
+                        local: LocalId(0),
+                        span: sp(50),
+                    }),
+                    args: vec![HirExpr::LocalVar {
+                        local: LocalId(1),
+                        span: sp(50),
+                    }],
+                    span: sp(50),
+                }),
+                span: sp(50),
+            },
+            HirExpr::Real(StrId(4), sp(51)),
+            HirExpr::ActionCompose(
+                Box::new(HirExpr::Bool(true)),
+                Box::new(HirExpr::Bool(false)),
+                sp(52),
+            ),
+            HirExpr::WhilePlus(
+                Box::new(HirExpr::Bool(true)),
+                Box::new(HirExpr::Bool(false)),
+                sp(53),
+            ),
+            HirExpr::TempForall {
+                vars: vec![LocalId(0), LocalId(1)],
+                body: Box::new(HirExpr::Always(Box::new(HirExpr::Bool(true)), sp(54))),
+                span: sp(54),
+            },
+            HirExpr::TempExists {
+                vars: vec![LocalId(2)],
+                body: Box::new(HirExpr::Eventually(Box::new(HirExpr::Bool(true)), sp(55))),
+                span: sp(55),
+            },
+            HirExpr::Unbounded(sp(56)),
+            HirExpr::AngleAction {
+                action: Box::new(HirExpr::Bool(false)),
+                vars: Box::new(HirExpr::Int(0)),
+                span: sp(57),
+            },
         ];
 
         let mut ops: Vec<OpDef> = all_exprs
@@ -1396,6 +2307,11 @@ mod tests {
                 span: sp(u32::try_from(i).unwrap()),
                 body: OpBody::Expr(e),
                 overridable: i % 3 == 0,
+                inst_extra_params: u16::try_from(i % 3).unwrap(),
+                is_inst_wrapper: i % 4 == 0,
+                inst_isolated: i % 5 == 0,
+                std_inst_isolated: i % 6 == 0,
+                is_plain_literal: i % 7 == 0,
             })
             .collect();
         let next_id = u16::try_from(ops.len()).unwrap();
@@ -1409,6 +2325,11 @@ mod tests {
             span: sp(1),
             body: OpBody::Constant(ConstId(0)),
             overridable: true,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
         });
         ops.push(OpDef {
             id: OpId(next_id + 1),
@@ -1420,11 +2341,18 @@ mod tests {
             span: sp(2),
             body: OpBody::Extern(ExternId(0)),
             overridable: false,
+            inst_extra_params: 0,
+            is_inst_wrapper: false,
+            inst_isolated: false,
+            std_inst_isolated: false,
+            is_plain_literal: false,
         });
 
         let spec = CompiledSpec {
             root_module: "CodecRoot".to_owned(),
             module_names: vec!["CodecRoot".to_owned(), "SubMod".to_owned()],
+            module_std_mods: vec![vec!["Integers".to_owned()], Vec::new()],
+            module_visible_user_mods: vec![vec![0, 1], vec![1]],
             strings: vec!["s0".to_owned(), "s1".to_owned()],
             vars: vec![VarDecl {
                 id: VarId(0),
@@ -1455,6 +2383,7 @@ mod tests {
                 module_name: "TraceData".to_owned(),
                 symbols: vec![(ExternId(0), OpId(next_id + 1), "Ext".to_owned())],
             }],
+            theorem_ops: Vec::new(),
             default_init: Some(OpId(0)),
             default_next: Some(OpId(1)),
             default_spec: None,
@@ -1473,5 +2402,452 @@ mod tests {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(std::panic::catch_unwind(|| CompiledSpec::from_bytes(&trailing)).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn round_trip_m2_1_tags_preserve_exact_bytes() {
+        let sp = |n: u32| Span::new(ModuleId(0), n, 1, n, 2);
+        let builtins = [
+            BuiltinOp::JavaTime,
+            BuiltinOp::TLCEval,
+            BuiltinOp::TLCFP,
+            BuiltinOp::TLCDefer,
+            BuiltinOp::IsABag,
+            BuiltinOp::BagToSet,
+            BuiltinOp::SetToBag,
+            BuiltinOp::BagIn,
+            BuiltinOp::BagAdd,
+            BuiltinOp::BagSub,
+            BuiltinOp::BagLeq,
+            BuiltinOp::BagUnion,
+            BuiltinOp::SubBag,
+            BuiltinOp::BagOfAll,
+            BuiltinOp::BagCardinality,
+            BuiltinOp::CopiesIn,
+            BuiltinOp::RandomSubset,
+            BuiltinOp::RandomSetOfSubsets,
+            BuiltinOp::TestRandomSetOfSubsets,
+            BuiltinOp::Warshall,
+            BuiltinOp::Cons,
+            BuiltinOp::SelectInSeq,
+            BuiltinOp::InsertAt,
+            BuiltinOp::Infinity,
+            BuiltinOp::ToolboxTETrace,
+            BuiltinOp::ToolboxTEPosition,
+            BuiltinOp::EmptyBag,
+            BuiltinOp::RTBound,
+            BuiltinOp::RTnow,
+        ];
+        let mut ops: Vec<OpDef> = builtins
+            .into_iter()
+            .enumerate()
+            .map(|(i, op)| OpDef {
+                id: OpId(u16::try_from(i).unwrap()),
+                name: format!("B{i}"),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::Constant,
+                span: sp(u32::try_from(i).unwrap()),
+                body: OpBody::Expr(HirExpr::Builtin {
+                    op,
+                    args: vec![HirExpr::Int(1)],
+                    span: sp(1),
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            })
+            .collect();
+        let extra = [
+            HirExpr::BuiltinSet(BuiltinSet::Real),
+            HirExpr::BuiltinSet(BuiltinSet::Any),
+            HirExpr::BinOp {
+                op: BinOp::RealDiv,
+                lhs: Box::new(HirExpr::Int(1)),
+                rhs: Box::new(HirExpr::Int(2)),
+                span: sp(99),
+            },
+        ];
+        for (j, expr) in extra.into_iter().enumerate() {
+            let id = u16::try_from(ops.len()).unwrap();
+            ops.push(OpDef {
+                id: OpId(id),
+                name: format!("E{j}"),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::Constant,
+                span: sp(100),
+                body: OpBody::Expr(expr),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            });
+        }
+        let spec = CompiledSpec {
+            root_module: "M21Codec".to_owned(),
+            module_names: vec!["M21Codec".to_owned()],
+            module_std_mods: vec![vec!["TLC".to_owned(), "Reals".to_owned()]],
+            module_visible_user_mods: vec![vec![0]],
+            strings: Vec::new(),
+            vars: Vec::new(),
+            constants: Vec::new(),
+            declared_atoms: Vec::new(),
+            ops,
+            assumes: Vec::new(),
+            extern_modules: Vec::new(),
+            theorem_ops: Vec::new(),
+            default_init: None,
+            default_next: None,
+            default_spec: None,
+        };
+        let bytes = spec.to_bytes();
+        let decoded = CompiledSpec::from_bytes(&bytes);
+        assert_eq!(decoded, spec);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn round_trip_m2_2_1_tags_preserve_exact_bytes() {
+        let sp = |n: u32| Span::new(ModuleId(0), n, 1, n, 2);
+        let builtins = [
+            (48u8, BuiltinOp::MapThenFoldSet),
+            (49, BuiltinOp::FoldSet),
+            (50, BuiltinOp::Quantify),
+            (51, BuiltinOp::KSubset),
+            (52, BuiltinOp::ChooseUnique),
+            (53, BuiltinOp::FoldBag),
+            (54, BuiltinOp::MapThenFoldBag),
+            (55, BuiltinOp::IsInjective),
+            (56, BuiltinOp::AntiFunction),
+            (57, BuiltinOp::FoldFunction),
+            (58, BuiltinOp::FoldFunctionOnSet),
+            (59, BuiltinOp::SetToSeq),
+            (60, BuiltinOp::SetToSeqs),
+            (61, BuiltinOp::Contains),
+            (62, BuiltinOp::SelectInSubSeq),
+            (63, BuiltinOp::SelectLastInSeq),
+            (64, BuiltinOp::SelectLastInSubSeq),
+            (65, BuiltinOp::RemoveFirst),
+            (66, BuiltinOp::RemoveFirstMatch),
+            (67, BuiltinOp::IsPrefix),
+            (68, BuiltinOp::IsStrictPrefix),
+            (69, BuiltinOp::IsSuffix),
+            (70, BuiltinOp::IsStrictSuffix),
+            (71, BuiltinOp::LongestCommonPrefix),
+            (72, BuiltinOp::FoldSeq),
+            (73, BuiltinOp::FoldLeft),
+            (74, BuiltinOp::FoldRight),
+            (75, BuiltinOp::FoldLeftDomain),
+            (76, BuiltinOp::FoldRightDomain),
+            (77, BuiltinOp::Suffixes),
+            (78, BuiltinOp::AllSubSeqs),
+            (79, BuiltinOp::ReplaceFirstSubSeq),
+            (80, BuiltinOp::ReplaceAllSubSeqs),
+            (81, BuiltinOp::RelationTransitiveClosure),
+            (82, BuiltinOp::BitwiseAnd),
+            (83, BuiltinOp::BitwiseOr),
+            (84, BuiltinOp::BitwiseXor),
+            (85, BuiltinOp::BitwiseNot),
+            (86, BuiltinOp::BitwiseShiftR),
+            (87, BuiltinOp::CombinatoricsChoose),
+            (88, BuiltinOp::DyadicReduce),
+            (89, BuiltinOp::CausalOrder),
+            (90, BuiltinOp::GraphsSimplePath),
+            (91, BuiltinOp::GraphsAreConnectedIn),
+            (92, BuiltinOp::GraphsIsStronglyConnected),
+            (93, BuiltinOp::UndirectedSimplePath),
+            (94, BuiltinOp::UndirectedAreConnectedIn),
+            (95, BuiltinOp::UndirectedConnectedComponents),
+        ];
+        for &(tag, op) in &builtins {
+            assert_eq!(builtin_op_to_u8(op), tag);
+            assert_eq!(u8_to_builtin_op(tag), op);
+        }
+        assert_eq!(builtin_op_to_u8(BuiltinOp::Cardinality), 0);
+        assert_eq!(builtin_op_to_u8(BuiltinOp::RTnow), 47);
+        let ops: Vec<OpDef> = builtins
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, op))| OpDef {
+                id: OpId(u16::try_from(i).unwrap()),
+                name: format!("M221_{i}"),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::Constant,
+                span: sp(u32::try_from(i).unwrap()),
+                body: OpBody::Expr(HirExpr::Builtin {
+                    op,
+                    args: vec![HirExpr::Int(1)],
+                    span: sp(1),
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            })
+            .collect();
+        let spec = CompiledSpec {
+            root_module: "M221Codec".to_owned(),
+            module_names: vec!["M221Codec".to_owned()],
+            module_std_mods: vec![Vec::new()],
+            module_visible_user_mods: vec![vec![0]],
+            strings: Vec::new(),
+            vars: Vec::new(),
+            constants: Vec::new(),
+            declared_atoms: Vec::new(),
+            ops,
+            assumes: Vec::new(),
+            extern_modules: Vec::new(),
+            theorem_ops: Vec::new(),
+            default_init: None,
+            default_next: None,
+            default_spec: None,
+        };
+        let bytes = spec.to_bytes();
+        let decoded = CompiledSpec::from_bytes(&bytes);
+        assert_eq!(decoded, spec);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn round_trip_m2_2_2_tags_preserve_exact_bytes() {
+        let sp = |n: u32| Span::new(ModuleId(0), n, 1, n, 2);
+        let builtins = [
+            (96u8, BuiltinOp::AssertEq),
+            (97, BuiltinOp::AssertError),
+            (98, BuiltinOp::TLCNoOp),
+            (99, BuiltinOp::TLCModelValue),
+            (100, BuiltinOp::TLCGetOrDefault),
+            (101, BuiltinOp::Trace),
+            (102, BuiltinOp::ToTrace),
+            (103, BuiltinOp::CounterExample),
+            (104, BuiltinOp::PickSuccessor),
+            (105, BuiltinOp::TLCCache),
+            (106, BuiltinOp::ToJson),
+            (107, BuiltinOp::ToJsonArray),
+            (108, BuiltinOp::ToJsonObject),
+            (109, BuiltinOp::JsonSerialize),
+            (110, BuiltinOp::JsonDeserialize),
+            (111, BuiltinOp::NdJsonSerialize),
+            (112, BuiltinOp::NdJsonDeserialize),
+            (113, BuiltinOp::ToCBOR),
+            (114, BuiltinOp::FromCBOR),
+            (115, BuiltinOp::CBORSerialize),
+            (116, BuiltinOp::CBORDeserialize),
+            (117, BuiltinOp::IOSerialize),
+            (118, BuiltinOp::IODeserialize),
+            (119, BuiltinOp::Serialize),
+            (120, BuiltinOp::Deserialize),
+            (121, BuiltinOp::IOExec),
+            (122, BuiltinOp::IOEnvExec),
+            (123, BuiltinOp::IOExecTemplate),
+            (124, BuiltinOp::IOEnvExecTemplate),
+            (125, BuiltinOp::IOEnv),
+            (126, BuiltinOp::Atoi),
+            (127, BuiltinOp::CSVWrite),
+            (128, BuiltinOp::CSVWriteRecord),
+            (129, BuiltinOp::CSVRead),
+            (130, BuiltinOp::CSVRecords),
+            (131, BuiltinOp::SVGElemToString),
+            (132, BuiltinOp::NodeOfRingNetwork),
+            (133, BuiltinOp::NodesOfDirectedMultiGraph),
+            (134, BuiltinOp::PointOnLine),
+            (135, BuiltinOp::DotDiGraph),
+            (136, BuiltinOp::ChiSquare),
+        ];
+        for &(tag, op) in &builtins {
+            assert_eq!(builtin_op_to_u8(op), tag);
+            assert_eq!(u8_to_builtin_op(tag), op);
+        }
+        assert_eq!(builtin_op_to_u8(BuiltinOp::Cardinality), 0);
+        assert_eq!(builtin_op_to_u8(BuiltinOp::RTnow), 47);
+        assert_eq!(
+            builtin_op_to_u8(BuiltinOp::UndirectedConnectedComponents),
+            95
+        );
+        let ops: Vec<OpDef> = builtins
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, op))| OpDef {
+                id: OpId(u16::try_from(i).unwrap()),
+                name: format!("M222_{i}"),
+                module: ModuleId(0),
+                params: Vec::new(),
+                is_recursive: false,
+                level: OpLevel::Constant,
+                span: sp(u32::try_from(i).unwrap()),
+                body: OpBody::Expr(HirExpr::Builtin {
+                    op,
+                    args: vec![HirExpr::Int(1)],
+                    span: sp(1),
+                }),
+                overridable: false,
+                inst_extra_params: 0,
+                is_inst_wrapper: false,
+                inst_isolated: false,
+                std_inst_isolated: false,
+                is_plain_literal: false,
+            })
+            .collect();
+        let spec = CompiledSpec {
+            root_module: "M222Codec".to_owned(),
+            module_names: vec!["M222Codec".to_owned()],
+            module_std_mods: vec![Vec::new()],
+            module_visible_user_mods: vec![vec![0]],
+            strings: Vec::new(),
+            vars: Vec::new(),
+            constants: Vec::new(),
+            declared_atoms: Vec::new(),
+            ops,
+            assumes: Vec::new(),
+            extern_modules: Vec::new(),
+            theorem_ops: Vec::new(),
+            default_init: None,
+            default_next: None,
+            default_spec: None,
+        };
+        let bytes = spec.to_bytes();
+        let decoded = CompiledSpec::from_bytes(&bytes);
+        assert_eq!(decoded, spec);
+    }
+
+    #[test]
+    fn nested_tuple_binder_pattern_roundtrip() {
+        let pat = BinderPattern::NestedTuple(vec![
+            BinderPattern::Single(LocalId(0)),
+            BinderPattern::NestedTuple(vec![
+                BinderPattern::Single(LocalId(1)),
+                BinderPattern::Tuple(vec![LocalId(2), LocalId(3)]),
+            ]),
+        ]);
+        let bytes = pat.to_bytes();
+        let decoded = BinderPattern::from_bytes(&bytes);
+        assert_eq!(decoded, pat);
+        assert!(crate::hir::pattern_binds_local(&decoded, LocalId(2)));
+        assert!(!crate::hir::pattern_binds_local(&decoded, LocalId(99)));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f6_iter17e_semantic_bytes_alpha_normalizes_bound_locals() {
+        let sp_a = Span {
+            module: ModuleId(0),
+            start_line: 3,
+            start_col: 1,
+            end_line: 3,
+            end_col: 20,
+        };
+        let sp_b = Span {
+            module: ModuleId(0),
+            start_line: 99,
+            start_col: 5,
+            end_line: 99,
+            end_col: 25,
+        };
+        // Bound Locals: \A p \in 1..5 : LET v == p IN p + v  vs  \A q \in 1..5 : LET w == q IN q + w
+        let mk_bound = |outer: LocalId, inner: LocalId, name: &str, span: Span| HirExpr::Forall {
+            binders: vec![Binder {
+                pattern: BinderPattern::Single(outer),
+                set: Box::new(HirExpr::BinOp {
+                    op: BinOp::Range,
+                    lhs: Box::new(HirExpr::Int(1)),
+                    rhs: Box::new(HirExpr::Int(5)),
+                    span,
+                }),
+                span,
+            }],
+            body: Box::new(HirExpr::Let {
+                defs: vec![LocalOpDef {
+                    local: inner,
+                    name: name.to_owned(),
+                    params: vec![],
+                    body: HirExpr::LocalVar { local: outer, span },
+                    span,
+                }],
+                body: Box::new(HirExpr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(HirExpr::LocalVar { local: outer, span }),
+                    rhs: Box::new(HirExpr::LocalVar { local: inner, span }),
+                    span,
+                }),
+                inst_seqs: vec![],
+                span,
+            }),
+            span,
+        };
+        let e1 = mk_bound(LocalId(0), LocalId(1), "v", sp_a);
+        let e2 = mk_bound(LocalId(4), LocalId(9), "w", sp_b);
+        assert_eq!(e1.to_semantic_bytes(), e2.to_semantic_bytes());
+        assert_ne!(e1.to_bytes(), e2.to_bytes());
+
+        // Non-commutative free Locals: k - m vs m - k must remain distinct.
+        let free_km = HirExpr::BinOp {
+            op: BinOp::Sub,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(0),
+                span: sp_a,
+            }),
+            rhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(1),
+                span: sp_a,
+            }),
+            span: sp_a,
+        };
+        let free_mk = HirExpr::BinOp {
+            op: BinOp::Sub,
+            lhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(1),
+                span: sp_a,
+            }),
+            rhs: Box::new(HirExpr::LocalVar {
+                local: LocalId(0),
+                span: sp_a,
+            }),
+            span: sp_a,
+        };
+        assert_ne!(free_km.to_semantic_bytes(), free_mk.to_semantic_bytes());
+
+        // LocalOpDef ignores op/param names and alpha-renumbers param IDs.
+        let op1 = LocalOpDef {
+            local: LocalId(2),
+            name: "L".to_owned(),
+            params: vec![OpParam {
+                local: LocalId(3),
+                name: "a".to_owned(),
+                arity: 0,
+            }],
+            body: HirExpr::LocalVar {
+                local: LocalId(3),
+                span: sp_a,
+            },
+            span: sp_a,
+        };
+        let op2 = LocalOpDef {
+            local: LocalId(7),
+            name: "M".to_owned(),
+            params: vec![OpParam {
+                local: LocalId(8),
+                name: "b".to_owned(),
+                arity: 0,
+            }],
+            body: HirExpr::LocalVar {
+                local: LocalId(8),
+                span: sp_b,
+            },
+            span: sp_b,
+        };
+        assert_eq!(op1.to_semantic_bytes(), op2.to_semantic_bytes());
     }
 }

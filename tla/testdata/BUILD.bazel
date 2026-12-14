@@ -198,6 +198,146 @@ tla_spec_binary(
     spec = "AssumeMissingInvBad.tla",
 )
 
+tla_spec_binary(
+    name = "cfg_parity_checker",
+    testonly = True,
+    modules = [
+        "CfgParityBase.tla",
+        "CfgParityMid.tla",
+        "CfgParitySub.tla",
+    ],
+    spec = "CfgParity.tla",
+)
+
+tla_spec_binary(
+    name = "m12_parity_checker",
+    testonly = True,
+    modules = [
+        "M12ParitySub.tla",
+    ],
+    spec = "M12Parity.tla",
+)
+
+tla_spec_binary(
+    name = "m12_std_override_parity_checker",
+    testonly = True,
+    modules = [
+        "M12ParitySub.tla",
+    ],
+    spec = "M12OverrideParity.tla",
+)
+
+tla_spec_binary(
+    name = "m13_parity_checker",
+    testonly = True,
+    modules = [
+        "M13ParitySub.tla",
+    ],
+    spec = "M13Parity.tla",
+)
+
+tla_spec_binary(
+    name = "m13_zero_var_assume_checker",
+    testonly = True,
+    spec = "M13ZeroVarAssume.tla",
+)
+
+tla_spec_binary(
+    name = "m13_bad_tuple_mismatch_checker",
+    testonly = True,
+    spec = "M13BadTupleMismatch.tla",
+)
+
+tla_spec_binary(
+    name = "m13_iter2_prec_tlcset_checker",
+    testonly = True,
+    spec = "M13Iter2PrecAndTlcSet.tla",
+)
+
+tla_spec_binary(
+    name = "m13_iter2_plus_minus_override_checker",
+    testonly = True,
+    spec = "M13Iter2PlusMinusOverride.tla",
+)
+
+tla_spec_binary(
+    name = "m21_tlc_and_bags_checker",
+    testonly = True,
+    spec = "M21TlcAndBags.tla",
+)
+
+tla_spec_binary(
+    name = "m21_reals_strings_seq_checker",
+    testonly = True,
+    spec = "M21RealsStringsSeq.tla",
+)
+
+tla_spec_binary(
+    name = "m21_randomization_toolbox_checker",
+    testonly = True,
+    spec = "M21RandomizationAndToolbox.tla",
+)
+
+tla_spec_binary(
+    name = "m21_realtime_parity_checker",
+    testonly = True,
+    spec = "M21RealTimeParity.tla",
+)
+
+tla_spec_binary(
+    name = "m21_exit_parity_checker",
+    testonly = True,
+    spec = "M21ExitParity.tla",
+)
+
+tla_spec_binary(
+    name = "m221_collections_folds_checker",
+    testonly = True,
+    spec = "M221CollectionsFolds.tla",
+)
+
+tla_spec_binary(
+    name = "m221_sequences_ext_bitwise_checker",
+    testonly = True,
+    spec = "M221SequencesExtBitwise.tla",
+)
+
+tla_spec_binary(
+    name = "m221_math_graphs_quorum_checker",
+    testonly = True,
+    spec = "M221MathGraphsQuorum.tla",
+)
+
+tla_spec_binary(
+    name = "m221_combinatorics_checker",
+    testonly = True,
+    spec = "M221Combinatorics.tla",
+)
+
+tla_spec_binary(
+    name = "m222_tlcext_metadata_checker",
+    testonly = True,
+    spec = "M222TlcExtMetadata.tla",
+)
+
+tla_spec_binary(
+    name = "m222_tlc_metadata_both_checker",
+    testonly = True,
+    spec = "M222TlcMetadataBoth.tla",
+)
+
+tla_spec_binary(
+    name = "m222_json_cbor_checker",
+    testonly = True,
+    spec = "M222JsonCbor.tla",
+)
+
+tla_spec_binary(
+    name = "m222_stdlib_ops_checker",
+    testonly = True,
+    spec = "M222StdlibOps.tla",
+)
+
 ###############################################################################
 # 1. Must pass
 ###############################################################################
@@ -1849,20 +1989,28 @@ failing_tlc_test(
     spec = "FastParityR13.tla",
 )
 
-failing_tlc_test(
+tlc_test(
     name = "r13_diam_angle_bad",
     compiled = ":fast_parity_r13_checker",
     config = "FastParityR13_diam_angle_bad.cfg",
-    reason = "expected TLC to find no error, but TLC exited with status 255 (TLC error)",
+    expect = "property",
     spec = "FastParityR13.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
 )
 
-failing_tlc_test(
+tlc_test(
     name = "r13_box_diam_box_bad",
     compiled = ":fast_parity_r13_checker",
     config = "FastParityR13_box_diam_box_bad.cfg",
-    reason = "expected TLC to find no error, but TLC exited with status 255 (TLC error)",
+    expect = "success",
     spec = "FastParityR13.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
 )
 
 failing_tlc_test(
@@ -2018,6 +2166,824 @@ tlc_test(
     config = "R19ParamLetFairness.cfg",
     min_distinct_states = 3,
     spec = "R19ParamLetFairness.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "cfg_parity_ok",
+    size = "small",
+    compiled = ":cfg_parity_checker",
+    config = "CfgParity.cfg",
+    min_distinct_states = 2,
+    modules = [
+        "CfgParityBase.tla",
+        "CfgParityMid.tla",
+        "CfgParitySub.tla",
+    ],
+    spec = "CfgParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m12_parity_ok",
+    size = "small",
+    compiled = ":m12_parity_checker",
+    config = "M12Parity.cfg",
+    min_distinct_states = 4,
+    modules = [
+        "M12ParitySub.tla",
+    ],
+    spec = "M12Parity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m12_std_override_parity_ok",
+    size = "small",
+    compiled = ":m12_std_override_parity_checker",
+    config = "M12OverrideParity.cfg",
+    min_distinct_states = 2,
+    modules = [
+        "M12ParitySub.tla",
+    ],
+    spec = "M12OverrideParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m12_std_override_qualified_ok",
+    size = "small",
+    compiled = ":m12_std_override_parity_checker",
+    config = "M12OverrideQualified.cfg",
+    min_distinct_states = 2,
+    modules = [
+        "M12ParitySub.tla",
+    ],
+    spec = "M12OverrideParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m13_parity_ok",
+    size = "small",
+    compiled = ":m13_parity_checker",
+    config = "M13Parity.cfg",
+    min_distinct_states = 3,
+    modules = [
+        "M13ParitySub.tla",
+    ],
+    spec = "M13Parity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m13_parity_override_ok",
+    size = "small",
+    compiled = ":m13_parity_checker",
+    config = "M13ParityOverride.cfg",
+    min_distinct_states = 3,
+    modules = [
+        "M13ParitySub.tla",
+    ],
+    spec = "M13Parity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m13_zero_var_assume_ok",
+    size = "small",
+    compiled = ":m13_zero_var_assume_checker",
+    config = "M13ZeroVarAssume.cfg",
+    spec = "M13ZeroVarAssume.tla",
+    workers = 1,
+)
+
+[
+    failing_tlc_test(
+        name = name,
+        config = "M13InitNext.cfg",
+        reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+        spec = spec,
+    )
+    # NOTE: ("m13_bad_nested_tuple", "M13BadNestedTuple.tla") was removed because
+    # Tier 1 intentionally added nested tuple binder support (see
+    # //tests/e2e/lang:f05_t1_nested_tuple_binders), so EisTLA exits 0 while TLC
+    # v1.7.4 still exits 150 under --//tla:engine=both.
+    for name, spec in [
+        ("m13_bad_bare_minus_dot", "M13BadBareMinusDot.tla"),
+        ("m13_bad_no_extends", "M13BadNoExtends.tla"),
+    ]
+]
+
+[
+    failing_tlc_test(
+        name = name,
+        compiled = ":m13_bad_tuple_mismatch_checker",
+        config = cfg,
+        expect = "assert",
+        reason = "expected an Assert failure; TLC exited with status 75 (error while evaluating the specification) but printed no message reporting one",
+        spec = "M13BadTupleMismatch.tla",
+    )
+    for name, cfg in [
+        ("m13_bad_empty_tuple_eval", "M13BadEmptyTuple.cfg"),
+        ("m13_bad_tuple_len_eval", "M13BadTupleLen.cfg"),
+    ]
+]
+
+tlc_test(
+    name = "m13_iter2_prec_tlcset_ok",
+    size = "small",
+    compiled = ":m13_iter2_prec_tlcset_checker",
+    config = "M13Iter2PrecAndTlcSet.cfg",
+    min_distinct_states = 1,
+    spec = "M13Iter2PrecAndTlcSet.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m13_iter2_plus_minus_override_ok",
+    size = "small",
+    compiled = ":m13_iter2_plus_minus_override_checker",
+    config = "M13Iter2PlusMinusOverride.cfg",
+    min_distinct_states = 1,
+    spec = "M13Iter2PlusMinusOverride.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m21_tlc_and_bags_ok",
+    size = "small",
+    compiled = ":m21_tlc_and_bags_checker",
+    config = "M21TlcAndBags.cfg",
+    min_distinct_states = 3,
+    spec = "M21TlcAndBags.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m21_reals_strings_seq_ok",
+    size = "small",
+    compiled = ":m21_reals_strings_seq_checker",
+    config = "M21RealsStringsSeq.cfg",
+    min_distinct_states = 2,
+    spec = "M21RealsStringsSeq.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m21_randomization_toolbox_ok",
+    size = "small",
+    compiled = ":m21_randomization_toolbox_checker",
+    config = "M21RandomizationAndToolbox.cfg",
+    min_distinct_states = 2,
+    spec = "M21RandomizationAndToolbox.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m21_realtime_parity_ok",
+    size = "small",
+    compiled = ":m21_realtime_parity_checker",
+    config = "M21RealTimeParity.cfg",
+    min_distinct_states = 3,
+    spec = "M21RealTimeParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m21_exit_parity_ok",
+    size = "small",
+    compiled = ":m21_exit_parity_checker",
+    config = "M21ExitParity.cfg",
+    min_distinct_states = 2,
+    spec = "M21ExitParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m221_collections_folds_ok",
+    size = "small",
+    compiled = ":m221_collections_folds_checker",
+    config = "M221CollectionsFolds.cfg",
+    min_distinct_states = 3,
+    modules = [
+        "@community_modules//:modules/BagsExt.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+    ],
+    spec = "M221CollectionsFolds.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m221_sequences_ext_bitwise_ok",
+    size = "small",
+    compiled = ":m221_sequences_ext_bitwise_checker",
+    config = "M221SequencesExtBitwise.cfg",
+    min_distinct_states = 3,
+    modules = [
+        "@community_modules//:modules/Bitwise.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+    ],
+    spec = "M221SequencesExtBitwise.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m221_math_graphs_quorum_ok",
+    size = "small",
+    compiled = ":m221_math_graphs_quorum_checker",
+    config = "M221MathGraphsQuorum.cfg",
+    min_distinct_states = 3,
+    modules = [
+        "@community_modules//:modules/DyadicRationals.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/Graphs.tla",
+        "@community_modules//:modules/HTML.tla",
+        "@community_modules//:modules/Quorum.tla",
+        "@community_modules//:modules/Relation.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+        "@community_modules//:modules/UndirectedGraphs.tla",
+        "@community_modules//:modules/VectorClocks.tla",
+    ],
+    spec = "M221MathGraphsQuorum.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m221_combinatorics_ok",
+    size = "small",
+    compiled = ":m221_combinatorics_checker",
+    config = "M221Combinatorics.cfg",
+    min_distinct_states = 3,
+    modules = ["@community_modules//:modules/Combinatorics.tla"],
+    spec = "M221Combinatorics.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m222_tlc_metadata_both_ok",
+    size = "small",
+    compiled = ":m222_tlc_metadata_both_checker",
+    config = "M222TlcMetadataBoth.cfg",
+    min_distinct_states = 3,
+    spec = "M222TlcMetadataBoth.tla",
+    workers = 1,
+)
+
+constraint_setting(name = "m222_tlc_support")
+
+constraint_value(
+    name = "incompatible_with_tlc_v1_7_4",
+    constraint_setting = ":m222_tlc_support",
+)
+
+tlc_test(
+    name = "m222_tlcext_metadata_ok",
+    size = "small",
+    compiled = ":m222_tlcext_metadata_checker",
+    config = "M222TlcExtMetadata.cfg",
+    min_distinct_states = 3,
+    spec = "M222TlcExtMetadata.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m222_json_cbor_ok",
+    size = "small",
+    compiled = ":m222_json_cbor_checker",
+    config = "M222JsonCbor.cfg",
+    min_distinct_states = 3,
+    modules = [
+        "@community_modules//:modules/CBOR.tla",
+        "@community_modules//:modules/Json.tla",
+    ],
+    spec = "M222JsonCbor.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m222_stdlib_ops_ok",
+    size = "small",
+    compiled = ":m222_stdlib_ops_checker",
+    config = "M222StdlibOps.cfg",
+    min_distinct_states = 3,
+    modules = [
+        "@community_modules//:modules/BagsExt.tla",
+        "@community_modules//:modules/CSV.tla",
+        "@community_modules//:modules/FiniteSetsExt.tla",
+        "@community_modules//:modules/Folds.tla",
+        "@community_modules//:modules/Functions.tla",
+        "@community_modules//:modules/GraphViz.tla",
+        "@community_modules//:modules/IOUtils.tla",
+        "@community_modules//:modules/Json.tla",
+        "@community_modules//:modules/SVG.tla",
+        "@community_modules//:modules/SequencesExt.tla",
+        "@community_modules//:modules/ShiViz.tla",
+        "@community_modules//:modules/Statistics.tla",
+    ],
+    spec = "M222StdlibOps.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tla_spec_binary(
+    name = "m41_aot_parity_checker",
+    testonly = True,
+    spec = "M41AotParity.tla",
+)
+
+tlc_test(
+    name = "m41_aot_parity_ok",
+    size = "small",
+    compiled = ":m41_aot_parity_checker",
+    config = "M41AotParity_ok.cfg",
+    extra_tlc_args = [
+        "-view",
+        "-terse",
+    ],
+    min_distinct_states = 3,
+    spec = "M41AotParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_hir_parity_ok",
+    size = "small",
+    config = "M41AotParity_ok.cfg",
+    extra_tlc_args = [
+        "-view",
+        "-terse",
+    ],
+    min_distinct_states = 3,
+    spec = "M41AotParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_aot_parity_lasso",
+    size = "small",
+    compiled = ":m41_aot_parity_checker",
+    config = "M41AotParity_lasso.cfg",
+    expect = "property",
+    expect_violation_of = "LiveFail",
+    spec = "M41AotParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_hir_parity_lasso",
+    size = "small",
+    config = "M41AotParity_lasso.cfg",
+    expect = "property",
+    expect_violation_of = "LiveFail",
+    spec = "M41AotParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_aot_m33_flags_ok",
+    size = "small",
+    compiled = ":m41_aot_parity_checker",
+    config = "M41AotParity_inv_ok.cfg",
+    extra_tlc_args = [
+        "-dfid",
+        "6",
+        "-coverage",
+        "1",
+        "-dump",
+        "state.dump",
+        "-maxSetSize",
+        "1000",
+        "-terse",
+    ],
+    min_distinct_states = 3,
+    spec = "M41AotParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_aot_difftrace_inv",
+    size = "small",
+    compiled = ":m41_aot_parity_checker",
+    config = "M41AotParity_inv.cfg",
+    expect = "invariant",
+    expect_violation_of = "InvCont",
+    extra_tlc_args = [
+        "-difftrace",
+        "-view",
+    ],
+    spec = "M41AotParity.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_aot_continue_ok",
+    size = "small",
+    compiled = ":m41_aot_parity_checker",
+    config = "M41AotParity_inv.cfg",
+    expect = "success",
+    expect_output = ["Invariant InvCont is violated."],
+    extra_tlc_args = [
+        "-continue",
+        "-difftrace",
+        "-view",
+    ],
+    spec = "M41AotParity.tla",
+    workers = 1,
+)
+
+tla_spec_binary(
+    name = "m41_tlcext_parity_checker",
+    testonly = True,
+    spec = "M41TlcExtParity.tla",
+)
+
+tlc_test(
+    name = "m41_tlcext_aot_ok",
+    size = "small",
+    compiled = ":m41_tlcext_parity_checker",
+    config = "M41TlcExtParity_ok.cfg",
+    extra_tlc_args = [
+        "-dump",
+        "dot.txt",
+    ],
+    min_distinct_states = 3,
+    spec = "M41TlcExtParity.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_tlcext_hir_ok",
+    size = "small",
+    config = "M41TlcExtParity_ok.cfg",
+    extra_tlc_args = [
+        "-dump",
+        "dot.txt",
+    ],
+    min_distinct_states = 3,
+    spec = "M41TlcExtParity.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_tlcext_aot_alias_inv",
+    size = "small",
+    compiled = ":m41_tlcext_parity_checker",
+    config = "M41TlcExtParity_alias_inv.cfg",
+    expect = "invariant",
+    expect_output = ["f4 = 24"],
+    expect_violation_of = "InvBelowTwo",
+    spec = "M41TlcExtParity.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_tlcext_hir_alias_inv",
+    size = "small",
+    config = "M41TlcExtParity_alias_inv.cfg",
+    expect = "invariant",
+    expect_output = ["f4 = 24"],
+    expect_violation_of = "InvBelowTwo",
+    spec = "M41TlcExtParity.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tla_spec_binary(
+    name = "m41_random_subset_parity_checker",
+    testonly = True,
+    spec = "M41RandomSubsetParity.tla",
+)
+
+tlc_test(
+    name = "m41_random_subset_aot_inv",
+    size = "small",
+    compiled = ":m41_random_subset_parity_checker",
+    config = "M41RandomSubsetParity.cfg",
+    expect = "invariant",
+    expect_output = [
+        "s = \\{2, 3, 5\\}",
+        "2 states generated, 2 distinct states found",
+    ],
+    expect_violation_of = "Inv",
+    spec = "M41RandomSubsetParity.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_random_subset_hir_inv",
+    size = "small",
+    config = "M41RandomSubsetParity.cfg",
+    expect = "invariant",
+    expect_output = [
+        "s = \\{2, 3, 5\\}",
+        "2 states generated, 2 distinct states found",
+    ],
+    expect_violation_of = "Inv",
+    spec = "M41RandomSubsetParity.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tla_spec_binary(
+    name = "m41_random_subset_sym_parity_checker",
+    testonly = True,
+    spec = "M41RandomSubsetSymParity.tla",
+)
+
+tlc_test(
+    name = "m41_random_subset_sym_aot_inv",
+    size = "small",
+    compiled = ":m41_random_subset_sym_parity_checker",
+    config = "M41RandomSubsetSymParity.cfg",
+    expect = "invariant",
+    expect_output = [
+        "v2 = \\{n1, n2\\}",
+        "v2 = \\{n1, n3\\}",
+        "13 states generated, 6 distinct states found",
+    ],
+    expect_violation_of = "Inv",
+    spec = "M41RandomSubsetSymParity.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_random_subset_sym_hir_inv",
+    size = "small",
+    config = "M41RandomSubsetSymParity.cfg",
+    expect = "invariant",
+    expect_output = [
+        "v2 = \\{n1, n2\\}",
+        "v2 = \\{n1, n3\\}",
+        "13 states generated, 6 distinct states found",
+    ],
+    expect_violation_of = "Inv",
+    spec = "M41RandomSubsetSymParity.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tla_spec_binary(
+    name = "m41_view_init_rng_ok_checker",
+    testonly = True,
+    spec = "M41ViewInitRngOk.tla",
+)
+
+tlc_test(
+    name = "m41_view_init_rng_aot_ok",
+    size = "small",
+    compiled = ":m41_view_init_rng_ok_checker",
+    config = "M41ViewInitRngOk.cfg",
+    expect = "success",
+    expect_output = [
+        "5 states generated, 5 distinct states found",
+    ],
+    spec = "M41ViewInitRngOk.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_view_init_rng_hir_ok",
+    size = "small",
+    config = "M41ViewInitRngOk.cfg",
+    expect = "success",
+    expect_output = [
+        "5 states generated, 5 distinct states found",
+    ],
+    spec = "M41ViewInitRngOk.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tla_spec_binary(
+    name = "m41_view_init_rng_inv_checker",
+    testonly = True,
+    spec = "M41ViewInitRngInv.tla",
+)
+
+tlc_test(
+    name = "m41_view_init_rng_aot_inv",
+    size = "small",
+    compiled = ":m41_view_init_rng_inv_checker",
+    config = "M41ViewInitRngInv.cfg",
+    expect = "invariant",
+    expect_output = [
+        "s = \\{2, 4, 10\\}",
+        "s = \\{2, 9\\}",
+        "5 states generated, 5 distinct states found",
+    ],
+    expect_violation_of = "Inv",
+    spec = "M41ViewInitRngInv.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m41_view_init_rng_hir_inv",
+    size = "small",
+    config = "M41ViewInitRngInv.cfg",
+    expect = "invariant",
+    expect_output = [
+        "s = \\{2, 4, 10\\}",
+        "s = \\{2, 9\\}",
+        "5 states generated, 5 distinct states found",
+    ],
+    expect_violation_of = "Inv",
+    spec = "M41ViewInitRngInv.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+[
+    failing_tlc_test(
+        name = name,
+        config = "M13InitNext.cfg",
+        reason = "expected TLC to find no error, but TLC exited with status 150 (the spec does not parse or has semantic errors)",
+        spec = spec,
+    )
+    for name, spec in [
+        ("m13_bad_minus_minus_conflict", "M13BadMinusMinusConflict.tla"),
+        ("m13_bad_mod_sub_conflict", "M13BadModSubConflict.tla"),
+        ("m13_bad_mul_concat_conflict", "M13BadMulConcatConflict.tla"),
+        ("m13_bad_odot_concat_conflict", "M13BadOdotConcatConflict.tla"),
+    ]
+]
+
+[
+    failing_tlc_test(
+        name = name,
+        compiled = ":m13_iter2_prec_tlcset_checker",
+        config = cfg,
+        reason = "expected TLC to find no error, but TLC exited with status 151 (error in the config file)",
+        spec = "M13Iter2PrecAndTlcSet.tla",
+    )
+    for name, cfg in [
+        ("m13_bad_cfg_alias_plus", "M13BadCfgAliasPlus.cfg"),
+        ("m13_bad_cfg_alias_le", "M13BadCfgAliasLe.cfg"),
+    ]
+]
+
+tla_spec_binary(
+    name = "m42_parity_view_live_checker",
+    testonly = True,
+    spec = "M42ParityViewLive.tla",
+)
+
+tlc_test(
+    name = "m42_parity_view_live_aot_ok",
+    size = "small",
+    compiled = ":m42_parity_view_live_checker",
+    config = "M42ParityViewLive_ok.cfg",
+    min_distinct_states = 4,
+    spec = "M42ParityViewLive.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m42_parity_view_live_hir_ok",
+    size = "small",
+    config = "M42ParityViewLive_ok.cfg",
+    min_distinct_states = 4,
+    spec = "M42ParityViewLive.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m42_parity_view_live_aot_fail",
+    size = "small",
+    compiled = ":m42_parity_view_live_checker",
+    config = "M42ParityViewLive_fail.cfg",
+    expect = "property",
+    expect_violation_of = "LiveFail",
+    spec = "M42ParityViewLive.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m42_parity_view_live_hir_fail",
+    size = "small",
+    config = "M42ParityViewLive_fail.cfg",
+    expect = "property",
+    expect_violation_of = "LiveFail",
+    spec = "M42ParityViewLive.tla",
+    workers = 1,
+)
+
+tlc_test(
+    name = "m42_parity_post_aot_ok",
+    size = "small",
+    compiled = ":m42_parity_view_live_checker",
+    config = "M42ParityPostAlias_ok.cfg",
+    min_distinct_states = 4,
+    spec = "M42ParityViewLive.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m42_parity_post_hir_ok",
+    size = "small",
+    config = "M42ParityPostAlias_ok.cfg",
+    min_distinct_states = 4,
+    spec = "M42ParityViewLive.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m42_parity_alias_aot_fail",
+    size = "small",
+    compiled = ":m42_parity_view_live_checker",
+    config = "M42ParityPostAlias_fail.cfg",
+    expect = "property",
+    expect_output = ["sum = "],
+    expect_violation_of = "LiveFail",
+    spec = "M42ParityViewLive.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
+    workers = 1,
+)
+
+tlc_test(
+    name = "m42_parity_alias_hir_fail",
+    size = "small",
+    config = "M42ParityPostAlias_fail.cfg",
+    expect = "property",
+    expect_output = ["sum = "],
+    expect_violation_of = "LiveFail",
+    spec = "M42ParityViewLive.tla",
+    target_compatible_with = select({
+        "//tla:engine_uses_tlc": [":incompatible_with_tlc_v1_7_4"],
+        "//conditions:default": [],
+    }),
     workers = 1,
 )
 

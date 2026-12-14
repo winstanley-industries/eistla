@@ -1,0 +1,569 @@
+load("//tests/e2e:defs.bzl", "e2e_cli_test", "e2e_tlc_test")
+
+# =============================================================================
+# Feature #9: Missing TLC Module Operators (9 Tier 1 + 7 Tier 2 = 16 tests)
+# =============================================================================
+
+e2e_tlc_test(
+    name = "f09_t1_any_membership",
+    config = "f09_t1_any_membership.cfg",
+    min_distinct_states = 3,
+    spec = "f09_t1_any_membership.tla",
+    with_aot = False,
+)
+
+e2e_tlc_test(
+    name = "f09_t1_javatime",
+    config = "f09_t1_javatime.cfg",
+    min_distinct_states = 1,
+    spec = "f09_t1_javatime.tla",
+    with_aot = False,
+)
+
+e2e_tlc_test(
+    name = "f09_t1_tlcget_tlcset_int",
+    config = "f09_t1_tlcget_tlcset_int.cfg",
+    min_distinct_states = 4,
+    spec = "f09_t1_tlcget_tlcset_int.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f09_t1_tlcget_string_keys",
+    config = "f09_t1_tlcget_string_keys.cfg",
+    min_distinct_states = 3,
+    spec = "f09_t1_tlcget_string_keys.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_tlc_test(
+    name = "f09_t1_tlceval",
+    config = "f09_t1_tlceval.cfg",
+    min_distinct_states = 2,
+    spec = "f09_t1_tlceval.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f09_t1_tlcfp",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f09_t1_tlcfp.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f09_t1_tlcfp.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f09_t1_tlcset_exit",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f09_t1_tlcset_exit.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f09_t1_tlcset_exit.tla",
+    tlc_compatible = True,
+)
+
+e2e_tlc_test(
+    name = "f09_t1_random_element_bfs",
+    config = "f09_t1_random_element_bfs.cfg",
+    min_distinct_states = 2,
+    sim_seed = 7,
+    spec = "f09_t1_random_element_bfs.tla",
+    with_aot = False,
+)
+
+e2e_tlc_test(
+    name = "f09_t1_random_element_sim",
+    config = "f09_t1_random_element_sim.cfg",
+    mode = "simulate",
+    sim_depth = 5,
+    sim_seed = 7,
+    sim_traces = 30,
+    spec = "f09_t1_random_element_sim.tla",
+    with_aot = False,
+    workers = 1,
+)
+
+e2e_cli_test(
+    name = "f09_t2_any_enum_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f09_t2_any_enum_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f09_t2_any_enum_error.tla",
+    tlc_compatible = True,
+)
+
+e2e_tlc_test(
+    name = "f09_t2_any_nested_membership",
+    config = "f09_t2_any_nested_membership.cfg",
+    min_distinct_states = 1,
+    spec = "f09_t2_any_nested_membership.tla",
+    with_aot = False,
+)
+
+e2e_cli_test(
+    name = "f09_t2_tlcget_unset_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f09_t2_tlcget_unset_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f09_t2_tlcget_unset_error.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f09_t2_tlcget_neg_index_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f09_t2_tlcget_neg_index_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f09_t2_tlcget_neg_index_error.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f09_t2_tlcget_bad_key_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f09_t2_tlcget_bad_key_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f09_t2_tlcget_bad_key_error.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f09_t2_tlcget_exit_key_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f09_t2_tlcget_exit_key_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f09_t2_tlcget_exit_key_error.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f09_t2_random_element_empty_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f09_t2_random_element_empty_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f09_t2_random_element_empty_error.tla",
+    tlc_compatible = True,
+)
+
+# =============================================================================
+# Feature #10: Missing tla2tools Standard Modules (8 Tier 1 + 8 Tier 2 = 16 tests)
+# =============================================================================
+
+e2e_tlc_test(
+    name = "f10_t1_bags_core",
+    config = "f10_t1_bags_core.cfg",
+    min_distinct_states = 2,
+    spec = "f10_t1_bags_core.tla",
+    with_aot = False,
+)
+
+e2e_tlc_test(
+    name = "f10_t1_randomization",
+    config = "f10_t1_randomization.cfg",
+    min_distinct_states = 1,
+    sim_seed = 11,
+    spec = "f10_t1_randomization.tla",
+    with_aot = False,
+)
+
+e2e_tlc_test(
+    name = "f10_t1_reals_compat",
+    config = "f10_t1_reals_compat.cfg",
+    min_distinct_states = 3,
+    spec = "f10_t1_reals_compat.tla",
+    with_aot = False,
+)
+
+e2e_cli_test(
+    name = "f10_t1_reals_eval",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f10_t1_reals_eval.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f10_t1_reals_eval.tla",
+    tlc_compatible = False,
+)
+
+e2e_tlc_test(
+    name = "f10_t1_realtime",
+    config = "f10_t1_realtime.cfg",
+    min_distinct_states = 3,
+    spec = "f10_t1_realtime.tla",
+    with_aot = False,
+)
+
+e2e_tlc_test(
+    name = "f10_t1_toolbox",
+    config = "f10_t1_toolbox.cfg",
+    min_distinct_states = 2,
+    spec = "f10_t1_toolbox.tla",
+    with_aot = False,
+)
+
+e2e_cli_test(
+    name = "f10_t1_strings_seq_extras",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f10_t1_strings_seq_extras.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f10_t1_strings_seq_extras.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f10_t1_tc_tlaps",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f10_t1_tc_tlaps.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f10_t1_tc_tlaps.tla",
+    tlc_compatible = False,
+)
+
+e2e_tlc_test(
+    name = "f10_t2_bags_boundaries",
+    config = "f10_t2_bags_boundaries.cfg",
+    min_distinct_states = 1,
+    spec = "f10_t2_bags_boundaries.tla",
+    with_aot = False,
+)
+
+e2e_cli_test(
+    name = "f10_t2_bags_invalid_arg_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f10_t2_bags_invalid_arg_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f10_t2_bags_invalid_arg_error.tla",
+    tlc_compatible = True,
+)
+
+e2e_tlc_test(
+    name = "f10_t2_randomization_boundaries",
+    config = "f10_t2_randomization_boundaries.cfg",
+    min_distinct_states = 1,
+    spec = "f10_t2_randomization_boundaries.tla",
+    with_aot = False,
+)
+
+e2e_cli_test(
+    name = "f10_t2_randomization_neg_k_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f10_t2_randomization_neg_k_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f10_t2_randomization_neg_k_error.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f10_t2_reals_decimal_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f10_t2_reals_decimal_error.cfg",
+    expect_exit_codes = [0],
+    spec = "f10_t2_reals_decimal_error.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [151],
+)
+
+e2e_cli_test(
+    name = "f10_t2_reals_div_zero_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f10_t2_reals_div_zero_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f10_t2_reals_div_zero_error.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f10_t2_reals_enum_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f10_t2_reals_enum_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f10_t2_reals_enum_error.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "f10_t2_toolbox_no_override_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f10_t2_toolbox_no_override_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f10_t2_toolbox_no_override_error.tla",
+    tlc_compatible = True,
+)
+
+# =============================================================================
+# Feature #11: CommunityModules Parity (8 Tier 1 + 6 Tier 2 = 14 tests)
+# =============================================================================
+
+e2e_cli_test(
+    name = "f11_t1_sequences_ext",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t1_sequences_ext.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t1_sequences_ext.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t1_finitesets_bags_ext",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t1_finitesets_bags_ext.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t1_finitesets_bags_ext.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t1_functions_relation_folds",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t1_functions_relation_folds.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t1_functions_relation_folds.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t1_bitwise_combinatorics",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t1_bitwise_combinatorics.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t1_bitwise_combinatorics.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t1_tlcext",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t1_tlcext.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t1_tlcext.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t1_json_ioutils",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t1_json_ioutils.cfg",
+    env = {"EISTLA_E2E_ENV": "stdlib_ok"},
+    expect_exit_codes = [0],
+    expect_files = [
+        "out.json",
+        "state.bin",
+    ],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t1_json_ioutils.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t1_csv_svg",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t1_csv_svg.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["metrics.csv"],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t1_csv_svg.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t1_dyadic_vectorclocks",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t1_dyadic_vectorclocks.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t1_dyadic_vectorclocks.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t2_empty_collections",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t2_empty_collections.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t2_empty_collections.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t2_empty_seq_set_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t2_empty_seq_set_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f11_t2_empty_seq_set_error.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t2_bitwise_comb_boundaries",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t2_bitwise_comb_boundaries.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t2_bitwise_comb_boundaries.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t2_tlcext_asserteq_fail",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t2_tlcext_asserteq_fail.cfg",
+    expect_exit_codes = [75],
+    spec = "f11_t2_tlcext_asserteq_fail.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t2_json_empty_nested",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t2_json_empty_nested.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["nested.json"],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "f11_t2_json_empty_nested.tla",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "f11_t2_ioutils_missing_file_error",
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "f11_t2_ioutils_missing_file_error.cfg",
+    expect_exit_codes = [75],
+    spec = "f11_t2_ioutils_missing_file_error.tla",
+    tlc_compatible = False,
+)

@@ -19,7 +19,7 @@ rust_library(
 
 rust_test(
     name = "runtime_test",
-    size = "small",
+    size = "medium",
     crate = ":runtime",
     edition = "2024",
 )

@@ -989,7 +989,12 @@ fn parse_bijection(elem: &Value, num_atoms: usize, span: Span) -> EvalResult<Per
 
 fn collect_atoms(val: &Value, lo: &mut u64, extra: &mut Vec<AtomId>) {
     match val {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::IntRange(_, _) => {}
+        Value::Bool(_)
+        | Value::Int(_)
+        | Value::Real(_, _)
+        | Value::Infinity(_)
+        | Value::Str(_)
+        | Value::IntRange(_, _) => {}
         Value::Atom(a) => {
             if a.0 < 64 {
                 *lo |= 1u64 << a.0;
@@ -1029,6 +1034,26 @@ fn collect_atoms(val: &Value, lo: &mut u64, extra: &mut Vec<AtomId>) {
         Value::LazySet(lazy) => {
             collect_atoms_lazy(lazy, lo, extra);
         }
+        Value::LazyFunc(lf) => {
+            collect_atoms(lf.eval.domain(), lo, extra);
+            let mut lazy_extra = Vec::new();
+            lf.eval.collect_atoms(&mut lazy_extra);
+            for a in lazy_extra {
+                if a.0 < 64 {
+                    *lo |= 1u64 << a.0;
+                } else {
+                    extra.push(a);
+                }
+            }
+            for (k, v) in lf.overrides.iter() {
+                collect_atoms(k, lo, extra);
+                collect_atoms(v, lo, extra);
+            }
+            for (k, v) in lf.cache.snapshot_cached() {
+                collect_atoms(&k, lo, extra);
+                collect_atoms(&v, lo, extra);
+            }
+        }
     }
 }
 
@@ -1048,7 +1073,10 @@ fn collect_atoms_lazy(lazy: &eistla_ir::LazySet, lo: &mut u64, extra: &mut Vec<A
         LazySet::Subset(s) | LazySet::Seq(s) => {
             collect_atoms(s, lo, extra);
         }
-        LazySet::Union(parts) | LazySet::Intersect(parts) | LazySet::Cross(parts) => {
+        LazySet::Union(parts)
+        | LazySet::Intersect(parts)
+        | LazySet::Cross(parts)
+        | LazySet::Unnorm { items: parts, .. } => {
             for p in parts.iter() {
                 collect_atoms(p, lo, extra);
             }
@@ -1056,6 +1084,18 @@ fn collect_atoms_lazy(lazy: &eistla_ir::LazySet, lo: &mut u64, extra: &mut Vec<A
         LazySet::Diff(l, r) => {
             collect_atoms(l, lo, extra);
             collect_atoms(r, lo, extra);
+        }
+        LazySet::SetPred { base, pred } => {
+            collect_atoms(base, lo, extra);
+            let mut pred_extra = Vec::new();
+            pred.collect_atoms(&mut pred_extra);
+            for a in pred_extra {
+                if a.0 < 64 {
+                    *lo |= 1u64 << a.0;
+                } else {
+                    extra.push(a);
+                }
+            }
         }
     }
 }

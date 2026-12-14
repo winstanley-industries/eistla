@@ -1,0 +1,2029 @@
+load("//tests/acceptance:defs.bzl", "acceptance_cli_test", "acceptance_tlc_test")
+
+# ---------------------------------------------------------------------------
+# tlaplus/tlaplus v1.7.4 test-model/ (root + subdirs; suite/ is in subpackage)
+# Excluded: multi-hour/infinite/Java-override/broken models (Bug156/TE,
+# EWD840/MC, Github432, PlusCalOptions, UserModuleOverride*,
+# checkpoint/InfiniteStateSpace, pcal/{DetlefTest,Detlefs,MacroQuicksort,
+# MacroRealQuicksort,PcalPaxos,ULBakery}, simulation/BenchmarkSpec/MCInv).
+# ---------------------------------------------------------------------------
+
+acceptance_tlc_test(
+    name = "root_assertexpressionstack",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssertExpressionStack.cfg",
+    expect = "assert",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssertExpressionStack.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_assignmentinit",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentInit.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentInit.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_assignmentinitexpensive",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentInitExpensive.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentInitExpensive.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_assignmentinitneg",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentInitNeg.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentInitNeg.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_assignmentnext",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentNext.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentNext.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_assignmentnext2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentNext2.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentNext2.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_assignmentnext3",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentNext3.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AssignmentNext3.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_bagstest",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BagsTest.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BagsTest.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_bidirectionaltransitions1",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions1.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_bidirectionaltransitions1bx",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions1Bx.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_bidirectionaltransitions1by",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions1By.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_bidirectionaltransitions2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions2.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_bidirectionaltransitions2cx",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions2Cx.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_bidirectionaltransitions2cy",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions2Cy.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/BidirectionalTransitions.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_codeplexbug21",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug21.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug21.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "root_continue",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-continue",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Continue.cfg",
+    expect_exit_codes = [0],
+    expect_output = [
+        "^Model checking completed\\. No error has been found\\.$",
+        "Invariant Inv1 is violated",
+        "Invariant Inv2 is violated",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Continue.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_depthfirsterrortrace",
+    cli_args = [
+        "-deadlock",
+        "-dfid",
+        "9",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DepthFirstErrorTrace.cfg",
+    expect_exit_codes = [12],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DepthFirstErrorTrace.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_depthfirstterminate",
+    cli_args = [
+        "-deadlock",
+        "-dfid",
+        "50",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DepthFirstTerminate.cfg",
+    expect_exit_codes = [0],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DepthFirstTerminate.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "root_diehard",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DieHard.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DieHard.tla",
+    with_aot = True,
+    with_cluster = True,
+)
+
+acceptance_tlc_test(
+    name = "root_diehardtla",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DieHardTLA.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DieHardTLA.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_distributedtrace",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DistributedTrace.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DistributedTrace.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "root_empty",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "1",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Empty.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Empty.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_emptyorderofsolutions",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EmptyOrderOfSolutions.cfg",
+    expect_exit_codes = [77],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EmptyOrderOfSolutions.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_emptysubseteq",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EmptySubsetEq.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EmptySubsetEq.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_evaluatingvaluetest",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvaluatingValueTest.cfg",
+    expect_exit_codes = [76],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvaluatingValueTest.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_fingerprintexceptioninit",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/FingerprintExceptionInit.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/FingerprintExceptionInit.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_fingerprintexceptionnext",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/FingerprintExceptionNext.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/FingerprintExceptionNext.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_github179a",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github179a.cfg",
+    expect_exit_codes = [10],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github179a.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_github179b",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github179b.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github179b.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_github179c",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github179c.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github179c.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "root_github361",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github361.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github361.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_github362",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github362.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github362B.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github362.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_github391",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github391.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github391.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "root_github407",
+    cli_args = [
+        "-deadlock",
+        "-dump",
+        "Github407",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github407.cfg",
+    expect_exit_codes = [0],
+    expect_files = ["Github407.dump"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github407.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "root_github461",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github461.cfg",
+    expect = "assert",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github461.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "root_incompletenext",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/IncompleteNext.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/IncompleteNext.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_incompletenextmultipleactions",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/IncompleteNextMultipleActions.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/IncompleteNextMultipleActions.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "root_livenessconstraintwarning",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/LivenessConstraintWarning.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/LivenessConstraintWarning.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_minimalsetofinitstates",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/MinimalSetOfInitStates.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/MinimalSetOfInitStates.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_minimalsetofnextstates",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/MinimalSetOfNextStates.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/MinimalSetOfNextStates.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_minimumdiameter",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/MinimumDiameter.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/MinimumDiameter.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_randomelement",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomElement.cfg",
+    expect = "invariant",
+    sim_seed = 15041980,
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomElement.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_randomelementxandy",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomElementXandY.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomElementXandY.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_randomsubset",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomSubset.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomSubset.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_randomsubsetnext",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomSubsetNext.cfg",
+    expect = "invariant",
+    sim_seed = 15041980,
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomSubsetNext.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_randomsubsetsetoffcns",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomSubsetSetOfFcns.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/RandomSubsetSetOfFcns.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_setpredvalue",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/SetPredValue.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/SetPredValue.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_standardmodules",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/StandardModules.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/StandardModules.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_subseteq",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/SubsetEq.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/SubsetEq.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_tlcgetlevel",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCGetLevel.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCGetLevel.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "root_tlcgetnamedundefined",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCGetNamedUndefined.cfg",
+    expect_exit_codes = [151],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCGetNamedUndefined.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "root_tlcgetnondeterminism",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCGetNonDeterminism.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCGetNonDeterminism.tla",
+    with_aot = True,
+    workers = 1,
+)
+
+acceptance_tlc_test(
+    name = "root_tlcset",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCSet.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCSet.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_tlcsetinit",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCSetInit.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TLCSetInit.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_test2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Test2.cfg",
+    mode = "simulate",
+    sim_depth = 6,
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Test2.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_test2a",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Test2a.cfg",
+    expect = "property",
+    mode = "simulate",
+    sim_depth = 6,
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Test2a.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "root_test3",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Test3.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Test3.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "root_test4",
+    cli_args = [
+        "-deadlock",
+        "-simulate",
+        "num=1",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Test4.cfg",
+    expect_exit_codes = [10],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Test4.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_tracewithlargesetofinitialstatestest",
+    cli_args = [
+        "-deadlock",
+        "-maxSetSize",
+        "10",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TraceWithLargeSetOfInitialStatesTest.cfg",
+    expect_exit_codes = [12],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TraceWithLargeSetOfInitialStatesTest.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_viewmap",
+    cli_args = [
+        "-deadlock",
+        "-view",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/ViewMap.cfg",
+    expect_exit_codes = [12],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/ViewMap.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_testinvalidinvariant",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/testinvalidinvariant.cfg",
+    expect_exit_codes = [76],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/testinvalidinvariant.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_depth_first_die_hard",
+    cli_args = [
+        "-deadlock",
+        "-dfid",
+        "7",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DieHard.cfg",
+    expect_exit_codes = [12],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DieHard.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "root_github798i",
+    cli_args = [
+        "-deadlock",
+        "-config",
+        "Github798I.tla",
+        "-workers",
+        "1",
+    ],
+    expect_exit_codes = [0],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github798I.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "root_github798n",
+    cli_args = [
+        "-deadlock",
+        "-config",
+        "Github798N.tla",
+        "-workers",
+        "1",
+    ],
+    expect_exit_codes = [0],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Github798N.tla",
+    tlc_compatible = False,
+)
+
+acceptance_cli_test(
+    name = "as_as",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AS/AS.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/AS/AS.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "bug279_initstatebug",
+    check_deadlock = True,
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Bug279/InitStateBug.cfg",
+    expect = "deadlock",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Bug279/InitStateBug.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "codeplexbug08_agentringmc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/AgentRingMC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/AgentRing.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/AgentRingMC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "codeplexbug08_ewd840mc1",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840MC1.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840MC1.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "codeplexbug08_ewd840mc2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840MC2.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840MC2.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "codeplexbug08_ewd840mc3",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840MC3.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840MC3.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "codeplexbug08_ewd840mc4",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840MC4.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840MC4.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "codeplexbug08_inlinemc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/InlineMC.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/EWD840.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/InlineMC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "codeplexbug08_mc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/MC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/CodeplexBug8.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/MC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "codeplexbug08_mca",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/MCa.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/CodeplexBug8.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/CodePlexBug08/MCa.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "doinitfunctor_doinitfunctorevalexception",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorEvalException.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorEvalException.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "doinitfunctor_doinitfunctorinvariant",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorInvariant.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorInvariant.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "doinitfunctor_doinitfunctorinvariantcontinue_continue",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-continue",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorInvariantContinue.cfg",
+    expect_exit_codes = [0],
+    expect_output = [
+        "^Model checking completed\\. No error has been found\\.$",
+        "Invariant Inv is violated",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorInvariantContinue.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "doinitfunctor_doinitfunctorinvariantcontinue",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorInvariantContinue.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorInvariantContinue.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "doinitfunctor_doinitfunctorminimalerrorstack",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorMinimalErrorStack.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorMinimalErrorStack.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "doinitfunctor_doinitfunctorproperty",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorProperty.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/DoInitFunctor/DoInitFunctorProperty.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "ewd840_mc06",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EWD840/MC06.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EWD840/EWD840.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EWD840/MC06.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "evalorder_initevalorder1",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrder1.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/Base.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrder.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "evalorder_initevalorder2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrder2.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/Base.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrder.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "evalorder_initevalorder3",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrder3.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/Base.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrder.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "evalorder_initevalorder4",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrder4.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/Base.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrder.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "evalorder_initevalorderbasic",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrderBasic.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/EvalOrder/InitEvalOrderBasic.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "loop_systemloop",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Loop/SystemLoop.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Loop/SystemLoop.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "loop_systemloopweakfair",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Loop/SystemLoopWeakFair.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/Loop/SystemLoop.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "moduleoverwrites_moduleoverwrites",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/ModuleOverwrites/ModuleOverwrites.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/ModuleOverwrites/ModuleOverwrites.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "printtracerace_mc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/PrintTraceRace/MC.cfg",
+    expect_exit_codes = [76],
+    modules = ["@tlaplus//:tlatools/org.lamport.tlatools/test-model/PrintTraceRace/PrintTraceRace.tla"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/PrintTraceRace/MC.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "tsnapshot_mc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TSnapShot/MC.cfg",
+    expect_exit_codes = [76],
+    modules = ["@tlaplus//:tlatools/org.lamport.tlatools/test-model/TSnapShot/TSnapShot.tla"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/TSnapShot/MC.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "voteproof_mc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/VoteProof/MC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/VoteProof/Consensus.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/VoteProof/FiniteSets.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/VoteProof/TLAPS.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/VoteProof/VoteProof.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/VoteProof/MC.tla",
+    tags = ["manual"],
+)
+
+acceptance_cli_test(
+    name = "coverage_a",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/A.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/A.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_b",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/B.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/B.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_c",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/C.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/C.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_coveragestatistics",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/CoverageStatistics.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/CoverageStatistics.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_d",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/D.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/D.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_e",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/E.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/E.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_f",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/F.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/F.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_g",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/G.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/G.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_github314",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/Github314.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/Github314.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_github377",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/Github377.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/Github377.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_h",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/H.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/H.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_i",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/I.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/I.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_j",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/J.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/J.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_k",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/K.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/K.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "coverage_l",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-deadlock",
+        "-coverage",
+        "9999",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/L.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/coverage/L.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_bakery",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Bakery.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Bakery.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_cbakery",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/CBakery.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/CBakery.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_cdiningphilosophers",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/CDiningPhilosophers.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/CDiningPhilosophers.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_detlefspec",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/DetlefSpec.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/DetlefSpec.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_dijkstra1",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Dijkstra1.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Dijkstra1.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_diningphilosophers",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/DiningPhilosophers.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/DiningPhilosophers.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_euclid",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Euclid.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Euclid.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_euclid3",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Euclid3.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Euclid3.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_evenodd",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/EvenOdd.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/EvenOdd.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_fairseq",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FairSeq.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FairSeq.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_fastmutex",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutex.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutex.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_fastmutex2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutex2.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutex2.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_fastmutex3",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutex3.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutex3.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_fastmutexwithgoto",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutexWithGoto.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutexWithGoto.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_fastmutexwithgoto2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutexWithGoto2.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/FastMutexWithGoto2.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_fischer",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Fischer.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Fischer.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_mergesort",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/MergeSort.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/MergeSort.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_peterson",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Peterson.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Peterson.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_quicksort",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Quicksort.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Quicksort.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_quicksort2procs",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Quicksort2Procs.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/Quicksort2Procs.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_quicksortmacro",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/QuicksortMacro.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/QuicksortMacro.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_rab",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/RAB.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/RAB.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_realquicksort",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/RealQuicksort.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/RealQuicksort.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_realquicksort2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/RealQuicksort2.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/RealQuicksort2.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_sbb",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/SBB.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/SBB.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_semaphoremutex",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/SemaphoreMutex.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/SemaphoreMutex.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_starkmutex",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/StarkMutex.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/StarkMutex.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_synccons",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/SyncCons.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/SyncCons.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_treebarrier",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/TreeBarrier.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/TreeBarrier.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_uleuclid",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/ULEuclid.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/ULEuclid.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_ulevenodd",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/ULEvenOdd.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/ULEvenOdd.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "pcal_ulquicksortmacro",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/ULQuicksortMacro.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/pcal/ULQuicksortMacro.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_example1",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/Example1.cfg",
+    expect = "property",
+    mode = "simulate",
+    sim_depth = 11,
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/Example1.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_example2",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/Example2.cfg",
+    expect = "property",
+    mode = "simulate",
+    sim_depth = 11,
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/Example2.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_basicmultitrace_mc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MC.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_basicmultitrace_mcactionprop",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCActionProp.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "simulation_basicmultitrace_mcactionpropbadeval",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCActionPropBadEval.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "simulation_basicmultitrace_mcbadinvinitstate",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCBadInvInitState.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "simulation_basicmultitrace_mcbadinvnoninitstate",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCBadInvNonInitState.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_basicmultitrace_mcinv",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCInv.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_basicmultitrace_mcinvinitstate",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCInvInitState.cfg",
+    expect = "invariant",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_basicmultitrace_mclivenessprop",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCLivenessProp.cfg",
+    expect = "property",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    with_aot = True,
+)
+
+acceptance_cli_test(
+    name = "simulation_basicmultitrace_mcunderspecinit",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCUnderspecInit.cfg",
+    expect_exit_codes = [255],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    tlc_compatible = True,
+)
+
+acceptance_cli_test(
+    name = "simulation_basicmultitrace_mcunderspecnext",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "1",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCUnderspecNext.cfg",
+    expect_exit_codes = [75],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    tlc_compatible = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_basicmultitrace_mcwithactionconstraint",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCWithActionConstraint.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_basicmultitrace_mcwithconstraint",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/MCWithConstraint.cfg",
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/BasicMultiTrace/BasicMultiTrace.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "simulation_nqspec_mc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/NQSpec/MC.cfg",
+    mode = "simulate",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/NQSpec/NQSpec.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/NQSpec/NQSpecImpliesQSpec.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/NQSpec/QSpec.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/simulation/NQSpec/MC.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation: quotient graph misses violation).
+# EisTLA mathematically detects the true temporal property violation (exit 13, verified without SYMMETRY).
+acceptance_cli_test(
+    name = "symmetry_april20amc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April20aMC.cfg",
+    expect_exit_codes = [13],
+    expect_output = ["Temporal properties were violated\\."],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April20a.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April20aMC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation: quotient graph misses violation).
+# EisTLA mathematically detects the true temporal property violation (exit 13, verified without SYMMETRY).
+acceptance_cli_test(
+    name = "symmetry_april20bmc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April20bMC.cfg",
+    expect_exit_codes = [13],
+    expect_output = ["Temporal properties were violated\\."],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April20b.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April20bMC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation: quotient graph misses violation).
+# EisTLA mathematically detects the true temporal property violation (exit 13, verified without SYMMETRY).
+acceptance_cli_test(
+    name = "symmetry_april21mc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April21MC.cfg",
+    expect_exit_codes = [13],
+    expect_output = ["Temporal properties were violated\\."],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April21.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April21MC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation: quotient graph reports false violation).
+# EisTLA mathematically confirms liveness holds (exit 0, verified without SYMMETRY).
+acceptance_cli_test(
+    name = "symmetry_april22mc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April22MC.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April22.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April22MC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation: quotient graph misses violation).
+# EisTLA mathematically detects the true temporal property violation (exit 13, verified without SYMMETRY).
+acceptance_cli_test(
+    name = "symmetry_april25mc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April25MC.cfg",
+    expect_exit_codes = [13],
+    expect_output = ["Temporal properties were violated\\."],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April25.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April25MC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation)
+acceptance_tlc_test(
+    name = "symmetry_april29mc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April29MC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April29.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April29MC.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation: quotient graph reports false violation).
+# EisTLA mathematically confirms liveness holds (exit 0, verified without SYMMETRY).
+acceptance_cli_test(
+    name = "symmetry_april29dmc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April29dMC.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April29.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/April29dMC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation)
+acceptance_tlc_test(
+    name = "symmetry_choosetableausymmetrymc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/ChooseTableauSymmetryMC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/ChooseTableauSymmetry.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/ChooseTableauSymmetryMC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "symmetry_choosetableausymmetrymca",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/ChooseTableauSymmetryMCa.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/ChooseTableauSymmetry.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/ChooseTableauSymmetryMCa.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "symmetry_errortraceconstructionmc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/ErrorTraceConstructionMC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/ErrorTraceConstruction.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/ErrorTraceConstructionMC.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC v1.7.4 symmetry+liveness bug: "Fails to find error in Prop1").
+# EisTLA mathematically detects the true temporal property violation (exit 13) while TLC v1.7.4 exits 0.
+acceptance_cli_test(
+    name = "symmetry_longmc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/LongMC.cfg",
+    expect_exit_codes = [13],
+    expect_output = ["Temporal properties were violated\\."],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/SymmetryLivenessLong.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/LongMC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation)
+acceptance_tlc_test(
+    name = "symmetry_longmca",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/LongMCa.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/SymmetryLivenessLong.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/LongMCa.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC v1.7.4 symmetry+liveness bug: "Fails to find error in Prop1").
+# EisTLA mathematically detects the true temporal property violation (exit 13) while TLC v1.7.4 exits 0.
+acceptance_cli_test(
+    name = "symmetry_mc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/MC.cfg",
+    expect_exit_codes = [13],
+    expect_output = ["Temporal properties were violated\\."],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/SymmetryLiveness3.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/MC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation)
+acceptance_tlc_test(
+    name = "symmetry_mca",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/MCa.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/SymmetryLiveness3.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/MCa.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation)
+acceptance_tlc_test(
+    name = "symmetry_may09mc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/May09MC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/May09.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/May09MC.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation: quotient graph reports false violation).
+# EisTLA mathematically confirms liveness holds (exit 0, verified without SYMMETRY).
+acceptance_cli_test(
+    name = "symmetry_may09dmc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/May09dMC.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/May09.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/May09dMC.tla",
+    tlc_compatible = False,
+)
+
+acceptance_tlc_test(
+    name = "symmetry_nosymmetrylivenesstableaumc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/NoSymmetryLivenessTableauMC.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/SymmetryLivenessTableau.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/NoSymmetryLivenessTableauMC.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation: quotient graph reports false violation).
+# EisTLA mathematically confirms liveness holds (exit 0, verified without SYMMETRY).
+acceptance_cli_test(
+    name = "symmetry_symmetrylivenesstableaumc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/SymmetryLivenessTableauMC.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/SymmetryLivenessTableau.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/SymmetryLivenessTableauMC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation)
+acceptance_tlc_test(
+    name = "symmetry_tableausymmetrymc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/TableauSymmetryMC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/TableauSymmetry.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/TableauSymmetryMC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "symmetry_unsymmetricmca",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/UnsymmetricMCA.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/Unsymmetric.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/UnsymmetricMCA.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "symmetry_unsymmetricmcb",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/UnsymmetricMCB.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/Unsymmetric.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/UnsymmetricMCB.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation: quotient graph reports false violation).
+# EisTLA mathematically confirms liveness holds (exit 0, verified without SYMMETRY).
+acceptance_cli_test(
+    name = "symmetry_nq_mc",
+    cli_args = [
+        "-deadlock",
+        "-workers",
+        "4",
+        "-fp",
+        "0",
+        "-seed",
+        "1",
+        "-lncheck",
+        "final",
+    ],
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/NQ/MC.cfg",
+    expect_exit_codes = [0],
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/NQ/NQSpec.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/NQ/MC.tla",
+    tlc_compatible = False,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation)
+acceptance_tlc_test(
+    name = "symmetry_nq_mca",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/NQ/MCa.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/NQ/NQSpec.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/NQ/MCa.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation)
+acceptance_tlc_test(
+    name = "symmetry_onebitmutex_onebitmutexmc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/OneBitMutex/OneBitMutexMC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/OneBitMutex/OneBitMutex.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/OneBitMutex/OneBitMutexMC.tla",
+    with_aot = True,
+)
+
+acceptance_tlc_test(
+    name = "symmetry_onebitmutex_onebitmutexnosymmetrymc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/OneBitMutex/OneBitMutexNoSymmetryMC.cfg",
+    expect = "property",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/OneBitMutex/OneBitMutex.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/OneBitMutex/OneBitMutexNoSymmetryMC.tla",
+    with_aot = True,
+)
+
+# NOTE: @Ignore upstream (known TLC symmetry+liveness limitation)
+acceptance_tlc_test(
+    name = "symmetry_twophasecommit_mc",
+    config = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/TwoPhaseCommit/MC.cfg",
+    modules = [
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/TwoPhaseCommit/DistributedCommit.tla",
+        "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/TwoPhaseCommit/TwoPhaseCommit.tla",
+    ],
+    spec = "@tlaplus//:tlatools/org.lamport.tlatools/test-model/symmetry/TwoPhaseCommit/MC.tla",
+    with_aot = True,
+)

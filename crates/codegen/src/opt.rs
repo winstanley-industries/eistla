@@ -176,6 +176,7 @@ pub struct SpecAnalysis<'a> {
 
 /// Analyzes `spec` in a single fast pass without modifying any HIR nodes.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn analyze_spec(spec: &CompiledSpec) -> SpecAnalysis<'_> {
     let mut static_shapes = Vec::new();
     let mut shape_id_by_fields = HashMap::new();
@@ -204,6 +205,10 @@ pub fn analyze_spec(spec: &CompiledSpec) -> SpecAnalysis<'_> {
     let can_bind_fast_act: Vec<bool> = (0..n_ops)
         .map(|i| {
             !op_has_cyclic_zero_ary_let[i]
+                && !matches!(
+                    &spec.ops[i].body,
+                    OpBody::Expr(HirExpr::FuncCtor { .. } | HirExpr::RecFunc { .. })
+                )
                 && (spec.ops[i].params.iter().any(|p| p.arity > 0)
                     || spec.ops[i].level == OpLevel::Action)
                 && fast_can_bind_next[i]
@@ -632,8 +637,17 @@ fn expr_may_bind_next(
                 }
             }) || op_flags.get(idx).copied().unwrap_or(false)
         }
-        HirExpr::Lambda { body, .. } | HirExpr::Exists { body, .. } => {
+        HirExpr::Lambda { body, .. }
+        | HirExpr::Exists { body, .. }
+        | HirExpr::FuncCtor { body, .. }
+        | HirExpr::RecFunc { body, .. } => {
             expr_may_bind_next(spec, body, op_flags, treat_overridable_as_binding)
+        }
+        HirExpr::FuncApp { func, args, .. } => {
+            expr_may_bind_next(spec, func, op_flags, treat_overridable_as_binding)
+                || args
+                    .iter()
+                    .any(|a| expr_may_bind_next(spec, a, op_flags, treat_overridable_as_binding))
         }
         HirExpr::And(items, _) | HirExpr::Or(items, _) => items
             .iter()
@@ -725,7 +739,9 @@ fn mark_ops_in_action_spine(
                 mark_ops_in_action_spine(it, can_bind_fast_act, called, changed);
             }
         }
-        HirExpr::Exists { binders, body, .. } => {
+        HirExpr::Exists { binders, body, .. }
+        | HirExpr::FuncCtor { binders, body, .. }
+        | HirExpr::RecFunc { binders, body, .. } => {
             for b in binders {
                 mark_ops_in_value_expr(&b.set, called, changed);
             }
@@ -759,6 +775,12 @@ fn mark_ops_in_action_spine(
                 mark_ops_in_value_expr(&d.body, called, changed);
             }
             mark_ops_in_action_spine(body, can_bind_fast_act, called, changed);
+        }
+        HirExpr::FuncApp { func, args, .. } => {
+            for a in args {
+                mark_ops_in_value_expr(a, called, changed);
+            }
+            mark_ops_in_action_spine(func, can_bind_fast_act, called, changed);
         }
         HirExpr::OpCall { op, args, .. } => {
             let idx = usize::from(op.0);
@@ -893,6 +915,79 @@ pub fn expr_calls_op(expr: &HirExpr, target_op: OpId) -> bool {
     found
 }
 
+const fn is_expensive_builtin(op: BuiltinOp) -> bool {
+    matches!(
+        op,
+        BuiltinOp::SelectSeq
+            | BuiltinOp::SortSeq
+            | BuiltinOp::Permutations
+            | BuiltinOp::MapThenFoldSet
+            | BuiltinOp::FoldSet
+            | BuiltinOp::Quantify
+            | BuiltinOp::KSubset
+            | BuiltinOp::ChooseUnique
+            | BuiltinOp::FoldBag
+            | BuiltinOp::MapThenFoldBag
+            | BuiltinOp::AntiFunction
+            | BuiltinOp::FoldFunction
+            | BuiltinOp::FoldFunctionOnSet
+            | BuiltinOp::SetToSeq
+            | BuiltinOp::SetToSeqs
+            | BuiltinOp::SelectInSubSeq
+            | BuiltinOp::SelectLastInSeq
+            | BuiltinOp::SelectLastInSubSeq
+            | BuiltinOp::RemoveFirstMatch
+            | BuiltinOp::LongestCommonPrefix
+            | BuiltinOp::FoldSeq
+            | BuiltinOp::FoldLeft
+            | BuiltinOp::FoldRight
+            | BuiltinOp::FoldLeftDomain
+            | BuiltinOp::FoldRightDomain
+            | BuiltinOp::Suffixes
+            | BuiltinOp::AllSubSeqs
+            | BuiltinOp::ReplaceFirstSubSeq
+            | BuiltinOp::ReplaceAllSubSeqs
+            | BuiltinOp::RelationTransitiveClosure
+            | BuiltinOp::CausalOrder
+            | BuiltinOp::GraphsSimplePath
+            | BuiltinOp::GraphsAreConnectedIn
+            | BuiltinOp::GraphsIsStronglyConnected
+            | BuiltinOp::UndirectedSimplePath
+            | BuiltinOp::UndirectedAreConnectedIn
+            | BuiltinOp::UndirectedConnectedComponents
+            | BuiltinOp::AssertError
+            | BuiltinOp::TLCCache
+            | BuiltinOp::ToJson
+            | BuiltinOp::ToJsonArray
+            | BuiltinOp::ToJsonObject
+            | BuiltinOp::JsonSerialize
+            | BuiltinOp::JsonDeserialize
+            | BuiltinOp::NdJsonSerialize
+            | BuiltinOp::NdJsonDeserialize
+            | BuiltinOp::ToCBOR
+            | BuiltinOp::FromCBOR
+            | BuiltinOp::CBORSerialize
+            | BuiltinOp::CBORDeserialize
+            | BuiltinOp::IOSerialize
+            | BuiltinOp::IODeserialize
+            | BuiltinOp::Serialize
+            | BuiltinOp::Deserialize
+            | BuiltinOp::IOExec
+            | BuiltinOp::IOEnvExec
+            | BuiltinOp::IOExecTemplate
+            | BuiltinOp::IOEnvExecTemplate
+            | BuiltinOp::IOEnv
+            | BuiltinOp::CSVWrite
+            | BuiltinOp::CSVWriteRecord
+            | BuiltinOp::CSVRead
+            | BuiltinOp::CSVRecords
+            | BuiltinOp::SVGElemToString
+            | BuiltinOp::NodesOfDirectedMultiGraph
+            | BuiltinOp::DotDiGraph
+            | BuiltinOp::ChiSquare
+    )
+}
+
 fn expr_is_nontrivial(expr: &HirExpr) -> bool {
     let mut non_triv = matches!(
         expr,
@@ -904,16 +999,15 @@ fn expr_is_nontrivial(expr: &HirExpr) -> bool {
             | HirExpr::SetFilter { .. }
             | HirExpr::SetMap { .. }
             | HirExpr::FuncCtor { .. }
+            | HirExpr::RecFunc { .. }
             | HirExpr::BigUnion(_, _)
             | HirExpr::Subset(_, _)
             | HirExpr::Cross(_, _)
             | HirExpr::FuncSet { .. }
             | HirExpr::Enabled(_, _)
-            | HirExpr::Builtin {
-                op: BuiltinOp::SelectSeq | BuiltinOp::SortSeq | BuiltinOp::Permutations,
-                ..
-            }
-    );
+            | HirExpr::EnabledScope { .. }
+            | HirExpr::ActionCompose(_, _, _)
+    ) || matches!(expr, HirExpr::Builtin { op, .. } if is_expensive_builtin(*op));
     if !non_triv {
         visit_expr_children(expr, &mut |child| {
             if !non_triv && expr_is_nontrivial(child) {
@@ -952,16 +1046,15 @@ fn expr_is_expensive_rec(
             | HirExpr::SetFilter { .. }
             | HirExpr::SetMap { .. }
             | HirExpr::FuncCtor { .. }
+            | HirExpr::RecFunc { .. }
             | HirExpr::BigUnion(_, _)
             | HirExpr::Subset(_, _)
             | HirExpr::Cross(_, _)
             | HirExpr::FuncSet { .. }
             | HirExpr::Enabled(_, _)
-            | HirExpr::Builtin {
-                op: BuiltinOp::SelectSeq | BuiltinOp::SortSeq | BuiltinOp::Permutations,
-                ..
-            }
-    );
+            | HirExpr::EnabledScope { .. }
+            | HirExpr::ActionCompose(_, _, _)
+    ) || matches!(expr, HirExpr::Builtin { op, .. } if is_expensive_builtin(*op));
     if direct {
         return true;
     }
@@ -1351,6 +1444,25 @@ fn collect_licm_rec<'a>(
                 hidden_locals.remove(&l);
             }
         }
+        HirExpr::RecFunc {
+            self_local,
+            binders,
+            body,
+            ..
+        } => {
+            let mut added = Vec::new();
+            for b in binders {
+                collect_licm_rec(&b.set, hidden_locals, out);
+                insert_pattern_locals(&b.pattern, hidden_locals, &mut added);
+            }
+            if hidden_locals.insert(*self_local) {
+                added.push(*self_local);
+            }
+            collect_licm_rec(body, hidden_locals, out);
+            for l in added {
+                hidden_locals.remove(&l);
+            }
+        }
         HirExpr::Choose { binder, body, .. }
         | HirExpr::SetFilter {
             binder, pred: body, ..
@@ -1403,7 +1515,11 @@ fn collect_licm_rec<'a>(
                 collect_licm_rec(f, hidden_locals, out);
             }
         }
-        HirExpr::Prime(_, _) | HirExpr::Unchanged(_, _) | HirExpr::Enabled(_, _) => {}
+        HirExpr::Prime(_, _)
+        | HirExpr::Unchanged(_, _)
+        | HirExpr::Enabled(_, _)
+        | HirExpr::EnabledScope { .. }
+        | HirExpr::ActionCompose(_, _, _) => {}
         _ => visit_expr_children(expr, &mut |child| {
             collect_licm_rec(child, hidden_locals, out);
         }),
@@ -1428,6 +1544,11 @@ fn insert_pattern_locals(
                 }
             }
         }
+        BinderPattern::NestedTuple(pats) => {
+            for sub in pats {
+                insert_pattern_locals(sub, hidden, added);
+            }
+        }
     }
 }
 
@@ -1441,15 +1562,12 @@ fn is_hoist_worth(expr: &HirExpr) -> bool {
             | HirExpr::SetFilter { .. }
             | HirExpr::SetMap { .. }
             | HirExpr::FuncCtor { .. }
+            | HirExpr::RecFunc { .. }
             | HirExpr::BigUnion(_, _)
             | HirExpr::Subset(_, _)
             | HirExpr::Cross(_, _)
             | HirExpr::Domain(_, _)
-            | HirExpr::Builtin {
-                op: BuiltinOp::SelectSeq | BuiltinOp::SortSeq | BuiltinOp::Permutations,
-                ..
-            }
-    )
+    ) || matches!(expr, HirExpr::Builtin { op, .. } if is_expensive_builtin(*op))
 }
 
 fn is_pure_hoistable(expr: &HirExpr, forbidden: &HashSet<LocalId>) -> bool {
@@ -1457,6 +1575,7 @@ fn is_pure_hoistable(expr: &HirExpr, forbidden: &HashSet<LocalId>) -> bool {
     is_pure_hoistable_rec(expr, forbidden, &mut locally_bound)
 }
 
+#[allow(clippy::too_many_lines)]
 fn is_pure_hoistable_rec(
     expr: &HirExpr,
     forbidden: &HashSet<LocalId>,
@@ -1471,17 +1590,69 @@ fn is_pure_hoistable_rec(
         HirExpr::Prime(_, _)
         | HirExpr::Unchanged(_, _)
         | HirExpr::Enabled(_, _)
+        | HirExpr::EnabledScope { .. }
         | HirExpr::LocalCall { .. }
         | HirExpr::OpRef { .. }
         | HirExpr::Lambda { .. }
+        | HirExpr::RecFunc { .. }
         | HirExpr::Always(_, _)
         | HirExpr::Eventually(_, _)
         | HirExpr::LeadsTo(_, _, _)
+        | HirExpr::WhilePlus(_, _, _)
+        | HirExpr::TempForall { .. }
+        | HirExpr::TempExists { .. }
+        | HirExpr::ActionCompose(_, _, _)
+        | HirExpr::Real(_, _)
+        | HirExpr::Unbounded(_)
         | HirExpr::BoxAction { .. }
+        | HirExpr::AngleAction { .. }
         | HirExpr::WeakFairness { .. }
         | HirExpr::StrongFairness { .. }
         | HirExpr::Builtin {
-            op: BuiltinOp::Print | BuiltinOp::PrintT | BuiltinOp::Assert | BuiltinOp::RandomElement,
+            op:
+                BuiltinOp::Print
+                | BuiltinOp::PrintT
+                | BuiltinOp::Assert
+                | BuiltinOp::AssertEq
+                | BuiltinOp::AssertError
+                | BuiltinOp::TLCModelValue
+                | BuiltinOp::RandomElement
+                | BuiltinOp::RandomSubset
+                | BuiltinOp::RandomSetOfSubsets
+                | BuiltinOp::TestRandomSetOfSubsets
+                | BuiltinOp::JavaTime
+                | BuiltinOp::TLCEval
+                | BuiltinOp::TLCDefer
+                | BuiltinOp::ToolboxTETrace
+                | BuiltinOp::ToolboxTEPosition
+                | BuiltinOp::TLCGet
+                | BuiltinOp::TLCSet
+                | BuiltinOp::TLCGetOrDefault
+                | BuiltinOp::Trace
+                | BuiltinOp::CounterExample
+                | BuiltinOp::PickSuccessor
+                | BuiltinOp::TLCCache
+                | BuiltinOp::JsonSerialize
+                | BuiltinOp::JsonDeserialize
+                | BuiltinOp::NdJsonSerialize
+                | BuiltinOp::NdJsonDeserialize
+                | BuiltinOp::CBORSerialize
+                | BuiltinOp::CBORDeserialize
+                | BuiltinOp::FromCBOR
+                | BuiltinOp::DotDiGraph
+                | BuiltinOp::IOSerialize
+                | BuiltinOp::IODeserialize
+                | BuiltinOp::Serialize
+                | BuiltinOp::Deserialize
+                | BuiltinOp::IOExec
+                | BuiltinOp::IOEnvExec
+                | BuiltinOp::IOExecTemplate
+                | BuiltinOp::IOEnvExecTemplate
+                | BuiltinOp::IOEnv
+                | BuiltinOp::CSVWrite
+                | BuiltinOp::CSVWriteRecord
+                | BuiltinOp::CSVRead
+                | BuiltinOp::CSVRecords,
             ..
         } => return false,
         _ => {}
@@ -1567,11 +1738,55 @@ fn expr_has_any_side_effect_or_prime_with_spec(
         HirExpr::Prime(_, _)
         | HirExpr::Unchanged(_, _)
         | HirExpr::Enabled(_, _)
+        | HirExpr::EnabledScope { .. }
         | HirExpr::Const { .. }
         | HirExpr::OpRef { .. }
         | HirExpr::LocalCall { .. }
         | HirExpr::Builtin {
-            op: BuiltinOp::Print | BuiltinOp::PrintT | BuiltinOp::Assert | BuiltinOp::RandomElement,
+            op:
+                BuiltinOp::Print
+                | BuiltinOp::PrintT
+                | BuiltinOp::Assert
+                | BuiltinOp::AssertEq
+                | BuiltinOp::AssertError
+                | BuiltinOp::TLCModelValue
+                | BuiltinOp::RandomElement
+                | BuiltinOp::RandomSubset
+                | BuiltinOp::RandomSetOfSubsets
+                | BuiltinOp::TestRandomSetOfSubsets
+                | BuiltinOp::JavaTime
+                | BuiltinOp::TLCEval
+                | BuiltinOp::TLCDefer
+                | BuiltinOp::ToolboxTETrace
+                | BuiltinOp::ToolboxTEPosition
+                | BuiltinOp::TLCGet
+                | BuiltinOp::TLCSet
+                | BuiltinOp::TLCGetOrDefault
+                | BuiltinOp::Trace
+                | BuiltinOp::CounterExample
+                | BuiltinOp::PickSuccessor
+                | BuiltinOp::TLCCache
+                | BuiltinOp::JsonSerialize
+                | BuiltinOp::JsonDeserialize
+                | BuiltinOp::NdJsonSerialize
+                | BuiltinOp::NdJsonDeserialize
+                | BuiltinOp::CBORSerialize
+                | BuiltinOp::CBORDeserialize
+                | BuiltinOp::FromCBOR
+                | BuiltinOp::DotDiGraph
+                | BuiltinOp::IOSerialize
+                | BuiltinOp::IODeserialize
+                | BuiltinOp::Serialize
+                | BuiltinOp::Deserialize
+                | BuiltinOp::IOExec
+                | BuiltinOp::IOEnvExec
+                | BuiltinOp::IOExecTemplate
+                | BuiltinOp::IOEnvExecTemplate
+                | BuiltinOp::IOEnv
+                | BuiltinOp::CSVWrite
+                | BuiltinOp::CSVWriteRecord
+                | BuiltinOp::CSVRead
+                | BuiltinOp::CSVRecords,
             ..
         } => true,
         HirExpr::OpCall { op, .. } => match spec {
@@ -1599,7 +1814,49 @@ fn expr_has_direct_side_effect_opt(expr: &HirExpr) -> bool {
     let mut bad = matches!(
         expr,
         HirExpr::Builtin {
-            op: BuiltinOp::Print | BuiltinOp::PrintT | BuiltinOp::Assert | BuiltinOp::RandomElement,
+            op: BuiltinOp::Print
+                | BuiltinOp::PrintT
+                | BuiltinOp::Assert
+                | BuiltinOp::AssertEq
+                | BuiltinOp::AssertError
+                | BuiltinOp::TLCModelValue
+                | BuiltinOp::RandomElement
+                | BuiltinOp::RandomSubset
+                | BuiltinOp::RandomSetOfSubsets
+                | BuiltinOp::TestRandomSetOfSubsets
+                | BuiltinOp::JavaTime
+                | BuiltinOp::TLCEval
+                | BuiltinOp::TLCDefer
+                | BuiltinOp::ToolboxTETrace
+                | BuiltinOp::ToolboxTEPosition
+                | BuiltinOp::TLCGet
+                | BuiltinOp::TLCSet
+                | BuiltinOp::TLCGetOrDefault
+                | BuiltinOp::Trace
+                | BuiltinOp::CounterExample
+                | BuiltinOp::PickSuccessor
+                | BuiltinOp::TLCCache
+                | BuiltinOp::JsonSerialize
+                | BuiltinOp::JsonDeserialize
+                | BuiltinOp::NdJsonSerialize
+                | BuiltinOp::NdJsonDeserialize
+                | BuiltinOp::CBORSerialize
+                | BuiltinOp::CBORDeserialize
+                | BuiltinOp::FromCBOR
+                | BuiltinOp::DotDiGraph
+                | BuiltinOp::IOSerialize
+                | BuiltinOp::IODeserialize
+                | BuiltinOp::Serialize
+                | BuiltinOp::Deserialize
+                | BuiltinOp::IOExec
+                | BuiltinOp::IOEnvExec
+                | BuiltinOp::IOExecTemplate
+                | BuiltinOp::IOEnvExecTemplate
+                | BuiltinOp::IOEnv
+                | BuiltinOp::CSVWrite
+                | BuiltinOp::CSVWriteRecord
+                | BuiltinOp::CSVRead
+                | BuiltinOp::CSVRecords,
             ..
         }
     );
@@ -1626,6 +1883,7 @@ pub(crate) fn pattern_binds_local(pat: &BinderPattern, target: LocalId) -> bool 
             }
             false
         }
+        BinderPattern::NestedTuple(pats) => pats.iter().any(|sub| pattern_binds_local(sub, target)),
     }
 }
 
@@ -1821,13 +2079,14 @@ pub fn try_func_without(expr: &HirExpr) -> Option<FuncWithoutMatch<'_>> {
 /// indexing helpers (`Head`/`Tail`/`SubSeq`), or `CASE` that can raise evaluation errors or
 /// alter short-circuit semantics when `SetFilter` evaluation is fused with an outer loop.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn expr_can_div_mod_or_side_fx(expr: &HirExpr) -> bool {
     let mut bad = matches!(
         expr,
         HirExpr::Choose { .. }
             | HirExpr::Case { .. }
             | HirExpr::BinOp {
-                op: BinOp::IntDiv | BinOp::Mod,
+                op: BinOp::IntDiv | BinOp::Mod | BinOp::RealDiv,
                 ..
             }
             | HirExpr::Builtin {
@@ -1835,9 +2094,123 @@ pub fn expr_can_div_mod_or_side_fx(expr: &HirExpr) -> bool {
                     | BuiltinOp::PrintT
                     | BuiltinOp::Assert
                     | BuiltinOp::RandomElement
+                    | BuiltinOp::RandomSubset
+                    | BuiltinOp::RandomSetOfSubsets
+                    | BuiltinOp::TestRandomSetOfSubsets
+                    | BuiltinOp::JavaTime
+                    | BuiltinOp::TLCEval
+                    | BuiltinOp::TLCFP
+                    | BuiltinOp::TLCDefer
+                    | BuiltinOp::ToolboxTETrace
+                    | BuiltinOp::ToolboxTEPosition
+                    | BuiltinOp::TLCGet
+                    | BuiltinOp::TLCSet
                     | BuiltinOp::Head
                     | BuiltinOp::Tail
-                    | BuiltinOp::SubSeq,
+                    | BuiltinOp::SubSeq
+                    | BuiltinOp::InsertAt
+                    | BuiltinOp::Warshall
+                    | BuiltinOp::IsABag
+                    | BuiltinOp::BagToSet
+                    | BuiltinOp::SetToBag
+                    | BuiltinOp::BagIn
+                    | BuiltinOp::CopiesIn
+                    | BuiltinOp::BagAdd
+                    | BuiltinOp::BagSub
+                    | BuiltinOp::BagLeq
+                    | BuiltinOp::BagUnion
+                    | BuiltinOp::SubBag
+                    | BuiltinOp::BagOfAll
+                    | BuiltinOp::BagCardinality
+                    | BuiltinOp::MapThenFoldSet
+                    | BuiltinOp::FoldSet
+                    | BuiltinOp::Quantify
+                    | BuiltinOp::KSubset
+                    | BuiltinOp::ChooseUnique
+                    | BuiltinOp::FoldBag
+                    | BuiltinOp::MapThenFoldBag
+                    | BuiltinOp::IsInjective
+                    | BuiltinOp::AntiFunction
+                    | BuiltinOp::FoldFunction
+                    | BuiltinOp::FoldFunctionOnSet
+                    | BuiltinOp::SetToSeq
+                    | BuiltinOp::SetToSeqs
+                    | BuiltinOp::Contains
+                    | BuiltinOp::SelectInSubSeq
+                    | BuiltinOp::SelectLastInSeq
+                    | BuiltinOp::SelectLastInSubSeq
+                    | BuiltinOp::RemoveFirst
+                    | BuiltinOp::RemoveFirstMatch
+                    | BuiltinOp::IsPrefix
+                    | BuiltinOp::IsStrictPrefix
+                    | BuiltinOp::IsSuffix
+                    | BuiltinOp::IsStrictSuffix
+                    | BuiltinOp::LongestCommonPrefix
+                    | BuiltinOp::FoldSeq
+                    | BuiltinOp::FoldLeft
+                    | BuiltinOp::FoldRight
+                    | BuiltinOp::FoldLeftDomain
+                    | BuiltinOp::FoldRightDomain
+                    | BuiltinOp::Suffixes
+                    | BuiltinOp::AllSubSeqs
+                    | BuiltinOp::ReplaceFirstSubSeq
+                    | BuiltinOp::ReplaceAllSubSeqs
+                    | BuiltinOp::RelationTransitiveClosure
+                    | BuiltinOp::BitwiseAnd
+                    | BuiltinOp::BitwiseOr
+                    | BuiltinOp::BitwiseXor
+                    | BuiltinOp::BitwiseNot
+                    | BuiltinOp::BitwiseShiftR
+                    | BuiltinOp::CombinatoricsChoose
+                    | BuiltinOp::DyadicReduce
+                    | BuiltinOp::CausalOrder
+                    | BuiltinOp::GraphsSimplePath
+                    | BuiltinOp::GraphsAreConnectedIn
+                    | BuiltinOp::GraphsIsStronglyConnected
+                    | BuiltinOp::UndirectedSimplePath
+                    | BuiltinOp::UndirectedAreConnectedIn
+                    | BuiltinOp::UndirectedConnectedComponents
+                    | BuiltinOp::AssertEq
+                    | BuiltinOp::AssertError
+                    | BuiltinOp::TLCNoOp
+                    | BuiltinOp::TLCModelValue
+                    | BuiltinOp::TLCGetOrDefault
+                    | BuiltinOp::Trace
+                    | BuiltinOp::ToTrace
+                    | BuiltinOp::CounterExample
+                    | BuiltinOp::PickSuccessor
+                    | BuiltinOp::TLCCache
+                    | BuiltinOp::ToJson
+                    | BuiltinOp::ToJsonArray
+                    | BuiltinOp::ToJsonObject
+                    | BuiltinOp::JsonSerialize
+                    | BuiltinOp::JsonDeserialize
+                    | BuiltinOp::NdJsonSerialize
+                    | BuiltinOp::NdJsonDeserialize
+                    | BuiltinOp::ToCBOR
+                    | BuiltinOp::FromCBOR
+                    | BuiltinOp::CBORSerialize
+                    | BuiltinOp::CBORDeserialize
+                    | BuiltinOp::IOSerialize
+                    | BuiltinOp::IODeserialize
+                    | BuiltinOp::Serialize
+                    | BuiltinOp::Deserialize
+                    | BuiltinOp::IOExec
+                    | BuiltinOp::IOEnvExec
+                    | BuiltinOp::IOExecTemplate
+                    | BuiltinOp::IOEnvExecTemplate
+                    | BuiltinOp::IOEnv
+                    | BuiltinOp::Atoi
+                    | BuiltinOp::CSVWrite
+                    | BuiltinOp::CSVWriteRecord
+                    | BuiltinOp::CSVRead
+                    | BuiltinOp::CSVRecords
+                    | BuiltinOp::SVGElemToString
+                    | BuiltinOp::NodeOfRingNetwork
+                    | BuiltinOp::NodesOfDirectedMultiGraph
+                    | BuiltinOp::PointOnLine
+                    | BuiltinOp::DotDiGraph
+                    | BuiltinOp::ChiSquare,
                 ..
             }
     );
@@ -1853,6 +2226,15 @@ pub fn expr_can_div_mod_or_side_fx(expr: &HirExpr) -> bool {
 
 const fn is_scalar_literal(expr: &HirExpr) -> bool {
     matches!(expr, HirExpr::Bool(_) | HirExpr::Int(_) | HirExpr::Str(_))
+}
+
+const fn scalar_literal_kind(expr: &HirExpr) -> Option<u8> {
+    match expr {
+        HirExpr::Int(_) => Some(DOM_STUTTER_REQ_INT),
+        HirExpr::Bool(_) => Some(DOM_STUTTER_REQ_BOOL),
+        HirExpr::Str(_) => Some(DOM_STUTTER_REQ_STR),
+        _ => None,
+    }
 }
 
 /// Returns `true` if `expr` may fail at runtime or perform side effects.
@@ -1878,13 +2260,10 @@ pub fn expr_can_fail_or_side_fx(expr: &HirExpr, in_dom: Option<(&HirExpr, LocalI
             lhs,
             rhs,
             ..
-        } => {
-            let is_total_eq_term = |e: &HirExpr| {
-                is_scalar_literal(e)
-                    || matches!(e, HirExpr::LocalVar { local, .. } if in_dom.is_some_and(|(_, x)| *local == x))
-            };
-            !is_total_eq_term(lhs) || !is_total_eq_term(rhs)
-        }
+        } => !matches!(
+            (scalar_literal_kind(lhs), scalar_literal_kind(rhs)),
+            (Some(a), Some(b)) if a == b
+        ),
         HirExpr::FuncApp { func, args, .. } => {
             if args.len() == 1
                 && let Some((dom_f, dom_x)) = in_dom
@@ -2342,6 +2721,25 @@ fn collect_param_field_uses(
             }
             collect_param_field_uses(spec, body, target, fields, guard_ops, visited)
         }
+        HirExpr::RecFunc {
+            self_local,
+            binders,
+            body,
+            ..
+        } => {
+            for b in binders {
+                if !collect_param_field_uses(spec, &b.set, target, fields, guard_ops, visited) {
+                    return false;
+                }
+                if pattern_binds_local(&b.pattern, target) {
+                    return true;
+                }
+            }
+            if *self_local == target {
+                return true;
+            }
+            collect_param_field_uses(spec, body, target, fields, guard_ops, visited)
+        }
         HirExpr::Choose { binder, body, .. }
         | HirExpr::SetFilter {
             binder, pred: body, ..
@@ -2404,20 +2802,67 @@ fn is_safe_param_indep_hoist_rec(
         HirExpr::Prime(_, _)
             | HirExpr::Unchanged(_, _)
             | HirExpr::Enabled(_, _)
+            | HirExpr::EnabledScope { .. }
             | HirExpr::LocalCall { .. }
             | HirExpr::Lambda { .. }
             | HirExpr::OpRef { .. }
             | HirExpr::Always(_, _)
             | HirExpr::Eventually(_, _)
             | HirExpr::LeadsTo(_, _, _)
+            | HirExpr::WhilePlus(_, _, _)
+            | HirExpr::TempForall { .. }
+            | HirExpr::TempExists { .. }
+            | HirExpr::ActionCompose(_, _, _)
+            | HirExpr::Real(_, _)
+            | HirExpr::Unbounded(_)
             | HirExpr::BoxAction { .. }
+            | HirExpr::AngleAction { .. }
             | HirExpr::WeakFairness { .. }
             | HirExpr::StrongFairness { .. }
             | HirExpr::Builtin {
                 op: BuiltinOp::Print
                     | BuiltinOp::PrintT
                     | BuiltinOp::Assert
-                    | BuiltinOp::RandomElement,
+                    | BuiltinOp::AssertEq
+                    | BuiltinOp::AssertError
+                    | BuiltinOp::TLCModelValue
+                    | BuiltinOp::RandomElement
+                    | BuiltinOp::RandomSubset
+                    | BuiltinOp::RandomSetOfSubsets
+                    | BuiltinOp::TestRandomSetOfSubsets
+                    | BuiltinOp::JavaTime
+                    | BuiltinOp::TLCEval
+                    | BuiltinOp::TLCDefer
+                    | BuiltinOp::ToolboxTETrace
+                    | BuiltinOp::ToolboxTEPosition
+                    | BuiltinOp::TLCGet
+                    | BuiltinOp::TLCSet
+                    | BuiltinOp::TLCGetOrDefault
+                    | BuiltinOp::Trace
+                    | BuiltinOp::CounterExample
+                    | BuiltinOp::PickSuccessor
+                    | BuiltinOp::TLCCache
+                    | BuiltinOp::JsonSerialize
+                    | BuiltinOp::JsonDeserialize
+                    | BuiltinOp::NdJsonSerialize
+                    | BuiltinOp::NdJsonDeserialize
+                    | BuiltinOp::CBORSerialize
+                    | BuiltinOp::CBORDeserialize
+                    | BuiltinOp::FromCBOR
+                    | BuiltinOp::DotDiGraph
+                    | BuiltinOp::IOSerialize
+                    | BuiltinOp::IODeserialize
+                    | BuiltinOp::Serialize
+                    | BuiltinOp::Deserialize
+                    | BuiltinOp::IOExec
+                    | BuiltinOp::IOEnvExec
+                    | BuiltinOp::IOExecTemplate
+                    | BuiltinOp::IOEnvExecTemplate
+                    | BuiltinOp::IOEnv
+                    | BuiltinOp::CSVWrite
+                    | BuiltinOp::CSVWriteRecord
+                    | BuiltinOp::CSVRead
+                    | BuiltinOp::CSVRecords,
                 ..
             }
     ) {
@@ -2444,6 +2889,13 @@ fn is_safe_param_indep_hoist_rec(
     ok
 }
 
+/// Literal compatibility flag: value can be compared via `=`/`#` against an integer literal.
+pub const DOM_STUTTER_REQ_INT: u8 = eistla_ir::STUTTER_REQ_INT;
+/// Literal compatibility flag: value can be compared via `=`/`#` against a boolean literal.
+pub const DOM_STUTTER_REQ_BOOL: u8 = eistla_ir::STUTTER_REQ_BOOL;
+/// Literal compatibility flag: value can be compared via `=`/`#` against a string literal.
+pub const DOM_STUTTER_REQ_STR: u8 = eistla_ir::STUTTER_REQ_STR;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DomStutterLit {
     Bool(bool),
@@ -2451,9 +2903,19 @@ enum DomStutterLit {
     Str(StrId),
 }
 
+impl DomStutterLit {
+    const fn req_mask(self) -> u8 {
+        match self {
+            Self::Int(_) => DOM_STUTTER_REQ_INT,
+            Self::Bool(_) => DOM_STUTTER_REQ_BOOL,
+            Self::Str(_) => DOM_STUTTER_REQ_STR,
+        }
+    }
+}
+
 enum DomStutterConj {
-    FalseErrorFree,
-    BoolErrorFree,
+    FalseErrorFree(u8),
+    BoolErrorFree(u8),
     Unknown,
 }
 
@@ -2506,29 +2968,31 @@ fn eval_dom_stutter_cmp(
     match op {
         BinOp::Neq => {
             if same {
-                return DomStutterConj::FalseErrorFree;
+                return DomStutterConj::FalseErrorFree(0);
             }
             if let Some(l) = lit {
+                let req = l.req_mask();
                 return if eq_lits.contains(&l) {
-                    DomStutterConj::FalseErrorFree
+                    DomStutterConj::FalseErrorFree(req)
                 } else {
-                    DomStutterConj::BoolErrorFree
+                    DomStutterConj::BoolErrorFree(req)
                 };
             }
             DomStutterConj::Unknown
         }
         BinOp::Eq => {
             if same {
-                return DomStutterConj::BoolErrorFree;
+                return DomStutterConj::BoolErrorFree(0);
             }
             if let Some(l) = lit {
+                let req = l.req_mask();
                 if eq_lits.iter().any(|&el| el != l) {
-                    return DomStutterConj::FalseErrorFree;
+                    return DomStutterConj::FalseErrorFree(req);
                 }
                 if !eq_lits.contains(&l) {
                     eq_lits.push(l);
                 }
-                return DomStutterConj::BoolErrorFree;
+                return DomStutterConj::BoolErrorFree(req);
             }
             DomStutterConj::Unknown
         }
@@ -2543,8 +3007,8 @@ fn eval_dom_stutter_conj(
     eq_lits: &mut Vec<DomStutterLit>,
 ) -> DomStutterConj {
     match expr {
-        HirExpr::Bool(false) => DomStutterConj::FalseErrorFree,
-        HirExpr::Bool(true) => DomStutterConj::BoolErrorFree,
+        HirExpr::Bool(false) => DomStutterConj::FalseErrorFree(0),
+        HirExpr::Bool(true) => DomStutterConj::BoolErrorFree(0),
         HirExpr::Not(inner, _) => {
             if let HirExpr::BinOp {
                 op: BinOp::In,
@@ -2556,7 +3020,7 @@ fn eval_dom_stutter_conj(
                 && let HirExpr::Domain(dom_f, _) = rhs.as_ref()
                 && is_var_or_prime_var(dom_f, target_var)
             {
-                return DomStutterConj::FalseErrorFree;
+                return DomStutterConj::FalseErrorFree(0);
             }
             DomStutterConj::Unknown
         }
@@ -2570,9 +3034,9 @@ fn eval_dom_stutter_conj(
                 && is_var_or_prime_var(dom_f, target_var)
             {
                 return if *op == BinOp::In {
-                    DomStutterConj::BoolErrorFree
+                    DomStutterConj::BoolErrorFree(0)
                 } else {
-                    DomStutterConj::FalseErrorFree
+                    DomStutterConj::FalseErrorFree(0)
                 };
             }
             DomStutterConj::Unknown
@@ -2584,11 +3048,16 @@ fn eval_dom_stutter_conj(
             ..
         } => eval_dom_stutter_cmp(*op, lhs, rhs, b_local, target_var, eq_lits),
         HirExpr::And(items, _) => {
+            let mut req_mask = 0u8;
             let mut all_bool = true;
             for it in items {
                 match eval_dom_stutter_conj(it, b_local, target_var, eq_lits) {
-                    DomStutterConj::FalseErrorFree => return DomStutterConj::FalseErrorFree,
-                    DomStutterConj::BoolErrorFree => {}
+                    DomStutterConj::FalseErrorFree(m) => {
+                        return DomStutterConj::FalseErrorFree(req_mask | m);
+                    }
+                    DomStutterConj::BoolErrorFree(m) => {
+                        req_mask |= m;
+                    }
                     DomStutterConj::Unknown => {
                         all_bool = false;
                         break;
@@ -2596,19 +3065,25 @@ fn eval_dom_stutter_conj(
                 }
             }
             if all_bool {
-                DomStutterConj::BoolErrorFree
+                DomStutterConj::BoolErrorFree(req_mask)
             } else {
                 DomStutterConj::Unknown
             }
         }
         HirExpr::Or(items, _) => {
+            let mut req_mask = 0u8;
             let mut all_false = true;
             let mut all_bool = true;
             for it in items {
                 let mut branch_lits = eq_lits.clone();
                 match eval_dom_stutter_conj(it, b_local, target_var, &mut branch_lits) {
-                    DomStutterConj::FalseErrorFree => {}
-                    DomStutterConj::BoolErrorFree => all_false = false,
+                    DomStutterConj::FalseErrorFree(m) => {
+                        req_mask |= m;
+                    }
+                    DomStutterConj::BoolErrorFree(m) => {
+                        req_mask |= m;
+                        all_false = false;
+                    }
                     DomStutterConj::Unknown => {
                         all_false = false;
                         all_bool = false;
@@ -2617,9 +3092,9 @@ fn eval_dom_stutter_conj(
                 }
             }
             if all_false {
-                DomStutterConj::FalseErrorFree
+                DomStutterConj::FalseErrorFree(req_mask)
             } else if all_bool {
-                DomStutterConj::BoolErrorFree
+                DomStutterConj::BoolErrorFree(req_mask)
             } else {
                 DomStutterConj::Unknown
             }
@@ -2628,17 +3103,30 @@ fn eval_dom_stutter_conj(
     }
 }
 
-/// Returns `true` when the antecedent `lhs` of `\A b \in DOMAIN v' : (lhs => rhs)` is provably
-/// error-free `FALSE` whenever `v'` is bitwise-identical to `v` and `b \in DOMAIN v'`.
+/// Returns `Some(req_mask)` when the antecedent `lhs` of `\A b \in DOMAIN v' : (lhs => rhs)` is
+/// provably error-free `FALSE` whenever `v'` is bitwise-identical to `v`, `b \in DOMAIN v'`,
+/// and every range element of `v'` is compatible with `req_mask` (`0` means unconditionally).
+#[must_use]
+pub fn forall_domain_prime_lhs_false_when_unchanged_guarded(
+    lhs: &HirExpr,
+    b_local: LocalId,
+    target_var: VarId,
+) -> Option<u8> {
+    let mut eq_lits = Vec::new();
+    match eval_dom_stutter_conj(lhs, b_local, target_var, &mut eq_lits) {
+        DomStutterConj::FalseErrorFree(req_mask) => Some(req_mask),
+        DomStutterConj::BoolErrorFree(_) | DomStutterConj::Unknown => None,
+    }
+}
+
+/// Returns `true` when the antecedent `lhs` of `\A b \in DOMAIN v' : (lhs => rhs)` is
+/// unconditionally error-free `FALSE` whenever `v'` is bitwise-identical to `v` and `b \in DOMAIN v'`.
+#[cfg(test)]
 #[must_use]
 pub fn forall_domain_prime_lhs_false_when_unchanged(
     lhs: &HirExpr,
     b_local: LocalId,
     target_var: VarId,
 ) -> bool {
-    let mut eq_lits = Vec::new();
-    matches!(
-        eval_dom_stutter_conj(lhs, b_local, target_var, &mut eq_lits),
-        DomStutterConj::FalseErrorFree
-    )
+    forall_domain_prime_lhs_false_when_unchanged_guarded(lhs, b_local, target_var) == Some(0)
 }

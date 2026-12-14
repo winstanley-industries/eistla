@@ -1,0 +1,60 @@
+load(":defs.bzl", "e2e_cli_test", "e2e_cluster_test", "e2e_tlc_test")
+
+exports_files(
+    [
+        "defs.bzl",
+        "e2e_cli_runner.sh",
+        "e2e_cluster_runner.sh",
+    ],
+    visibility = ["//tests/e2e:__subpackages__"],
+)
+
+e2e_tlc_test(
+    name = "smoke_ok",
+    config = "smoke_ok.cfg",
+    min_distinct_states = 3,
+    spec = "smoke_ok.tla",
+    with_aot = True,
+)
+
+e2e_cli_test(
+    name = "smoke_cli",
+    check_distinct_states_match = True,
+    cli_args = [
+        "-workers",
+        "1",
+        "-deadlock",
+    ],
+    config = "smoke_ok.cfg",
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    spec = "smoke_ok.tla",
+    tlc_compatible = True,
+)
+
+e2e_cli_test(
+    name = "smoke_cli_eistla_only",
+    expect_files = ["smoke_ok.rs"],
+    spec = "smoke_ok.tla",
+    subcommand = "codegen",
+    tlc_compatible = False,
+)
+
+e2e_cli_test(
+    name = "smoke_cli_badflag",
+    cli_args = ["-badflag"],
+    config = "smoke_ok.cfg",
+    expect_exit_codes = [151],
+    spec = "smoke_ok.tla",
+    tlc_compatible = True,
+    tlc_expect_exit_codes = [1],
+)
+
+e2e_cluster_test(
+    name = "smoke_cluster",
+    config = "smoke_ok.cfg",
+    expect_output = ["^Model checking completed\\. No error has been found\\.$"],
+    min_distinct_states = 3,
+    nodes = 2,
+    spec = "smoke_ok.tla",
+    tlc_compatible = True,
+)
