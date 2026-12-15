@@ -324,6 +324,7 @@ pub(crate) struct SharedNodeState {
     pub(crate) final_totals: Mutex<Option<ClusterTotals>>,
     pub(crate) final_coverage: Mutex<Option<CoverageStats>>,
     pub(crate) fatal_error: Mutex<Option<String>>,
+    pub(crate) handshake_error: Mutex<Option<String>>,
     pub(crate) has_pending_registers: AtomicBool,
     pub(crate) pending_registers: Mutex<Vec<(i64, Value)>>,
     pub(crate) collected_registers: Mutex<HashMap<i64, Value>>,
@@ -473,6 +474,7 @@ impl SharedNodeState {
             final_totals: Mutex::new(None),
             final_coverage: Mutex::new(None),
             fatal_error: Mutex::new(None),
+            handshake_error: Mutex::new(None),
             has_pending_registers: AtomicBool::new(false),
             pending_registers: Mutex::new(Vec::new()),
             collected_registers: Mutex::new(HashMap::new()),
@@ -494,6 +496,23 @@ impl SharedNodeState {
             shutdown_tx,
             server_shutdown_tx,
         }
+    }
+
+    pub(crate) fn record_handshake_error(&self, err: String) {
+        let mut slot = self
+            .handshake_error
+            .lock()
+            .expect("handshake_error lock poisoned");
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+
+    pub(crate) fn handshake_error(&self) -> Option<String> {
+        self.handshake_error
+            .lock()
+            .expect("handshake_error lock poisoned")
+            .clone()
     }
 
     pub(crate) fn codec_ctx(&self) -> CodecEvalCtx<'_> {
@@ -1326,6 +1345,15 @@ impl ClusterService for ClusterRpcServer {
                 "config_hash mismatch: peer sent 0x{:016x}, local is 0x{:016x}",
                 req.config_hash, self.shared.config_hash
             );
+        }
+
+        if !err.is_empty() {
+            self.shared.record_handshake_error(err.clone());
+            let shared_for_shutdown = Arc::clone(&self.shared);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                shared_for_shutdown.trigger_shutdown();
+            });
         }
 
         Ok(Response::new(HandshakeResponse {
@@ -3031,10 +3059,15 @@ async fn connect_and_handshake(
     let mut backoff = Duration::from_millis(10);
     let peer_u32 = u32::try_from(peer_id).unwrap_or(u32::MAX);
     let mut shutdown_rx = shared.subscribe_shutdown();
+    let aborted_err = || {
+        shared
+            .handshake_error()
+            .unwrap_or_else(|| "Cluster aborted during handshake".to_owned())
+    };
 
     loop {
         if shared.is_stopped() || *shutdown_rx.borrow() {
-            return Err("Cluster aborted during handshake".to_owned());
+            return Err(aborted_err());
         }
         let attempt_budget = deadline
             .saturating_duration_since(Instant::now())
@@ -3043,7 +3076,7 @@ async fn connect_and_handshake(
             let conn_attempt = tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => {
-                    return Err("Cluster aborted during handshake".to_owned());
+                    return Err(aborted_err());
                 }
                 res = tokio::time::timeout(attempt_budget, endpoint.connect()) => res,
             };
@@ -3062,7 +3095,7 @@ async fn connect_and_handshake(
                 let hs_attempt = tokio::select! {
                     biased;
                     () = wait_for_shutdown(&mut shutdown_rx) => {
-                        return Err("Cluster aborted during handshake".to_owned());
+                        return Err(aborted_err());
                     }
                     res = tokio::time::timeout(hs_budget, client.handshake(req)) => res,
                 };
@@ -3085,7 +3118,7 @@ async fn connect_and_handshake(
             }
         }
         if shared.is_stopped() || *shutdown_rx.borrow() {
-            return Err("Cluster aborted during handshake".to_owned());
+            return Err(aborted_err());
         }
         let now = Instant::now();
         if now >= deadline {
@@ -3097,7 +3130,7 @@ async fn connect_and_handshake(
         tokio::select! {
             biased;
             () = wait_for_shutdown(&mut shutdown_rx) => {
-                return Err("Cluster aborted during handshake".to_owned());
+                return Err(aborted_err());
             }
             () = tokio::time::sleep(sleep_for) => {}
         }

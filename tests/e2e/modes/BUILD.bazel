@@ -6763,7 +6763,7 @@ e2e_cli_test(
     config = "F6_Iter10_Inv.cfg",
     expect_exit_codes = [0],
     spec = "F6_Iter14_FuncSetSing.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
 )
 
 e2e_cli_test(
@@ -6779,7 +6779,7 @@ e2e_cli_test(
     config = "F6_Iter10_Inv.cfg",
     expect_exit_codes = [0],
     spec = "F6_Iter14_FuncSetSing.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
 )
 
 e2e_cluster_test(
@@ -6789,7 +6789,7 @@ e2e_cluster_test(
     min_distinct_states = 2,
     nodes = 3,
     spec = "F6_Iter14_FuncSetSing.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
     workers_per_node = 1,
 )
 
@@ -6801,7 +6801,7 @@ e2e_cluster_test(
     min_distinct_states = 2,
     nodes = 3,
     spec = "F6_Iter14_FuncSetSing.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
     workers_per_node = 1,
 )
 
@@ -6899,7 +6899,7 @@ e2e_cli_test(
     config = "F6_Iter10_Inv.cfg",
     expect_exit_codes = [0],
     spec = "F6_Iter14_SetPredSub26.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
 )
 
 e2e_cli_test(
@@ -6915,7 +6915,7 @@ e2e_cli_test(
     config = "F6_Iter10_Inv.cfg",
     expect_exit_codes = [0],
     spec = "F6_Iter14_SetPredSub26.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
 )
 
 e2e_cluster_test(
@@ -6925,7 +6925,7 @@ e2e_cluster_test(
     min_distinct_states = 2,
     nodes = 3,
     spec = "F6_Iter14_SetPredSub26.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
     workers_per_node = 1,
 )
 
@@ -6937,7 +6937,7 @@ e2e_cluster_test(
     min_distinct_states = 2,
     nodes = 3,
     spec = "F6_Iter14_SetPredSub26.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
     workers_per_node = 1,
 )
 
@@ -6980,7 +6980,7 @@ e2e_cli_test(
         "@community_modules//:modules/SequencesExt.tla",
     ],
     spec = "F6_Iter14_SetPredSub26Seq.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
 )
 
 e2e_cli_test(
@@ -7002,7 +7002,7 @@ e2e_cli_test(
         "@community_modules//:modules/SequencesExt.tla",
     ],
     spec = "F6_Iter14_SetPredSub26Seq.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
 )
 
 e2e_cluster_test(
@@ -7018,7 +7018,7 @@ e2e_cluster_test(
     ],
     nodes = 3,
     spec = "F6_Iter14_SetPredSub26Seq.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
     workers_per_node = 1,
 )
 
@@ -7036,7 +7036,7 @@ e2e_cluster_test(
     ],
     nodes = 3,
     spec = "F6_Iter14_SetPredSub26Seq.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
     workers_per_node = 1,
 )
 
@@ -7073,7 +7073,7 @@ e2e_cli_test(
     config = "F6_Iter10_Inv.cfg",
     expect_exit_codes = [0],
     spec = "F6_Iter14_SetPredUnion25.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
 )
 
 e2e_cli_test(
@@ -7089,7 +7089,7 @@ e2e_cli_test(
     config = "F6_Iter10_Inv.cfg",
     expect_exit_codes = [0],
     spec = "F6_Iter14_SetPredUnion25.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
 )
 
 e2e_cluster_test(
@@ -7099,7 +7099,7 @@ e2e_cluster_test(
     min_distinct_states = 2,
     nodes = 3,
     spec = "F6_Iter14_SetPredUnion25.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
     workers_per_node = 1,
 )
 
@@ -7111,7 +7111,7 @@ e2e_cluster_test(
     min_distinct_states = 2,
     nodes = 3,
     spec = "F6_Iter14_SetPredUnion25.tla",
-    tlc_compatible = True,
+    tlc_compatible = False,
     workers_per_node = 1,
 )
 

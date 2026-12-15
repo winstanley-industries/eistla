@@ -16,11 +16,15 @@ concurrency:
 
 jobs:
   bazel:
-    name: bazel ci & parity
+    name: bazel ci & parity (${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - name: Harden the runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -50,7 +54,7 @@ jobs:
         with:
           bazelisk-cache: true
           repository-cache: true
-          cache-save: ${{ github.event_name == 'push' }}
+          cache-save: ${{ github.event_name == 'push' && matrix.shard == 0 }}
           bazelrc: |
             common --color=yes
             build --disk_cache=~/.cache/bazel-disk
@@ -60,18 +64,17 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/bazel-disk
-          key: bazel-disk-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.sha }}
-          restore-keys: bazel-disk-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+          key: bazel-disk-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-s${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: bazel-disk-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-s${{ matrix.shard }}-
 
       - name: bazel ci
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          SHARD: ${{ matrix.shard }}
         run: |
-          if [ "$EVENT_NAME" = pull_request ]; then
-            bazel ci --base=HEAD^1 --//tla:engine=both
-            bazel test --config=ci --//tla:engine=both //tla/testdata/... //examples/... //tests/e2e/... //tests/acceptance/...
+          if [ "$SHARD" = "0" ]; then
+            bazel ci --shard="$SHARD/6" --//tla:engine=both
           else
-            bazel ci --//tla:engine=both
+            bazel ci --no-lint --shard="$SHARD/6" --//tla:engine=both
           fi
 
       - name: Save the disk cache
@@ -79,7 +82,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/bazel-disk
-          key: bazel-disk-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.sha }}
+          key: bazel-disk-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-s${{ matrix.shard }}-${{ github.sha }}
 
   cargo:
     name: cargo fmt, clippy & test
@@ -130,7 +133,8 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo test --workspace --exclude eistla-cli
+          cargo test -p eistla-cli --lib
 
       - name: Save Cargo and Rust toolchain cache
         if: ${{ !cancelled() }}
@@ -143,3 +147,81 @@ jobs:
             ~/.cargo/git/db
             target
           key: cargo-1.100.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+
+  cargo-aot:
+    name: cargo aot tests (${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            codeload.github.com:443
+            objects.githubusercontent.com:443
+            crates.io:443
+            index.crates.io:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            results-receiver.actions.githubusercontent.com:443
+          disable-sudo-and-containers: true
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore Cargo and Rust toolchain cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-aot-1.100.0-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-aot-1.100.0-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-
+            cargo-1.100.0-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install pinned Rust toolchain (1.100.0)
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.100.0
+          rustc --version
+
+      - name: Cargo AOT tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mapfile -t TESTS < <(
+            cargo test -p eistla-cli --bin eistla -- --list \
+              | sed -n 's/: test$//p' \
+              | LC_ALL=C sort \
+              | awk -v shard="$SHARD" -v total=4 '((NR - 1) % total) == shard { print }'
+          )
+          echo "Running ${#TESTS[@]} AOT tests in shard $SHARD/4"
+          if [ "${#TESTS[@]}" -gt 0 ]; then
+            cargo test -p eistla-cli --bin eistla -- --exact "${TESTS[@]}"
+          fi
+
+      - name: Save Cargo and Rust toolchain cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-aot-1.100.0-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}-${{ hashFiles('Cargo.lock') }}

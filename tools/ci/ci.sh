@@ -8,8 +8,8 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: bazel ci [--base=<rev> | --targets=<file>] [--no-lint] [<bazel flag>...]
-       bazel ci [--base=<rev>] --print-targets
+usage: bazel ci [--base=<rev> | --targets=<file> | --shard=<index>/<total>] [--no-lint] [<bazel flag>...]
+       bazel ci [--base=<rev> | --shard=<index>/<total>] --print-targets
        bazel format
 
 bazel ci runs every check that CI runs, with the same pinned tools and flags:
@@ -32,6 +32,11 @@ if any did. The build and the tests use `--config=ci` from .bazelrc; any
                  Build and test the targets listed in <file>, one per line,
                  instead of working them out. A relative path is from the
                  workspace root.
+
+  --shard=<index>/<total>
+                 Deterministically partition all non-manual targets into
+                 <total> shards (0 <= <index> < <total>), grouping each spec's
+                 AOT binary with its tests so binaries are built on one shard.
 
   --no-lint      Skip step 1.
 
@@ -93,6 +98,7 @@ BASE=
 LINT=1
 PRINT=
 TARGETS_FROM=
+SHARD=
 EXTRA_FLAGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -100,6 +106,8 @@ while [ $# -gt 0 ]; do
     --base=*) BASE=${1#--base=}; shift ;;
     --base) BASE=${2:?--base needs a revision}; shift 2 ;;
     --targets=*) TARGETS_FROM=${1#--targets=}; shift ;;
+    --shard=*) SHARD=${1#--shard=}; shift ;;
+    --shard) SHARD=${2:?--shard needs <index>/<total>}; shift 2 ;;
     --no-lint) LINT=; shift ;;
     --print-targets) PRINT=1; LINT=; shift ;;
     *) EXTRA_FLAGS+=("$1"); shift ;;
@@ -109,6 +117,35 @@ done
 if [ -n "$BASE" ] && [ -n "$TARGETS_FROM" ]; then
   echo >&2 "bazel ci: --base and --targets cannot be used together"
   exit 2
+fi
+if [ -n "$SHARD" ] && { [ -n "$BASE" ] || [ -n "$TARGETS_FROM" ]; }; then
+  echo >&2 "bazel ci: --shard cannot be used with --base or --targets"
+  exit 2
+fi
+
+SHARD_INDEX=
+SHARD_TOTAL=
+if [ -n "$SHARD" ]; then
+  case "$SHARD" in
+    */*)
+      SHARD_INDEX=${SHARD%%/*}
+      SHARD_TOTAL=${SHARD#*/}
+      ;;
+    *)
+      echo >&2 "bazel ci: --shard must be <index>/<total>, got '$SHARD'"
+      exit 2
+      ;;
+  esac
+  case "$SHARD_INDEX:$SHARD_TOTAL" in
+    *[!0-9:]* | :* | *:)
+      echo >&2 "bazel ci: --shard must use non-negative integers, got '$SHARD'"
+      exit 2
+      ;;
+  esac
+  if [ "$SHARD_TOTAL" -lt 1 ] || [ "$SHARD_INDEX" -ge "$SHARD_TOTAL" ]; then
+    echo >&2 "bazel ci: --shard requires 0 <= index < total and total >= 1, got '$SHARD'"
+    exit 2
+  fi
 fi
 
 # With --print-targets, the targets are the only output; the rest goes to
@@ -134,6 +171,24 @@ trap 'rm -f "$TARGETS_FILE"' EXIT
 
 if [ -n "$TARGETS_FROM" ]; then
   cp "$TARGETS_FROM" "$TARGETS_FILE"
+elif [ -n "$SHARD" ]; then
+  section "targets for shard $SHARD_INDEX/$SHARD_TOTAL"
+  # shellcheck disable=SC2016 # $t is a query variable and $0 is an awk field
+  bazel query --noshow_progress 'let t = //... in $t - attr(tags, "\bmanual\b", $t)' \
+    | LC_ALL=C sort \
+    | awk -v shard="$SHARD_INDEX" -v total="$SHARD_TOTAL" '
+        {
+          key = $0
+          sub(/(_cluster_aot|_aot_bin_gen|_aot_bin|_aot|_cluster|_hir|_codegen|_pass)$/, "", key)
+          if (!(key in grp)) {
+            grp[key] = next_grp++
+          }
+          if ((grp[key] % total) == shard) {
+            print $0
+          }
+        }
+      ' >"$TARGETS_FILE"
+  echo "$(wc -l <"$TARGETS_FILE" | tr -d ' ') targets in shard $SHARD_INDEX/$SHARD_TOTAL"
 elif [ -z "$BASE" ]; then
   echo "//..." >"$TARGETS_FILE"
 else

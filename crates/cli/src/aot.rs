@@ -879,6 +879,40 @@ fn ensure_aot_binary(
     Ok(cached_bin)
 }
 
+#[cfg(test)]
+fn shared_test_target_dir(workspace_root: Option<&Path>, cache_dir: &Path) -> PathBuf {
+    if let Some(dir) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("eistla-aot-test-target");
+    }
+    if let Some(root) = workspace_root {
+        return root.join("target").join("eistla-aot-test-target");
+    }
+    cache_dir.join("target")
+}
+
+#[cfg(test)]
+fn cleanup_test_target_spec_artifacts(release_dir: &Path, built_bin: &Path, pkg_name: &str) {
+    let _ = fs::remove_file(built_bin);
+    let _ = fs::remove_file(release_dir.join(format!("{pkg_name}.d")));
+    let _ = fs::remove_dir_all(release_dir.join("build").join(pkg_name));
+    if let Ok(entries) = fs::read_dir(release_dir.join("deps")) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(pkg_name))
+            {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_cached_spec_binary(
     spec: &CompiledSpec,
@@ -900,6 +934,9 @@ fn build_cached_spec_binary(
     fs::create_dir_all(bin_dir)
         .map_err(|e| format!("failed to create AOT bin dir {}: {e}", bin_dir.display()))?;
 
+    #[cfg(test)]
+    let target_dir = shared_test_target_dir(workspace_root, cache_dir);
+    #[cfg(not(test))]
     let target_dir = cache_dir.join("target");
     fs::create_dir_all(&target_dir).map_err(|e| {
         format!(
@@ -937,6 +974,11 @@ fn build_cached_spec_binary(
         .arg(&manifest_path)
         .arg("--target-dir")
         .arg(&target_dir);
+    #[cfg(test)]
+    cmd.arg("--config")
+        .arg("profile.release.opt-level=1")
+        .arg("--config")
+        .arg("profile.release.package.\"*\".opt-level=2");
     if let Some(triple) = effective_target {
         // Explicit `--target` overrides any ancestor `.cargo/config.toml` `build.target`.
         cmd.arg("--target").arg(triple);
@@ -957,13 +999,11 @@ fn build_cached_spec_binary(
     }
 
     let built_bin_name = format!("{pkg_name}{}", env::consts::EXE_SUFFIX);
-    let built_bin = match effective_target {
-        Some(triple) => target_dir
-            .join(triple)
-            .join("release")
-            .join(&built_bin_name),
-        None => target_dir.join("release").join(&built_bin_name),
+    let release_dir = match effective_target {
+        Some(triple) => target_dir.join(triple).join("release"),
+        None => target_dir.join("release"),
     };
+    let built_bin = release_dir.join(&built_bin_name);
     if !built_bin.is_file() {
         return Err(format!(
             "cargo build succeeded but expected binary {} was not produced",
@@ -971,7 +1011,10 @@ fn build_cached_spec_binary(
         ));
     }
 
-    install_binary_atomically(&built_bin, cached_bin)
+    install_binary_atomically(&built_bin, cached_bin)?;
+    #[cfg(test)]
+    cleanup_test_target_spec_artifacts(&release_dir, &built_bin, &pkg_name);
+    Ok(())
 }
 
 fn install_binary_atomically(src: &Path, dst: &Path) -> Result<(), String> {

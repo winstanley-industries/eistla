@@ -279,6 +279,7 @@ acceptance_cli_test(
 # SANY UniqueString ordering requiring `x, y < fill < x1..y2 < stroke_dasharray < id`.
 acceptance_cli_test(
     name = "svg",
+    size = "medium",
     config = "@community_modules//:tests/AllTests.cfg",
     data_files = {
         "tests/CBORTests/empty-object.json": "@community_modules//:tests/CBORTests/empty-object.json",

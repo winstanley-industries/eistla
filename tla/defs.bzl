@@ -8,6 +8,12 @@ _CODEGEN = Label("//crates/codegen:eistla_codegen")
 _DEFAULT_ENGINE = Label("//crates/cli:eistla")
 _ENGINE_USES_RUST = Label("//tla:engine_uses_rust")
 _ENGINE_USES_TLC = Label("//tla:engine_uses_tlc")
+_AOT_OPT_0 = Label("//tla:aot_opt_level_0")
+_AOT_OPT_1 = Label("//tla:aot_opt_level_1")
+_AOT_OPT_2 = Label("//tla:aot_opt_level_2")
+_AOT_OPT_3 = Label("//tla:aot_opt_level_3")
+_AOT_OPT_S = Label("//tla:aot_opt_level_s")
+_AOT_OPT_Z = Label("//tla:aot_opt_level_z")
 _JDK = Label("@rules_java//toolchains:remotejdk_21")
 _TLA2TOOLS = Label("@tla2tools//file")
 _SPEC_BINARY_DEPS = [
@@ -62,13 +68,21 @@ def tla_spec_binary(
         visibility = ["//visibility:private"],
     )
 
+    default_opt_level = "1" if testonly else "2"
+
     rust_binary(
         name = name,
         srcs = [":" + gen_name],
         edition = "2024",
-        rustc_flags = [
-            "-C",
-            "opt-level=2",
+        rustc_flags = select({
+            _AOT_OPT_0: ["-C", "opt-level=0"],
+            _AOT_OPT_1: ["-C", "opt-level=1"],
+            _AOT_OPT_2: ["-C", "opt-level=2"],
+            _AOT_OPT_3: ["-C", "opt-level=3"],
+            _AOT_OPT_S: ["-C", "opt-level=s"],
+            _AOT_OPT_Z: ["-C", "opt-level=z"],
+            "//conditions:default": ["-C", "opt-level=" + default_opt_level],
+        }) + [
             "-C",
             "codegen-units=32",
         ],
