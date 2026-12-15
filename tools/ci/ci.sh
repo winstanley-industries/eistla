@@ -229,7 +229,7 @@ if [ -s "$TARGETS_FILE" ]; then
   # Exit status 4: everything built, and no test was left to run, either
   # because none of the targets is a test or because the flags filtered them out.
   status=0
-  bazel test "${FLAGS[@]}" --target_pattern_file="$TARGETS_FILE" || status=$?
+  bazel test "${FLAGS[@]}" --skip_incompatible_explicit_targets --target_pattern_file="$TARGETS_FILE" || status=$?
   if [ "$status" -ne 0 ] && [ "$status" -ne 4 ]; then
     FAILED+=("build and test")
   fi
